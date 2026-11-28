@@ -169,3 +169,16 @@ def test_unverified_backend_slot_shapes_never_authorize_dispatch(make_config,sam
     with pytest.raises(ModelBackendSlotAdmissionError, match='unverified') as error:
         client._await_llama_cpp_slot_before_dispatch(FixedMonitor(),cancel_check=None,progress_callback=None)
     assert error.value.network_request_sent is False
+
+
+def test_cancellation_lookup_error_never_falls_back_to_provider_post(make_config, local_backend):
+    url,state,received_post,_release=local_backend
+    state['processing']=False
+    client=_client(make_config,url,wait=.3)
+    def invalid_cancel_state():
+        raise RuntimeError('unreadable current cancellation authority')
+    with pytest.raises(ModelBackendSlotAdmissionError,match='Cancellation authority could not be verified') as error:
+        client.send_completion({'prompt':'unknown cancellation must fail closed','n_predict':32},
+                               cancel_check=invalid_cancel_state)
+    assert error.value.network_request_sent is False
+    assert not received_post.is_set()
