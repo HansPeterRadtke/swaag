@@ -14,6 +14,11 @@ from typing import Any, Callable, Iterator, Protocol
 import requests
 
 from swaag.supervision import BackendActivityMonitor, llama_slot_activity, vllm_metrics_activity
+from swaag.native_tool_protocol import (
+    NativeToolCallAccumulator,
+    NativeToolCallEvidence,
+    NativeToolCallProtocolError,
+)
 from swaag.stream_transport import NativeCompletionResponse
 from swaag.config import AgentConfig
 from swaag.schema_portability import PortableSchemaError, assert_portable_json_schema
@@ -38,6 +43,30 @@ class ModelGenerationWallTimeout(requests.ReadTimeout):
     already handling transport timeouts.
     """
     network_request_sent = True
+
+
+class ModelNativeToolResponseUnsupported(ModelClientError):
+    """Provider-issued native tool calls require a negotiated, durable adapter.
+
+    This request already reached the provider; no server-generated tool call
+    is ever authorized merely by matching a name from free-text JSON. The
+    original provider IDs and *exact* arguments may be persisted privately
+    for source evidence, without dispatching tools or retrying the call.
+    """
+    network_request_sent = True
+
+    def __init__(
+        self,
+        *,
+        calls: tuple[NativeToolCallEvidence, ...] = (),
+        detail: str = "native_provider_tool_calls_without_authorized_adapter",
+    ) -> None:
+        super().__init__(
+            "Provider-native function call response is not enabled by this "
+            "JSON-schema action protocol; no tool was dispatched"
+        )
+        self.calls = calls
+        self.detail = detail
 
 
 class ModelBackendSlotAdmissionError(ModelClientError):
@@ -1420,6 +1449,10 @@ class LlamaCppClient:
                 raise requests.ConnectionError(str(exc)) from exc
             raise
         content_parts: list[str] = []
+        # Collect provider native tool identity only as source evidence.
+        # Default SWAAG action tools still come from validated JSON schema
+        # content; no native function-call execution adapter is enabled.
+        native_tool_calls = NativeToolCallAccumulator()
         last_body: dict[str, Any] = {}
         completion_events = 0
         reported_tokens = 0
@@ -1462,6 +1495,12 @@ class LlamaCppClient:
                 if item.get("error"):
                     raise ModelClientError(f"Streamed completion failed: {item['error']!r}")
                 last_body = item
+                try:
+                    native_tool_calls.add(item)
+                except NativeToolCallProtocolError as exc:
+                    raise ModelNativeToolResponseUnsupported(
+                        detail="malformed_provider_native_tool_stream"
+                    ) from exc
                 finish_reason = _completion_finish_reason(item) or finish_reason
                 usage = item.get("usage")
                 if isinstance(usage, dict):
@@ -1579,6 +1618,22 @@ class LlamaCppClient:
             )
         if cancel_observed.is_set():
             raise ModelCallPreempted("model call preempted for communication")
+        if native_tool_calls.saw_any or finish_reason == "tool_calls":
+            # Do not silently drop native tool-call IDs, interpolate guessed
+            # provider IDs or use a JSON-content action as a matching call.
+            # The unsupported provider response is a sent model effect, so
+            # automatic retries are forbidden by the runtime. Preserve exact
+            # provider IDs/arguments privately for future adapter audits.
+            try:
+                completed_native_calls = native_tool_calls.finish()
+            except NativeToolCallProtocolError as exc:
+                raise ModelNativeToolResponseUnsupported(
+                    detail="incomplete_provider_native_tool_stream"
+                ) from exc
+            raise ModelNativeToolResponseUnsupported(
+                calls=completed_native_calls,
+                detail="provider_tool_calls_without_native_action_contract",
+            )
         if not content_parts and "content" not in last_body and not _chat_content(last_body):
             raise ModelClientError(f"Streamed completion response missing content: {last_body!r}")
         elapsed_seconds = round(time.monotonic() - started, 3)

@@ -83,6 +83,7 @@ from swaag.model import (
     ModelClientError,
     ModelBackendSlotAdmissionError,
     ModelGenerationWallTimeout,
+    ModelNativeToolResponseUnsupported,
     model_service_unavailable,
     uses_chat_completions_transport,
 )
@@ -10284,6 +10285,43 @@ class AgentRuntime:
                         state, inference_request.request_id,
                         status="failed",
                         error="backend_slot_admission_refused_before_send",
+                    )
+                    self.preemption.clear_active(state.session_id, call_id)
+                    raise
+                if isinstance(exc, ModelNativeToolResponseUnsupported):
+                    # The provider supplied native function/tool call output,
+                    # but the active controller wire contract is structured
+                    # JSON action content. Original generated IDs/arguments
+                    # are evidence only, NEVER authority to execute a tool.
+                    # This sent provider effect is not safe to blindly retry.
+                    guard.record("model_call_failed", {
+                        "call_id": call_id,
+                        "kind": prepared.assembly.kind,
+                        "prompt_mode": prepared.prompt_mode,
+                        "attempt": total_attempt,
+                        "error": "provider_native_tool_calls_without_authorized_adapter",
+                        "error_type": type(exc).__name__,
+                        "provider_native_tool_detail": exc.detail,
+                        "provider_native_tool_calls": [
+                            {
+                                "index": native.index,
+                                "provider_call_id": native.provider_call_id,
+                                "function_name": native.function_name,
+                                "argument_json": native.argument_json,
+                                "argument_sha256": native.bounded_metadata()["argument_sha256"],
+                            }
+                            for native in exc.calls
+                        ],
+                        "model_http_request_sent": True,
+                        "native_tool_dispatch_allowed": False,
+                        "automatic_retry_suppressed": True,
+                        "evidence": failure_evidence,
+                    })
+                    guard.require_all("model_request_sent", "model_call_failed")
+                    self._finish_inference(
+                        state, inference_request.request_id,
+                        status="failed",
+                        error="provider_native_tool_calls_without_authorized_adapter",
                     )
                     self.preemption.clear_active(state.session_id, call_id)
                     raise
