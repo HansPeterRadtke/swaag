@@ -6,6 +6,20 @@ The November 28 SWAAG core project conducted three **different**, actual, broker
 
 Read-only `systemctl show` of the resident model service showed `llama-server ... --parallel 1 ... --ctx-size 262144`. The resident single-slot queue is shared with independently registered Voice Assistant and other concurrent users. Its `journalctl` logs, observed without reading prompts or modifying the service, showed other inference tasks active while SWAAG submitted its two failed requests. The original SWAAG `model_request_sent` event timestamps were **19:44:03 UTC** for the second failed task and **19:57:54 UTC** for the third. Around the first failed request the server was processing a task from approximately **19:43:32 to 19:45:47 UTC**, then another launched and was canceled near the SWAAG deadline at **19:46:44 UTC**. Around the third failed request an existing task was active approximately **19:57:36 to 19:59:23 UTC**, then another launched and was canceled near the SWAAG deadline at **20:00:35 UTC**. Thus about **one hundred seconds** and **ninety seconds**, respectively, passed between the SWAAG request event and the server freeing the earlier slot. The server logged positive decoding work on the subsequent task before cancellation, including about one hundred ninety and two hundred twenty-four decoded tokens in the sampled log ranges. This is strong supporting evidence that much of each failed request's approximately one-hundred-sixty-second deadline was consumed by queue contention **before** it could receive a completed action. The server's task identities were not directly linked to client-side request IDs, so exact ownership of individual server task IDs and the entire cause of every timeout remain unverified. It would be incorrect to call these an isolated full speed benchmark or prove that only queueing caused the errors.
 
+A further independent cross-host evidence check compared the original,
+hash-linked SWAAG `model_backend_activity` samples with the separately
+retained server-side journal. The very **first** backend sample, approximately
+fifty milliseconds after each failing client request began, recorded the
+**same active earlier server task identity** as the server log, and the slot
+was already busy. This verifies actual contention at the observed request
+boundary, rather than only overlapping timestamps. Later samples tracked
+the subsequent server task identities, but the provider did not expose a
+request ID cryptographically or semantically joining those later tasks to
+SWAAG's exact HTTP request. Keep that limitation; do not fabricate request
+ownership or claim exclusive model access from a broker RAM/CPU lease. The
+private correlated source reports and both original session hashes are
+retained separately from public documentation, without original prompts.
+
 SWAAG's existing `BackendActivityMonitor` correctly discloses `request_attribution=backend_only`: its `/slots` counters show progress of **some server generation**, not necessarily the SWAAG caller. Prior to this change, the client could treat that backend-wide progress as evidence sufficient to keep its local watchdog alive, although the absolute generation deadline still enforced a final stop. An active server slot, logical RAM/CPU resource-broker reservation, or model process health is **not** evidence that a specific model request has started inference or will finish. The two original failed one-use runs recorded `ReadTimeout` and `model_unavailable`; they did not receive usable model outputs and were independently rejected.
 
 ## Distinguish a genuine absolute model-generation deadline from service failure
