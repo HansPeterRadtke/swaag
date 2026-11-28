@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import tomllib
 from dataclasses import dataclass, field
@@ -50,6 +51,9 @@ class ModelConfig:
     # Unlike per-token idle timeout, this limits continuously streaming
     # generations that never close their JSON output for hours.
     max_generation_wall_seconds: float = 600.0
+    # Opt-in bounded wait for a verified idle llama.cpp slot BEFORE HTTP POST.
+    # Zero leaves current backend scheduling and request timing unchanged.
+    llama_cpp_idle_slot_wait_seconds: float = 0.0
 
 
 @dataclass(slots=True)
@@ -988,6 +992,20 @@ def _coerce_config(
     _validate_positive("model.verification_timeout_seconds", model.verification_timeout_seconds)
     _validate_positive("model.benchmark_timeout_seconds", model.benchmark_timeout_seconds)
     _validate_positive("model.fail_safe_timeout_seconds", model.fail_safe_timeout_seconds)
+    try:
+        raw_slot_wait = model.llama_cpp_idle_slot_wait_seconds
+        if isinstance(raw_slot_wait, bool):
+            raise TypeError("boolean is not a valid slot-wait duration")
+        slot_wait = float(raw_slot_wait)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(
+            "model.llama_cpp_idle_slot_wait_seconds must be a finite duration in [0, 1800]"
+        ) from exc
+    if not math.isfinite(slot_wait) or not 0 <= slot_wait <= 1800:
+        raise ValueError(
+            "model.llama_cpp_idle_slot_wait_seconds must be a finite duration in [0, 1800]"
+        )
+    model.llama_cpp_idle_slot_wait_seconds = slot_wait
     if model.progress_poll_seconds <= 0:
         raise ValueError("model.progress_poll_seconds must be positive")
     if model.thinking_mode not in {"server_default", "enabled", "disabled"}:
@@ -1486,6 +1504,10 @@ def _parameter_semantics(
         "model.base_url": (
             "llama.cpp/OpenAI-compatible endpoint used for model inference.",
             "Changing it changes the backend/model identity and can change capacity, latency, output behavior, and cache validity.",
+        ),
+        "model.llama_cpp_idle_slot_wait_seconds": (
+            "Optional bounded read-only wait for a verified idle llama.cpp slot BEFORE sending an inference HTTP request; zero disables it.",
+            "Busy or unverifiable slots fail without sending a provider request. An idle observation is not an exclusive reservation; callers still require resource-broker admission and cancellation safeguards.",
         ),
         "model.context_limit": (
             "Offline/configured fallback context capacity in tokens; live backends are discovered and take precedence where supported.",

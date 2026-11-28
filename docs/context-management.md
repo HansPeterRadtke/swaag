@@ -26,6 +26,19 @@ History compaction receives the exact deficit from the failed next call. It sema
 
 ## Accounting and allocation
 
+When an explicitly shared llama.cpp server exposes `/slots`, the optional
+`model.llama_cpp_idle_slot_wait_seconds` setting can wait a bounded period for
+one **verified idle** backend slot before submitting an inference request. The
+default zero preserves historical scheduling. An all-busy or unverifiable
+backend fails before the model HTTP request and records that verified
+no-provider-effect boundary, without automatic replay. The wait does not
+consume the separately configured actual-generation deadline. The setting
+never provides exclusive ownership or prevents another client racing into
+an idle slot; it supplements, and never replaces, Raspi's separate logical
+resource-broker admission. Aggregate backend progress cannot prove that a
+particular SWAAG request is advancing without an actual correlated server
+request identity. See `docs/evaluation/nov28-shared-llama-slot-queue-admission.md`.
+
 For every call, the implementation records model identifier, context capacity, output reserve, safety margin if any, every actual serialized component, final input tokens, actual output tokens, and provenance identifying which source records produced projections or summaries. There is no unmeasured fixed-overhead or safe-input reservation: exact serialized framing is counted directly, while estimator uncertainty belongs only to the disclosed conservative safety strategy. Prompt builders retain model-neutral system/user component ranges. For live llama.cpp, `/apply-template` supplies the active model's exact prefix, inter-message framing, and generation suffix; Swaag proves that semantic message bytes are unchanged, reconstructs named accounting components whose concatenation equals the returned prompt, and rejects a model/template identity change during compilation or before inference. Each prompt assembly also carries content hashes for that server protocol identity, rendered system instruction, and canonical template artifacts; `prompt_built` persists those versions with the complete rendered-prompt hash so behavior can be correlated and replayed without guessing from a package version.
 
 Every durable `model_request_sent` event carries a compact `context_provenance` view. It integrity-links the request to the exact `context_compiled` and `prompt_built` session events and exports capacity, input/output/safety accounting, exactness, and the named per-component token breakdown without copying prompt content into benchmark summaries. Authoritative benchmark task metrics preserve these per-call explanations, so a reported model call can be traced back to its complete durable component text and prompt artifacts by event sequence and hash.

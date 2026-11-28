@@ -81,6 +81,7 @@ from swaag.inference import InferenceRequest, InferenceRequestCoordinator
 from swaag.model import (
     ModelClient,
     ModelClientError,
+    ModelBackendSlotAdmissionError,
     model_service_unavailable,
     uses_chat_completions_transport,
 )
@@ -10259,6 +10260,32 @@ class AgentRuntime:
                     guard,
                     exc,
                 )
+                if isinstance(exc, ModelBackendSlotAdmissionError):
+                    # Model transport was never dispatched. An occupied or
+                    # unverifiable slot is a bounded source-backed admission
+                    # refusal, NOT an uncertain provider result that can be
+                    # blindly replayed as a transient timeout. Preserve the
+                    # complete request construction and the explicit no-effect
+                    # boundary in the original durable session history.
+                    guard.record("model_call_failed", {
+                        "call_id": call_id,
+                        "kind": prepared.assembly.kind,
+                        "prompt_mode": prepared.prompt_mode,
+                        "attempt": total_attempt,
+                        "error": "backend_slot_admission_refused_before_send",
+                        "error_type": type(exc).__name__,
+                        "model_http_request_sent": False,
+                        "backend_admission_reason": str(exc),
+                        "evidence": failure_evidence,
+                    })
+                    guard.require_all("model_request_sent", "model_call_failed")
+                    self._finish_inference(
+                        state, inference_request.request_id,
+                        status="failed",
+                        error="backend_slot_admission_refused_before_send",
+                    )
+                    self.preemption.clear_active(state.session_id, call_id)
+                    raise
                 if model_service_unavailable(exc):
                     transient_attempts += 1
                     telemetry_operation.record_retry()

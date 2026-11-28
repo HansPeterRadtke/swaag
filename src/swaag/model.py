@@ -28,6 +28,17 @@ class ModelClientError(RuntimeError):
     pass
 
 
+class ModelBackendSlotAdmissionError(ModelClientError):
+    """Verified bounded pre-dispatch refusal; no model HTTP request was sent.
+
+    Unlike a timeout after POST this has an independently known effect boundary.
+    Never automatically retry a rejected admission or infer that the server
+    accepted a request. A later fresh task may be authorized separately.
+    """
+    network_request_sent = False
+
+
+
 def _tokenizer_response_count(
     payload: Any, *, count_field: str, token_fields: tuple[str, ...],
     has_content: bool,
@@ -1113,10 +1124,91 @@ class LlamaCppClient:
             monitor.wait_for_sample(2.1)
             observation = monitor.snapshot()
             verified_backend = bool(observation.get("supported") and not observation.get("stale"))
+            if float(self.config.model.llama_cpp_idle_slot_wait_seconds) > 0:
+                # Keep observing even if the FIRST sample was unavailable.
+                # A later verified idle sample within the bounded wait may
+                # safely authorize the one original HTTP dispatch; otherwise
+                # fail closed with no model request sent.
+                self._await_llama_cpp_slot_before_dispatch(
+                    monitor,
+                    cancel_check=cancel_check,
+                    progress_callback=progress_callback,
+                )
+                verified_backend = True
             return self._send_completion(payload, timeout_seconds=timeout_seconds,
                 progress_callback=progress_callback, cancel_check=cancel_check,
                 cancel_poll_seconds=cancel_poll_seconds,
                 backend_monitor=monitor if verified_backend else None)
+
+    def _await_llama_cpp_slot_before_dispatch(
+        self,
+        monitor: BackendActivityMonitor | None,
+        *,
+        cancel_check: Callable[[], bool] | None,
+        progress_callback: Callable[[dict[str, Any]], None] | None,
+    ) -> None:
+        """Bounded read-only shared-slot admission before ANY model HTTP POST.
+
+        The llama.cpp /slots observation is backend-level evidence, not a
+        provider reservation or a correlation of the subsequent request ID.
+        An idle snapshot can race another caller; never promise exclusivity.
+        """
+        wait_limit = float(self.config.model.llama_cpp_idle_slot_wait_seconds)
+        if wait_limit <= 0:
+            return
+        if self.config.model.provider_name.strip().lower() not in {
+            "llama.cpp", "llama_cpp", "llamacpp",
+        }:
+            raise ModelBackendSlotAdmissionError(
+                "Native idle-slot admission requires a verified llama.cpp provider; "
+                "model request was not sent"
+            )
+        started = time.monotonic()
+        deadline = started + wait_limit
+        last_state = "no_verified_slot_sample"
+        while True:
+            if cancel_check is not None and cancel_check():
+                raise ModelCallPreempted(
+                    "Model admission cancelled before any provider model request was sent"
+                )
+            snapshot = monitor.snapshot() if monitor is not None else {}
+            slots = snapshot.get("slots")
+            verified = (
+                snapshot.get("supported") is True
+                and snapshot.get("stale") is False
+                and snapshot.get("source") == "llama.cpp:/slots"
+                and isinstance(slots, list)
+                and bool(slots)
+                and all(isinstance(item, dict)
+                        and isinstance(item.get("is_processing"), bool)
+                        for item in slots)
+            )
+            if verified and any(not item["is_processing"] for item in slots):
+                if progress_callback is not None:
+                    progress_callback({
+                        "backend_activity": {
+                            **snapshot,
+                            "admission_phase": "pre_dispatch_idle_observed",
+                            "request_attribution": "backend_only",
+                            "model_http_request_sent": False,
+                            "waited_seconds": round(time.monotonic() - started, 3),
+                        },
+                        "elapsed_seconds": 0.0,
+                        "timeout_policy": "bounded_read_only_llama_cpp_slot_admission",
+                    })
+                return
+            last_state = (
+                "all_llama_cpp_slots_processing"
+                if verified else "llama_cpp_slot_observation_unverified"
+            )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ModelBackendSlotAdmissionError(
+                    f"Native llama.cpp model slot admission expired after "
+                    f"{wait_limit:.2f} seconds ({last_state}); "
+                    "the model HTTP request was NOT sent"
+                )
+            time.sleep(min(0.05, remaining))
 
     def _send_completion(
         self,

@@ -68,6 +68,10 @@ fail_safe_timeout_seconds = 14400
 # Hard per-inference generation wall cap, including continuously progressing
 # but nonterminating JSON action streams. Does not limit external tool work.
 max_generation_wall_seconds = 600.0
+# Optional bounded, read-only llama.cpp /slots admission before an inference
+# POST. Zero (default) preserves existing behavior. An observed idle slot is
+# not an exclusive reservation; fail closed if slots cannot be verified.
+llama_cpp_idle_slot_wait_seconds = 0.0
 progress_poll_seconds = 5.0
 max_retries = 1
 temperature = 0.0
