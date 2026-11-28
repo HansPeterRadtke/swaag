@@ -148,6 +148,11 @@ max_token_count_cache_entries = 4096
 # Guard against multi-hour unclosed JSON action generation. The first request
 # keeps its normal output reserve; retries cannot exceed this bounded ceiling.
 max_action_output_tokens = 8192
+# Optional initial desired output cap for structured JSON action calls. Zero
+# preserves current first-attempt behavior. Does not truncate input; the
+# schema and task minima override it, and observed output starvation can
+# request more output in the existing independent recovery procedure.
+initial_action_desired_output_tokens = 0
 
 # -----------------------------------------------------------
 # [sessions] — SESSION STORAGE

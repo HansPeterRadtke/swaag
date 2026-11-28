@@ -66,6 +66,10 @@ class ContextConfig:
     # Portable JSON actions must never expand output to the entire context.
     # Large tool data belongs in durable files/artifacts, not one reply string.
     max_action_output_tokens: int = 8192
+    # Optional first-attempt, semantic-input-preserving desired output limit
+    # for JSON agent actions. Zero retains the existing uncapped default.
+    # Exhausted outputs retain their existing evidence-backed retry behavior.
+    initial_action_desired_output_tokens: int = 0
 
 
 @dataclass(slots=True)
@@ -639,6 +643,11 @@ def _coerce_config(
     context_data.pop("workspace_manifest_max_files", None)
     context_data.pop("note_prompt_token_cap", None)
     context = ContextConfig(**context_data)
+    initial_action_cap = int(context.initial_action_desired_output_tokens)
+    if initial_action_cap < 0 or (0 < initial_action_cap < 128):
+        raise ValueError(
+            "context.initial_action_desired_output_tokens must be zero or at least 128"
+        )
     runtime_data = dict(data["runtime"])
     runtime_data.pop("max_repeated_action_occurrences", None)
     runtime = RuntimeConfig(**runtime_data)
@@ -1505,6 +1514,10 @@ def _parameter_semantics(
         "context.semantic_reduction_max_input_tokens": (
             "Resource-safety ceiling for the input working set of semantic reduction subcalls only.",
             "Lower values create more hierarchical fragments; higher values can increase latency/memory pressure or model-server OOM risk.",
+        ),
+        "context.initial_action_desired_output_tokens": (
+            "Optional initial desired output maximum for structured JSON agent actions; zero preserves the original per-kind ratio.",
+            "Too small can trigger output-starvation recovery, while too large can permit long generation before tool selection. Never discards original input or the schema output minimum.",
         ),
         "context.semantic_reduction_max_calls": (
             "Hard ceiling on semantic calls within one hierarchical reduction tree.",

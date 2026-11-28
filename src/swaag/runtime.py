@@ -2572,6 +2572,13 @@ class AgentRuntime:
             else minimum_output_tokens
         )
 
+        def desired_output_for(candidate: PromptAssembly) -> int | None:
+            cap = int(self.config.context.initial_action_desired_output_tokens)
+            # Opt-in only for a standard JSON action. The compiler retains
+            # full-fidelity semantic input and its structured output minimum;
+            # unrelated user responses and semantic calls are never capped.
+            return cap if cap > 0 and candidate.kind == "action" else None
+
         def build_action_assembly(
             messages: list[Message],
             components: list[PromptComponent],
@@ -2644,6 +2651,7 @@ class AgentRuntime:
                 contract,
                 compilation,
                 minimum_output_tokens=effective_minimum,
+                desired_output_tokens=desired_output_for(assembly),
             )
             if recovered is not None:
                 self.history.record_event(
@@ -2711,6 +2719,7 @@ class AgentRuntime:
                 assembly,
                 contract,
                 minimum_output_tokens=effective_minimum,
+                desired_output_tokens=desired_output_for(assembly),
             )
             report = compilation.report
             last_report = report
@@ -2739,6 +2748,7 @@ class AgentRuntime:
                     lean_assembly,
                     contract,
                     minimum_output_tokens=effective_minimum,
+                    desired_output_tokens=desired_output_for(lean_assembly),
                 )
                 lean_report = lean_compilation.report
                 record_action_compilation(
@@ -2824,7 +2834,9 @@ class AgentRuntime:
                     history_source = "reused_goal_history_projection"
                     assembly = build_action_assembly(history_messages, context_components, mode=prompt_mode)
                     compilation = self._compile_context(
-                        state, assembly, contract, minimum_output_tokens=effective_minimum
+                        state, assembly, contract,
+                        minimum_output_tokens=effective_minimum,
+                        desired_output_tokens=desired_output_for(assembly),
                     )
                     candidate_instructions = [
                         (component.name, component.text)

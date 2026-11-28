@@ -14,6 +14,12 @@ why they stay mechanical.
 - Desired output budgets are maxima, not input quotas. A backend-reported
   output-limit finish reason raises the operation minimum and reconstructs the
   call. Only measured overflow may trigger semantic reduction.
+- An explicitly configured first structured-action desired output limit can
+  reduce the allowance for unproductive long JSON generation without dropping
+  any semantic input. It is off by default, never overrides the schema/output
+  minimum, and does not restrict unrelated user-facing responses. Actual
+  output-limit exhaustion can request more capacity separately; a smaller
+  limit never establishes task completion by itself.
 - Reduction rounds and semantic-call budgets bound resource use. Python computes
   the token deficit and validates the result; an LLM decides what meaning can be
   reduced. Exhaustion fails explicitly instead of dropping source material.
