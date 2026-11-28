@@ -6,10 +6,11 @@ be accepted and source-linked to an actual prior model request that advertised
 precisely the tool schema. No native call can execute merely because model
 text, a fake `tool_call_id`, or an old failed model request named a tool.
 
-Only repository-owned PURE tools are permitted; stateful/side-effect tools,
-unknown or externally delegated functions and missing cancellation authority
-are rejected before execution. An incomplete prior tool attempt may never be
-replayed automatically, even when a previous worker crashed.
+Only the exact repository-owned calculator (PURE) and Python AST source
+reader (stateful but read-only) are available through separate explicit entry
+points; all side-effect tools, unknown or delegated functions and missing
+cancellation authority are rejected. An incomplete prior tool attempt may
+never be replayed automatically, even when a previous worker crashed.
 """
 from __future__ import annotations
 
@@ -30,6 +31,7 @@ from swaag.native_tool_protocol import (
 )
 from swaag.session_lock import session_execution_lock
 from swaag.tools.base import _validate_schema_value
+from swaag.tools.builtin import CalculatorTool, PythonSourceStructureTool
 from swaag.utils import to_jsonable
 
 if TYPE_CHECKING:
@@ -89,7 +91,7 @@ def _bounded_native_calculator_argument(raw_expression: object) -> None:
                 raise NativeToolCallProtocolError("Native calculator exponent is not bounded")
 
 
-def execute_verified_native_pure_tool_once(
+def _execute_verified_native_single_read_only_tool_once(
     runtime: AgentRuntime,
     *,
     session_id: str,
@@ -98,8 +100,9 @@ def execute_verified_native_pure_tool_once(
     permitted_function_names: frozenset[str],
     native_execution_opt_in: bool = False,
     cancel_check: Callable[[], bool] | None = None,
+    read_only_source: bool = False,
 ) -> NativeToolConversation:
-    """Perform one independently admitted original PURE tool, once only.
+    """Perform one independently admitted registered read-only tool, once only.
 
     The caller must already have accepted a provider-native response under a
     tool-enabled actual model request and recorded both in durable history.
@@ -116,12 +119,22 @@ def execute_verified_native_pure_tool_once(
         raise NativeToolCallProtocolError("Only one source-verified native pure function call is supported")
     if not isinstance(permitted_function_names, frozenset) or len(permitted_function_names) != 1:
         raise NativeToolCallProtocolError("Exactly one explicitly offered pure function is required")
-    if permitted_function_names != frozenset({"calculator"}):
-        raise NativeToolCallProtocolError("Experimental native execution permits only registered PURE calculator")
-    if runtime.config.tools.allow_side_effect_tools or runtime.config.tools.allow_stateful_tools:
-        raise NativeToolCallProtocolError(
-            "Native pure adapter requires side-effect AND stateful tool execution disabled"
-        )
+    if read_only_source:
+        if permitted_function_names != frozenset({"python_source_structure"}):
+            raise NativeToolCallProtocolError("Native source inspection permits only the scoped Python AST reader")
+        if runtime.config.tools.allow_side_effect_tools or not runtime.config.tools.allow_stateful_tools:
+            raise NativeToolCallProtocolError(
+                "Native source reader requires stateful read permission and side-effect tools disabled"
+            )
+        if not runtime.config.tools.read_roots:
+            raise NativeToolCallProtocolError("Native source reader requires explicit filesystem read roots")
+    else:
+        if permitted_function_names != frozenset({"calculator"}):
+            raise NativeToolCallProtocolError("Experimental native execution permits only registered PURE calculator")
+        if runtime.config.tools.allow_side_effect_tools or runtime.config.tools.allow_stateful_tools:
+            raise NativeToolCallProtocolError(
+                "Native pure adapter requires side-effect AND stateful tool execution disabled"
+            )
     call = calls[0]
     if call.index != 0 or call.function_name not in permitted_function_names:
         raise NativeToolCallProtocolError("Native provider function not in the exact permitted catalog")
@@ -131,7 +144,14 @@ def execute_verified_native_pure_tool_once(
             or len(call.argument_json) > 4096
             or _json_arguments_strict(call.argument_json) != call.arguments):
         raise NativeToolCallProtocolError("Original native provider tool ID or arguments invalid")
-    _bounded_native_calculator_argument(call.arguments.get("expression"))
+    if read_only_source:
+        source_path = call.arguments.get("path")
+        if (not isinstance(source_path, str)
+                or not 1 <= len(source_path) <= 4096
+                or "\x00" in source_path):
+            raise NativeToolCallProtocolError("Native Python source path invalid or too long")
+    else:
+        _bounded_native_calculator_argument(call.arguments.get("expression"))
     _verified_cancelled(cancel_check)
 
     # Nonblocking cross-process ownership: another active turn never has its
@@ -219,11 +239,14 @@ def execute_verified_native_pure_tool_once(
             raise NativeToolCallProtocolError(
                 "Native function was denied by registered tool policy or input schema"
             ) from exc
+        required_tool_kind = "stateful" if read_only_source else "pure"
+        registered_exact_class = PythonSourceStructureTool if read_only_source else CalculatorTool
         if (declared.get("parameters") != tool.input_schema
-                or tool.kind != "pure"
-                or tool.effective_kind(invocation.validated_input) != "pure"):
+                or type(tool) is not registered_exact_class
+                or tool.kind != required_tool_kind
+                or tool.effective_kind(invocation.validated_input) != required_tool_kind):
             raise NativeToolCallProtocolError(
-                "Native tool schema differs from the actual registered PURE tool or policy"
+                "Native tool schema differs from registered read-only tool or permission policy"
             )
         _verified_cancelled(cancel_check)
         invoked = runtime.history.record_event(state, "tool_called", {
@@ -235,9 +258,34 @@ def execute_verified_native_pure_tool_once(
         try:
             _verified_cancelled(cancel_check)
             result = runtime.tools.execute_prepared(tool, context, invocation)
-            if result.generated_events or result.context_updates:
+            if result.context_updates:
                 raise NativeToolCallProtocolError(
-                    "Native PURE tool unexpectedly returned generated effects or context mutation"
+                    "Native read-only tool unexpectedly requested context mutation"
+                )
+            if read_only_source:
+                required = tool.required_generated_event_types(invocation.validated_input)
+                observed = {event.event_type for event in result.generated_events}
+                if not required <= observed:
+                    raise NativeToolCallProtocolError(
+                        "Native source reader completed without required original filesystem read events"
+                    )
+                if not observed <= {"file_read_requested", "filesystem_read"}:
+                    raise NativeToolCallProtocolError(
+                        "Native source reader returned unexpected generated event types"
+                    )
+                if any(event.derived_writes for event in result.generated_events):
+                    raise NativeToolCallProtocolError(
+                        "Native read-only source events must not contain derived file writes"
+                    )
+                for event in result.generated_events:
+                    recorded = runtime.history.record_event(
+                        state, event.event_type, event.payload,
+                        metadata=event.metadata, derived_writes=event.derived_writes,
+                    )
+                    tool.generated_event_recorded(event, recorded, context)
+            elif result.generated_events:
+                raise NativeToolCallProtocolError(
+                    "Native PURE calculator unexpectedly returned generated effects"
                 )
         except Exception as exc:
             # The original attempt, including a post-call failure, is durable.
@@ -250,9 +298,9 @@ def execute_verified_native_pure_tool_once(
                 "provider_response_event_hash": model_response.hash,
                 "provider_tool_called_event_hash": invoked.hash,
                 "error_type": type(exc).__name__,
-                "error": "Native PURE tool did not complete a verified response",
+                "error": "Native read-only tool did not complete a verified response",
             })
-            raise NativeToolCallProtocolError("Native PURE tool execution failed; no retry") from exc
+            raise NativeToolCallProtocolError("Native read-only tool execution failed; no retry") from exc
 
         runtime.history.record_event(state, "tool_result", {
             "tool_name": call.function_name,
@@ -269,3 +317,45 @@ def execute_verified_native_pure_tool_once(
             original_provider_response_event_hash=model_response.hash,
             permitted_function_names=permitted_function_names,
         )
+
+
+def execute_verified_native_pure_tool_once(
+    runtime: AgentRuntime,
+    *,
+    session_id: str,
+    calls: tuple[NativeToolCallEvidence, ...],
+    original_provider_response_event_hash: str,
+    permitted_function_names: frozenset[str],
+    native_execution_opt_in: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+) -> NativeToolConversation:
+    """Execute only the registered PURE calculator with original provenance."""
+    return _execute_verified_native_single_read_only_tool_once(
+        runtime, session_id=session_id, calls=calls,
+        original_provider_response_event_hash=original_provider_response_event_hash,
+        permitted_function_names=permitted_function_names,
+        native_execution_opt_in=native_execution_opt_in,
+        cancel_check=cancel_check,
+        read_only_source=False,
+    )
+
+
+def execute_verified_native_source_inspection_once(
+    runtime: AgentRuntime,
+    *,
+    session_id: str,
+    calls: tuple[NativeToolCallEvidence, ...],
+    original_provider_response_event_hash: str,
+    permitted_function_names: frozenset[str],
+    native_execution_opt_in: bool = False,
+    cancel_check: Callable[[], bool] | None = None,
+) -> NativeToolConversation:
+    """Execute only the scoped stateful Python AST source reader, no writes."""
+    return _execute_verified_native_single_read_only_tool_once(
+        runtime, session_id=session_id, calls=calls,
+        original_provider_response_event_hash=original_provider_response_event_hash,
+        permitted_function_names=permitted_function_names,
+        native_execution_opt_in=native_execution_opt_in,
+        cancel_check=cancel_check,
+        read_only_source=True,
+    )

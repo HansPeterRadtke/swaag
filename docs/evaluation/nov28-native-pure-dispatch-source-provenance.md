@@ -86,3 +86,53 @@ reconnect/cancellation tests may additional tools or side-effect
 capabilities be considered. None of these source-only checks permit
 publication, provider account operations, voice/Android changes or edits
 to trades, user documents or other projects' resources.
+
+## Extension: one narrowly scoped read-only Python source inspection
+
+A second, independently named opt-in entry point,
+`execute_verified_native_source_inspection_once`, uses the same original
+provider-native request/response ID, session lock, cancellation, durable
+attempt/result and native response-linking contracts. Unlike the PURE
+calculator, it admits only the repository-owned
+`PythonSourceStructureTool` in its existing **stateful, read-only** mode.
+This is intentionally **not** a general stateful-tool permission or a
+way to execute arbitrary code. The session configuration must explicitly
+enable `python_source_structure`, `allow_stateful_tools=true`,
+`allow_side_effect_tools=false`, and a nonempty file `read_roots` set.
+The original model request must have advertised the exact current
+registered Python source tool schema, and its source event must be the
+current authoritative, hash-linked provider response. All other tool
+names, delegated tools and same-named substitute tool classes are refused.
+
+After the native call's arguments pass the registered closed schema, the
+existing filesystem implementation resolves and checks the source path
+against the configured read roots. The original source itself is **parsed
+as an AST**, not imported or executed. The result requires original
+`file_read_requested` and `filesystem_read` generated events, recorded in
+the active session after the native `tool_called` and before the native
+`tool_result`. Generated effects, context mutations, additional event
+kinds and derived file writes are refused instead of being treated as
+read-only. The completed result includes an independently verifiable
+source SHA, exact top-level declarations and counts. When the file is
+missing, outside scope, a symlink escape or contains invalid Python,
+the original native attempted call is recorded as `tool_error` and may
+not be replayed with the same provider-issued ID or fabricated as success.
+
+Focused source tests use a real permitted Python file containing top-level
+functions and a module-level file-writing statement. They observe the
+correct AST names/counts and original filesystem event hashes, while
+confirming that no module-level statement is executed, no file is
+written and the original source bytes do not change. Distinct negative
+tests cover a missing file, an outside-root file, a symlink escape,
+invalid source syntax, missing read permission, a widened or altered
+schema, a revoked provider acceptance, cancellation and a same-named
+malicious replacement tool class. The normal PURE calculator path remains
+separately tested and cannot silently gain stateful or side-effect rights.
+
+This is an **actual registered local file-read tool test from synthetic
+provider source evidence**, not a claim that the resident model issued or
+correctly completed a provider-native read request. Until a separate
+broker-admitted, genuinely model-originated native tool round-trip is
+independently verified with exact owner/user authority, the two new
+helper entry points remain off the production JSON-action path and do
+not authorize general native tool execution or external effects.
