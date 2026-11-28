@@ -33,6 +33,27 @@ class ModelClientError(RuntimeError):
     pass
 
 
+class ModelInferenceEffectUncertainError(ModelClientError):
+    """Typed no-replay error for a failed inference effect with unknown status.
+
+    Distinguish a lower-level ValueError from a model *output validation*
+    error: an outer semantic recovery loop may legitimately regenerate a
+    completed-but-invalid JSON answer, but must never regenerate a model
+    request whose original streamed/provider effect is uncertain.
+    """
+    network_request_sent = "unknown"
+
+
+class ModelStreamProtocolError(ModelClientError):
+    """Provider response began but failed to produce a valid committed stream.
+
+    A malformed event, provider stream error or missing completion content is
+    NOT proof that the original model request was never received. It is a
+    known post-send effect boundary, never an automatic semantic retry.
+    """
+    network_request_sent = True
+
+
 class ModelGenerationWallTimeout(requests.ReadTimeout):
     """A sent request reached its absolute generation deadline.
 
@@ -150,6 +171,28 @@ def model_service_unavailable(error: BaseException) -> bool:
             504,
         }
     return False
+
+
+def model_inference_transport_effect_uncertain(error: BaseException) -> bool:
+    """Whether a failed INFERENCE send may already have reached its provider.
+
+    Read-only model metadata/tokenizer discovery may safely retry generic
+    transport failures, but a model-completion POST is a distinct, potentially
+    effectful operation: a read timeout, lost socket, proxy HTTP status or
+    incomplete stream does not prove the server never began generation.
+    The one standard requests ConnectTimeout explicitly occurs before the
+    connection is established; it can retain the existing bounded retry.
+    A known pre-send native slot admission refusal is handled separately by
+    the owning controller. No uncertain inference request may be replayed.
+    """
+    if isinstance(error, (requests.ConnectTimeout, ModelBackendSlotAdmissionError)):
+        return False
+    if isinstance(error, (requests.RequestException, OSError, ModelClientError, ValueError)):
+        # Raw socket errors, decoding/stream-protocol failures and unexpected
+        # client protocol errors may surface AFTER the original POST, too.
+        # Avoid silently replaying them under a generic semantic retry.
+        return True
+    return getattr(error, "network_request_sent", None) is True
 
 
 class ModelHTTPError(requests.HTTPError):
@@ -1490,11 +1533,11 @@ class LlamaCppClient:
                 try:
                     item = json.loads(line)
                 except json.JSONDecodeError as exc:
-                    raise ModelClientError(f"Unexpected streamed completion line: {raw_line!r}") from exc
+                    raise ModelStreamProtocolError(f"Unexpected streamed completion line: {raw_line!r}") from exc
                 if not isinstance(item, dict):
-                    raise ModelClientError(f"Unexpected streamed completion item: {item!r}")
+                    raise ModelStreamProtocolError(f"Unexpected streamed completion item: {item!r}")
                 if item.get("error"):
-                    raise ModelClientError(f"Streamed completion failed: {item['error']!r}")
+                    raise ModelStreamProtocolError(f"Streamed completion failed: {item['error']!r}")
                 last_body = item
                 try:
                     native_tool_calls.add(item)
@@ -1642,7 +1685,7 @@ class LlamaCppClient:
             failure.original_native_fragments = native_tool_calls.validated_native_fragments
             raise failure
         if not content_parts and "content" not in last_body and not _chat_content(last_body):
-            raise ModelClientError(f"Streamed completion response missing content: {last_body!r}")
+            raise ModelStreamProtocolError(f"Streamed completion response missing content: {last_body!r}")
         elapsed_seconds = round(time.monotonic() - started, 3)
         body = dict(last_body)
         body["content"] = "".join(content_parts) or _chat_content(last_body)

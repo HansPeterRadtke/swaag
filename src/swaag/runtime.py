@@ -85,6 +85,8 @@ from swaag.model import (
     ModelGenerationWallTimeout,
     ModelNativeToolResponseUnsupported,
     model_service_unavailable,
+    model_inference_transport_effect_uncertain,
+    ModelInferenceEffectUncertainError,
     uses_chat_completions_transport,
 )
 from swaag.preemption import (
@@ -10353,6 +10355,46 @@ class AgentRuntime:
                         error="model_generation_wall_deadline_exceeded",
                     )
                     self.preemption.clear_active(state.session_id, call_id)
+                    raise
+                if model_inference_transport_effect_uncertain(exc):
+                    # The model-completion HTTP POST may have reached the
+                    # provider, even when the client saw ReadTimeout, a broken
+                    # connection or a 503/504 proxy response. A backend-wide
+                    # availability check cannot establish this request's
+                    # absence. Do not automatically replay an uncertain model
+                    # effect or label it definitely unavailable. Unlike this
+                    # branch, idempotent metadata/tokenization operations may
+                    # still retry their own transient transport failures.
+                    guard.record("model_call_failed", {
+                        "call_id": call_id,
+                        "kind": prepared.assembly.kind,
+                        "prompt_mode": prepared.prompt_mode,
+                        "attempt": total_attempt,
+                        "error": "model_inference_transport_effect_uncertain_no_retry",
+                        "error_type": type(exc).__name__,
+                        "model_http_request_sent": "unknown",
+                        "provider_effect_uncertain": True,
+                        "completion_result_verified": False,
+                        "automatic_retry_suppressed": True,
+                        "evidence": failure_evidence,
+                    })
+                    guard.require_all("model_request_sent", "model_call_failed")
+                    self._finish_inference(
+                        state, inference_request.request_id,
+                        status="failed",
+                        error="model_inference_transport_effect_uncertain_no_retry",
+                    )
+                    self.preemption.clear_active(state.session_id, call_id)
+                    if isinstance(exc, ValueError):
+                        # Outer action loops intentionally catch ValueError to
+                        # re-prompt after a *completed* malformed JSON answer.
+                        # This ValueError instead happened while sending or
+                        # decoding an INCOMPLETE provider request. Retyping
+                        # prevents a second copy of that uncertain model POST.
+                        raise ModelInferenceEffectUncertainError(
+                            "Model inference effect uncertain after provider transport; "
+                            "no automatic replay is permitted"
+                        ) from exc
                     raise
                 if model_service_unavailable(exc):
                     transient_attempts += 1
