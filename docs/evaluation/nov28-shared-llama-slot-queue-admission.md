@@ -8,6 +8,36 @@ Read-only `systemctl show` of the resident model service showed `llama-server ..
 
 SWAAG's existing `BackendActivityMonitor` correctly discloses `request_attribution=backend_only`: its `/slots` counters show progress of **some server generation**, not necessarily the SWAAG caller. Prior to this change, the client could treat that backend-wide progress as evidence sufficient to keep its local watchdog alive, although the absolute generation deadline still enforced a final stop. An active server slot, logical RAM/CPU resource-broker reservation, or model process health is **not** evidence that a specific model request has started inference or will finish. The two original failed one-use runs recorded `ReadTimeout` and `model_unavailable`; they did not receive usable model outputs and were independently rejected.
 
+## Distinguish a genuine absolute model-generation deadline from service failure
+
+The two original failed tasks also exposed a separate SWAAG failure-classification
+problem. The client raised a normal transport `ReadTimeout` when its own
+absolute generation deadline expired; the controller's generic transport
+classifier then recorded a transient `model_unavailable`, even though actual
+server logs showed processing and partial generation. This masks the
+operational distinction between an unreachable backend and a healthy but
+queued/slow/nonterminating model task. The source now raises a distinct,
+backwards-`ReadTimeout`-compatible `ModelGenerationWallTimeout` for the
+**absolute** generation-wall limit. Unlike a generic network outage, this
+outcome means the HTTP model request may already have reached the provider
+and any partial response is **not** a committed valid action. The controller
+records the exact original error category, `model_http_request_sent=true`,
+`completion_result_verified=false` and `automatic_retry_suppressed=true`,
+then fails rather than automatically sending the same uncertain effect again.
+Ordinary connection failures and transport timeouts remain classified under
+the preexisting temporary-unavailable path. Previous frozen original journals
+are not rewritten, replayed or relabeled as new-model tests. This classification
+change does not guarantee that the provider stops generating, nor that the
+shared llama.cpp slot becomes available immediately after client cancellation.
+
+A real local loopback HTTP fixture emits an indefinitely open, fake
+server-sent stream with transport keepalives, exercising the absolute wall
+watchdog; the correct typed failure occurs without any resident-model request.
+A separate controller test verifies the persisted failure event, original
+request presence and absence of implicit provider retry even if the configured
+generic model retry count permits multiple attempts. Broader existing
+streaming, preemption and history tests must be rerun before publication.
+
 ## Verified conservative mitigation
 
 An optional `model.llama_cpp_idle_slot_wait_seconds` setting is added, **off by default**. When explicitly enabled for a known llama.cpp model provider, SWAAG starts a bounded, read-only activity monitor and requires a recent, structurally valid `/slots` report that has at least one `is_processing=false` slot **before** opening any model HTTP request. If every slot is busy, the sample is stale or unsupported, or the period is exhausted, the client refuses admission with a distinct `ModelBackendSlotAdmissionError` carrying `network_request_sent=false`. The runtime records a durable `model_call_failed` with `model_http_request_sent=false`, no response or tool effect, and **no implicit retry** for that known pre-dispatch refusal; the caller may schedule an independently authorized, fresh task instead of treating a refused admission as an uncertain provider result. An actual cancellation during pre-dispatch waiting aborts before sending. The bounded wait is separate from and **does not consume** the actual model generation wall deadline. This does not wait for or restart a shared model service, stop another user, or bypass the broker. It cannot provide an atomic exclusive-slot guarantee: another client may race into the apparently idle slot immediately afterward.

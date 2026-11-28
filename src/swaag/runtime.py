@@ -82,6 +82,7 @@ from swaag.model import (
     ModelClient,
     ModelClientError,
     ModelBackendSlotAdmissionError,
+    ModelGenerationWallTimeout,
     model_service_unavailable,
     uses_chat_completions_transport,
 )
@@ -10283,6 +10284,32 @@ class AgentRuntime:
                         state, inference_request.request_id,
                         status="failed",
                         error="backend_slot_admission_refused_before_send",
+                    )
+                    self.preemption.clear_active(state.session_id, call_id)
+                    raise
+                if isinstance(exc, ModelGenerationWallTimeout):
+                    # The provider HTTP request WAS sent and the server may
+                    # have produced uncommitted partial output before its
+                    # absolute deadline. Do not relabel this as model service
+                    # unavailable, and NEVER replay its uncertain effect as
+                    # an automatic transient-recovery attempt.
+                    guard.record("model_call_failed", {
+                        "call_id": call_id,
+                        "kind": prepared.assembly.kind,
+                        "prompt_mode": prepared.prompt_mode,
+                        "attempt": total_attempt,
+                        "error": "model_generation_wall_deadline_exceeded",
+                        "error_type": type(exc).__name__,
+                        "model_http_request_sent": True,
+                        "completion_result_verified": False,
+                        "automatic_retry_suppressed": True,
+                        "evidence": failure_evidence,
+                    })
+                    guard.require_all("model_request_sent", "model_call_failed")
+                    self._finish_inference(
+                        state, inference_request.request_id,
+                        status="failed",
+                        error="model_generation_wall_deadline_exceeded",
                     )
                     self.preemption.clear_active(state.session_id, call_id)
                     raise

@@ -28,6 +28,18 @@ class ModelClientError(RuntimeError):
     pass
 
 
+class ModelGenerationWallTimeout(requests.ReadTimeout):
+    """A sent request reached its absolute generation deadline.
+
+    This is NOT evidence of service unavailability: a shared model may have
+    been queuing, pre-filling or decoding. The original provider effect is
+    uncertain, so this must not be automatically replayed as a transient
+    connection failure. It remains a requests.ReadTimeout subtype for callers
+    already handling transport timeouts.
+    """
+    network_request_sent = True
+
+
 class ModelBackendSlotAdmissionError(ModelClientError):
     """Verified bounded pre-dispatch refusal; no model HTTP request was sent.
 
@@ -94,6 +106,10 @@ class ModelClient(Protocol):
 
 def model_service_unavailable(error: BaseException) -> bool:
     """Classify transport-specific temporary model-service failures for neutral callers."""
+    if isinstance(error, ModelGenerationWallTimeout):
+        # A healthy server can still run out this absolute request deadline;
+        # it is not evidence of unavailability or proof a retry is safe.
+        return False
     if isinstance(error, (requests.ConnectionError, requests.Timeout)):
         return True
     if isinstance(error, requests.HTTPError):
@@ -1167,7 +1183,16 @@ class LlamaCppClient:
         deadline = started + wait_limit
         last_state = "no_verified_slot_sample"
         while True:
-            if cancel_check is not None and cancel_check():
+            try:
+                cancelled = bool(cancel_check()) if cancel_check is not None else False
+            except Exception as exc:
+                # Unknown cancellation state is NOT authorization to enqueue.
+                # Fail closed before sending the model HTTP request.
+                raise ModelBackendSlotAdmissionError(
+                    "Cancellation authority could not be verified during slot admission; "
+                    "the model HTTP request was NOT sent"
+                ) from exc
+            if cancelled:
                 raise ModelCallPreempted(
                     "Model admission cancelled before any provider model request was sent"
                 )
@@ -1381,7 +1406,7 @@ class LlamaCppClient:
             if watcher is not None:
                 watcher.join()
             if hard_deadline_observed.is_set():
-                raise requests.ReadTimeout(
+                raise ModelGenerationWallTimeout(
                     f"Generation exceeded absolute {hard_generation_seconds:.1f}s wall deadline; "
                     "the incomplete model output is not a committed action"
                 ) from exc
@@ -1496,7 +1521,7 @@ class LlamaCppClient:
                     break
         except requests.Timeout as exc:
             if hard_deadline_observed.is_set():
-                raise requests.ReadTimeout(
+                raise ModelGenerationWallTimeout(
                     f"Generation exceeded absolute {hard_generation_seconds:.1f}s wall deadline; "
                     "the incomplete model output is not a committed action"
                 ) from exc
@@ -1509,7 +1534,7 @@ class LlamaCppClient:
             raise requests.ReadTimeout(f"No streamed model token/event for {token_timeout_seconds:.1f} seconds") from exc
         except (requests.RequestException, OSError, ValueError) as exc:
             if hard_deadline_observed.is_set():
-                raise requests.ReadTimeout(
+                raise ModelGenerationWallTimeout(
                     f"Generation exceeded absolute {hard_generation_seconds:.1f}s wall deadline; "
                     "the incomplete model output is not a committed action"
                 ) from exc
@@ -1522,7 +1547,7 @@ class LlamaCppClient:
             raise
         except Exception as exc:
             if hard_deadline_observed.is_set():
-                raise requests.ReadTimeout(
+                raise ModelGenerationWallTimeout(
                     f"Generation exceeded absolute {hard_generation_seconds:.1f}s wall deadline; "
                     "the incomplete model output is not a committed action"
                 ) from exc
@@ -1544,7 +1569,7 @@ class LlamaCppClient:
             if callable(close):
                 close()
         if hard_deadline_observed.is_set():
-            raise requests.ReadTimeout(
+            raise ModelGenerationWallTimeout(
                 f"Generation exceeded absolute {hard_generation_seconds:.1f}s wall deadline; "
                 "the incomplete model output is not a committed action"
             )

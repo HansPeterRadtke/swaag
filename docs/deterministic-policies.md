@@ -25,6 +25,12 @@ why they stay mechanical.
   reduced. Exhaustion fails explicitly instead of dropping source material.
 - Retry counts, connect/token timeouts, and backoff limit transport failure.
   They never convert a failed call into a semantic answer.
+- The absolute **model generation** wall deadline is a separate failure from
+  backend connectivity. Its incomplete response is never converted to an
+  action, and it is not automatically retried as a temporary model outage:
+  that HTTP request may already have begun inference. A bounded pre-dispatch
+  idle-slot admission refusal, by contrast, records that no model HTTP
+  request was actually sent. Both exact effect boundaries remain durable.
 - Per-turn action limits and counts of identical observed tool errors or rejected
   completion verdicts prevent infinite repeated inference. These limits stop
   with a truthful **incomplete** user-visible response; they never declare
