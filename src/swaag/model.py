@@ -67,6 +67,7 @@ class ModelNativeToolResponseUnsupported(ModelClientError):
         )
         self.calls = calls
         self.detail = detail
+        self.original_native_fragments: tuple[dict[str, Any], ...] = ()
 
 
 class ModelBackendSlotAdmissionError(ModelClientError):
@@ -1498,9 +1499,11 @@ class LlamaCppClient:
                 try:
                     native_tool_calls.add(item)
                 except NativeToolCallProtocolError as exc:
-                    raise ModelNativeToolResponseUnsupported(
+                    failure = ModelNativeToolResponseUnsupported(
                         detail="malformed_provider_native_tool_stream"
-                    ) from exc
+                    )
+                    failure.original_native_fragments = native_tool_calls.validated_native_fragments
+                    raise failure from exc
                 finish_reason = _completion_finish_reason(item) or finish_reason
                 usage = item.get("usage")
                 if isinstance(usage, dict):
@@ -1627,13 +1630,17 @@ class LlamaCppClient:
             try:
                 completed_native_calls = native_tool_calls.finish()
             except NativeToolCallProtocolError as exc:
-                raise ModelNativeToolResponseUnsupported(
+                failure = ModelNativeToolResponseUnsupported(
                     detail="incomplete_provider_native_tool_stream"
-                ) from exc
-            raise ModelNativeToolResponseUnsupported(
+                )
+                failure.original_native_fragments = native_tool_calls.validated_native_fragments
+                raise failure from exc
+            failure = ModelNativeToolResponseUnsupported(
                 calls=completed_native_calls,
                 detail="provider_tool_calls_without_native_action_contract",
             )
+            failure.original_native_fragments = native_tool_calls.validated_native_fragments
+            raise failure
         if not content_parts and "content" not in last_body and not _chat_content(last_body):
             raise ModelClientError(f"Streamed completion response missing content: {last_body!r}")
         elapsed_seconds = round(time.monotonic() - started, 3)

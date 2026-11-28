@@ -29,7 +29,8 @@ or `message.tool_calls` in provider responses. If they arrive under the
 current JSON-content action protocol, it raises a typed
 `ModelNativeToolResponseUnsupported` before any execution or synthetic
 `role=tool` message. The controller stores the actual provider-generated
-call IDs, exact original bounded argument JSON and hashes in its private,
+call IDs, exact original accepted native stream fragments, bounded
+reconstructed argument JSON and hashes in its private,
 hash-linked original `model_call_failed` event, labels that the model HTTP
 request **was sent**, records `native_tool_dispatch_allowed=false`, and
 suppresses automatic retransmission of that already-completed provider

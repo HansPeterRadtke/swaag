@@ -50,6 +50,11 @@ def test_actual_native_chat_sse_stream_preserves_provider_tool_id_and_args_but_d
     assert error.value.network_request_sent is True
     assert error.value.detail=='provider_tool_calls_without_native_action_contract'
     assert len(error.value.calls)==1
+    fragments=error.value.original_native_fragments
+    assert len(fragments)==2
+    assert fragments[0]['id']==original_id
+    assert fragments[0]['function']['arguments']=='{"expression":"'
+    assert fragments[1]['function']['arguments']=='11 + 3"}'
     actual=error.value.calls[0]
     assert actual.provider_call_id==original_id
     assert actual.index==0
@@ -96,10 +101,17 @@ def test_runtime_records_actual_provider_generated_call_ids_and_disallows_retry_
     original_arg='{"expression":"11+3"}'
     original=NativeToolCallEvidence(index=0,provider_call_id='call_immutable_native_stream_7',
         function_name='calculator',argument_json=original_arg,arguments={'expression':'11+3'})
+    original_fragments=(
+        {'index':0,'id':original.provider_call_id,'type':'function',
+         'function':{'name':'calculator','arguments':'{"expression":"'}},
+        {'index':0,'function':{'arguments':'11+3"}'}},
+    )
     class NativeResponseClient(FakeModelClient):
         def send_completion(self,payload,**kwargs):
             self.requests.append(payload)
-            raise ModelNativeToolResponseUnsupported(calls=(original,))
+            raised=ModelNativeToolResponseUnsupported(calls=(original,))
+            raised.original_native_fragments=original_fragments
+            raise raised
     cfg=make_config(model__max_retries=4,model__context_limit=32000)
     cfg.sessions.root=tmp_path/'sessions'
     cfg.runtime.completion_evaluation_enabled=False
@@ -119,6 +131,7 @@ def test_runtime_records_actual_provider_generated_call_ids_and_disallows_retry_
     assert failure['native_tool_dispatch_allowed'] is False
     assert failure['automatic_retry_suppressed'] is True
     assert failure['error_type']=='ModelNativeToolResponseUnsupported'
+    assert failure['provider_native_tool_fragments']==list(original_fragments)
     assert failure['provider_native_tool_calls']==[{
         'index':0,'provider_call_id':original.provider_call_id,
         'function_name':'calculator','argument_json':original_arg,

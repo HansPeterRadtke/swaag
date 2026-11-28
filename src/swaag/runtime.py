@@ -10302,6 +10302,9 @@ class AgentRuntime:
                         "error": "provider_native_tool_calls_without_authorized_adapter",
                         "error_type": type(exc).__name__,
                         "provider_native_tool_detail": exc.detail,
+                        "provider_native_tool_fragments": [
+                            dict(fragment) for fragment in exc.original_native_fragments
+                        ],
                         "provider_native_tool_calls": [
                             {
                                 "index": native.index,

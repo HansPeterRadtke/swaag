@@ -28,6 +28,15 @@ def test_interleaved_two_real_native_indexed_tool_calls_preserve_provider_genera
     assert stream.saw_any
     finalized=stream.finish()
     assert len(finalized)==2
+    frames = stream.validated_native_fragments
+    assert len(frames)==4
+    assert frames[0]['id']=='call_authoritative_A07'
+    assert frames[0]['function']['arguments']=='{"path":"tests/'
+    assert frames[-1]['function']['arguments']=='test_native_tool_protocol.py"}'
+    # External mutation of a returned metadata projection must not rewrite
+    # the original accepted stream evidence.
+    copy=dict(frames[0]);copy['function']['arguments']='tampered external view'
+    assert stream.validated_native_fragments[0]['function']['arguments']=='{"path":"tests/'
     assert finalized[0].provider_call_id=='call_authoritative_A07'
     assert finalized[1].provider_call_id=='call_authoritative_B08'
     assert [x.function_name for x in finalized]==['python_source_structure','calculator']

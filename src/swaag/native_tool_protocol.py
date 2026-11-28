@@ -9,6 +9,7 @@ user authority must be validated by the owning runtime independently.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import copy
 import hashlib
 import json
 import math
@@ -98,10 +99,18 @@ class NativeToolCallAccumulator:
         self.max_chunks = max_chunks
         self._chunks = 0
         self._calls: dict[int, _PartialCall] = {}
+        # Preserve the exact validated native fields of each original stream
+        # fragment separately from the final assembled result, without
+        # retaining unrelated provider metadata or unbounded response frames.
+        self._fragments: list[dict[str, Any]] = []
 
     @property
     def saw_any(self) -> bool:
         return bool(self._calls)
+
+    @property
+    def validated_native_fragments(self) -> tuple[dict[str, Any], ...]:
+        return tuple(copy.deepcopy(self._fragments))
 
     def add(self, item: dict[str, Any]) -> None:
         choices = item.get("choices")
@@ -154,8 +163,14 @@ class NativeToolCallAccumulator:
             kind = delta.get("type")
             if kind is not None and kind != "function":
                 raise NativeToolCallProtocolError("Only function tool-call type is supported")
+            fragment = {"index": index}
+            if call_id is not None:
+                fragment["id"] = call_id
+            if kind is not None:
+                fragment["type"] = kind
             function = delta.get("function")
             if function is None:
+                self._fragments.append(fragment)
                 continue
             if not isinstance(function, dict):
                 raise NativeToolCallProtocolError("Provider function payload must be an object")
@@ -174,6 +189,13 @@ class NativeToolCallAccumulator:
                 if part.argument_chars > self.max_argument_chars:
                     raise NativeToolCallProtocolError("Provider function argument payload exceeds limit")
                 part.arguments.append(raw)
+            original_function = {}
+            if name is not None:
+                original_function["name"] = name
+            if raw is not None:
+                original_function["arguments"] = raw
+            fragment["function"] = original_function
+            self._fragments.append(fragment)
 
     def finish(self) -> tuple[NativeToolCallEvidence, ...]:
         if not self._calls:
