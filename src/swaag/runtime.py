@@ -58,6 +58,8 @@ from swaag.grammar import (
     communication_status_contract,
     orchestrator_interaction_contract,
     completion_evaluation_contract,
+    completion_evaluation_branch_contract,
+    normalize_completion_evaluation_branch,
     completion_verdict_contract,
     evidence_projection_contract,
     response_word_count_repair_contract,
@@ -3123,16 +3125,20 @@ class AgentRuntime:
                 not in reexpanded_evidence
             ]
             single_verdict = self._single_responsibility_mode()
+            disjoint_decision_schema = (
+                not single_verdict
+                and bool(self.config.runtime.completion_structured_decision_schema)
+            )
+            available_source_pairs = [
+                (str(item["source_kind"]), str(item["source_id"]))
+                for item in available_sources
+            ]
             contract = (
                 completion_verdict_contract()
                 if single_verdict
-                else completion_evaluation_contract(
-                    (
-                        str(item["source_kind"]),
-                        str(item["source_id"]),
-                    )
-                    for item in available_sources
-                )
+                else completion_evaluation_branch_contract(available_source_pairs)
+                if disjoint_decision_schema
+                else completion_evaluation_contract(available_source_pairs)
             )
             displayed_evidence_sources = (
                 self._foreground_evidence_catalog(available_sources)
@@ -3218,7 +3224,9 @@ class AgentRuntime:
                 self.prompts.build_completion_verdict_prompt(**prompt_kwargs)
                 if single_verdict
                 else self.prompts.build_completion_evaluation_prompt(
-                    **prompt_kwargs, evidence_source_inventory=displayed_evidence_sources
+                    **prompt_kwargs,
+                    evidence_source_inventory=displayed_evidence_sources,
+                    disjoint_decision_schema=disjoint_decision_schema,
                 )
             )
             compilation = self._compile_context(
@@ -3316,6 +3324,12 @@ class AgentRuntime:
                     last_compilation = compilation
                     minimum_output_tokens = exc.minimum_output_tokens
                 else:
+                    # The model's ORIGINAL nested JSON was already schema-
+                    # validated and recorded by the inference client. Flatten
+                    # only controller-facing fields, without adding evidence or
+                    # silently normalizing any contradictory model claim.
+                    if disjoint_decision_schema:
+                        payload = normalize_completion_evaluation_branch(payload)
                     requested_sources = payload.get("evidence_requests", [])
                     if requested_sources:
                         # A request for more evidence is never a completed
@@ -3500,6 +3514,12 @@ class AgentRuntime:
                         "projected_source_event_sequences": sorted(projections),
                         "specialist_evidence_required": bool(specialist_rows),
                         "completion_claim_inconsistent": completion_claim_inconsistent,
+                        "completion_wire_contract": (
+                            "disjoint_decision_branch_v1"
+                            if disjoint_decision_schema else
+                            "single_boolean_v1" if single_verdict else
+                            "legacy_flat_completion_v1"
+                        ),
                         "model_claimed_complete": bool(payload.get("complete", False)),
                         "model_reported_reason": (
                             str(payload.get("reason", "")) if not single_verdict else ""

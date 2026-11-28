@@ -379,6 +379,68 @@ def completion_evaluation_contract(
 
 
 
+def completion_evaluation_branch_contract(
+    evidence_sources: Iterable[tuple[str, str]] = (),
+) -> ContractSpec:
+    """Provider-portable disjoint completion/remaining-work decision branches.
+
+    Nested anyOf is in our supported JSON-schema subset; root anyOf,
+    conditional if/then, maxItems and const are NOT supported. A successful
+    outcome has no remaining_work key at all, so the model cannot produce
+    complete=true with a contradictory nonempty array. An incomplete outcome
+    must include the remaining_work field. Evidence-retrieval requests remain
+    separately scoped to exact available (kind,id) pairs.
+    """
+    sources_by_kind: dict[str, list[str]] = {}
+    for kind, source_id in evidence_sources:
+        identifiers = sources_by_kind.setdefault(str(kind), [])
+        if str(source_id) not in identifiers:
+            identifiers.append(str(source_id))
+    properties: dict[str, dict[str, Any]] = {
+        "decision": {
+            "anyOf": [
+                _closed_object({
+                    "complete": {"type": "boolean", "enum": [True]},
+                    "reason": _string(),
+                }),
+                _closed_object({
+                    "complete": {"type": "boolean", "enum": [False]},
+                    "reason": _string(),
+                    "remaining_work": _array(_string()),
+                }),
+            ],
+        },
+    }
+    if sources_by_kind:
+        request_variants = [
+            _closed_object({
+                "source_kind": {"type": "string", "enum": [kind]},
+                "source_id": {"type": "string", "enum": ids},
+                "purpose": _string(),
+                "literal_query": _string(),
+            })
+            for kind, ids in sources_by_kind.items()
+        ]
+        properties["evidence_requests"] = _array({"anyOf": request_variants})
+    return _contract("completion_evaluation_branch_v1", _closed_object(properties))
+
+
+def normalize_completion_evaluation_branch(payload: dict[str, Any]) -> dict[str, Any]:
+    """Extract flat controller fields after portable-schema validation.
+
+    The provider's original nested JSON is retained verbatim in durable model
+    response history. No fabricated proof or information is added here.
+    """
+    decision = payload["decision"]
+    return {
+        "complete": decision["complete"],
+        "reason": decision["reason"],
+        "remaining_work": decision.get("remaining_work", []),
+        **({"evidence_requests": payload["evidence_requests"]}
+           if "evidence_requests" in payload else {}),
+    }
+
+
 def agent_capability_selection_contract(capability_names: Iterable[str]) -> ContractSpec:
     """One semantic responsibility: choose one existing capability identity."""
     names = sorted({str(name) for name in capability_names if str(name).strip() and str(name) != "load_tools"})

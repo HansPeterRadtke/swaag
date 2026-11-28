@@ -74,6 +74,9 @@ class RuntimeConfig:
     lean_on_overflow: bool
     max_validation_recovery_cycles: int
     completion_evaluation_enabled: bool
+    # Explicitly opt into nested, disjoint portable completion decision schema.
+    # Retain historic flat wire contract until separately qualified on real models.
+    completion_structured_decision_schema: bool = False
     max_pending_controls: int = 256
     max_pending_inference: int = 256
     max_open_questions: int = 128

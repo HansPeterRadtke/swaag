@@ -814,6 +814,7 @@ class PromptBuilder:
         evidence_source_inventory: list[dict] | None = None,
         reexpanded_evidence_rows: list[dict] | None = None,
         reexpanded_evidence_projections: dict[str, str] | None = None,
+        disjoint_decision_schema: bool = False,
     ) -> PromptAssembly:
         system_prompt = self._load_template(self._config.prompts.completion_evaluation_system_template)
         user_components = [
@@ -912,6 +913,20 @@ class PromptBuilder:
                     self._config.prompts.completion_evaluation_template
                 ),
             ),
+            *([PromptComponent(
+                name="completion_disjoint_wire_contract",
+                category="instruction",
+                text=(
+                    "\nThe active structured schema uses `decision`, a disjoint branch. "
+                    "To verify complete, return decision={complete:true,reason:string} "
+                    "WITHOUT remaining_work. To report incomplete, return "
+                    "decision={complete:false,reason:string,remaining_work:string[]}. "
+                    "If evidence_requests exists in the schema, provide [] unless "
+                    "specific exact sources need retrieval. The result must follow the "
+                    "actual structured schema, not a legacy flat format. Do not infer "
+                    "task success from a valid JSON shape.\n"
+                ),
+            )] if disjoint_decision_schema else []),
         ]
         return self._assemble_with_system(
             "completion_evaluation",

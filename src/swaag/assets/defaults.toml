@@ -94,6 +94,9 @@ max_turn_actions = 32
 max_identical_tool_failures = 3
 max_completion_rejections = 3
 completion_evaluation_enabled = true
+# New portable nested anyOf schema makes contradictory complete+remaining_work
+# outputs unrepresentable. Opt-in until genuine model/API acceptance is verified.
+completion_structured_decision_schema = false
 # Durable unresolved-question capacity: reject additions, never silently discard.
 # Higher limits retain more open questions but consume more model context.
 # Positive counts: pending controls per session and nonterminal requests per backend.
