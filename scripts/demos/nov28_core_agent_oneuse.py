@@ -220,7 +220,11 @@ def check_preflight(repo: Path, folder: Path) -> dict:
 def broker_admitted(lease_id: str) -> dict:
     if not isinstance(lease_id, str) or not lease_id.startswith("rb_"):
         raise ValueError("A verified live broker reservation id is mandatory")
-    data = subprocess.check_output(["/data/bin/resource-broker", "status"], timeout=9, text=True)
+    # Cross-host Raspi control-plane readbacks sometimes exceed nine seconds
+    # under concurrent workloads; this is a read-only verification deadline,
+    # NOT permission to reuse stale data or skip the live lease/expiry checks.
+    # If the thirty-second read still fails, no one-use marker/model send occurs.
+    data = subprocess.check_output(["/data/bin/resource-broker", "status"], timeout=30, text=True)
     status = json.loads(data)
     records = status.get("machines", {}).get("thor", {}).get("requests", [])
     for item in records:

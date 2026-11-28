@@ -81,6 +81,29 @@ def test_broker_verification_never_promotes_queued_or_other_owner(monkeypatch):
             broker_admitted(lease)
 
 
+def test_broker_status_readback_retains_bounded_wait_and_never_fakes_denied_lease(monkeypatch):
+    import time
+    lease = 'rb_current_original_no_replay'
+    queries = []
+    def fast_read(command, **kwargs):
+        queries.append((command, kwargs))
+        assert command == ['/data/bin/resource-broker', 'status']
+        assert kwargs['timeout'] == 30 and kwargs['text'] is True
+        return json.dumps({'machines':{'thor':{'requests':[
+            {'request_id':lease,'owner':BROKER_OWNER,'state':'active','expires_at':time.time()+1800}
+        ]}}})
+    monkeypatch.setattr(subprocess,'check_output',fast_read)
+    assert broker_admitted(lease)['state']=='active'
+    assert len(queries)==1
+    def unavailable(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+    monkeypatch.setattr(subprocess,'check_output',unavailable)
+    with pytest.raises(subprocess.TimeoutExpired):
+        broker_admitted(lease)
+    # A timeout is NEVER converted to a fabricated active lease, or a
+    # permission fallback. No model effects are ever triggered by this test.
+
+
 def test_independent_oracle_cannot_run_on_prepared_untouched_source(tmp_path):
     repo = _fresh_repo(tmp_path)
     folder = tmp_path / "private"
