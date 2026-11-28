@@ -34,6 +34,8 @@ SOURCES = (
 MISSING = "tests/test_retired_history_policy_20261127.py"
 ALLOWLIST = ["python_source_structure", "calculator"]
 OPTIN = "SWAAG_NOV28_AST_ACCEPTANCE_ONCE"
+SCHEMA_ID = "swaag-core-ast-holdout-oneuse-v1"
+SESSION_NAME = "ast-source-holdout-fresh-oneuse"
 
 
 def validated_private_model_url() -> str:
@@ -144,7 +146,7 @@ def prepare(repo: Path, folder: Path) -> dict:
     task = prompt_text().encode()
     source_rev = git(repo, "rev-parse", "HEAD")
     manifest = {
-        "schema": "swaag-core-ast-holdout-oneuse-v1", "source_revision": source_rev,
+        "schema": SCHEMA_ID, "source_revision": source_rev,
         "repo": str(repo), "sources": checks, "controlled_error": MISSING,
         "tool_names": ALLOWLIST, "model": MODEL, "model_url": MODEL_URL,
         "task_sha256": sha(task), "config_sha256": sha(config),
@@ -163,7 +165,7 @@ def preflight(repo: Path, folder: Path) -> dict:
         raise ValueError("No valid private one-use evidence directory")
     manifest = json.loads((folder / "manifest.json").read_text())
     validated_private_model_url()
-    if (manifest.get("schema") != "swaag-core-ast-holdout-oneuse-v1"
+    if (manifest.get("schema") != SCHEMA_ID
             or manifest.get("repo") != str(repo)
             or manifest.get("source_revision") != git(repo, "rev-parse", "HEAD")
             or manifest.get("sources") != source_checks(repo)
@@ -231,7 +233,7 @@ def run(repo: Path, folder: Path, lease_id: str, max_wall: int) -> int:
         if [item.get("id") for item in discovered.get("data", [])] != [MODEL]:
             raise ValueError("Private resident model alias has changed")
         command = [sys.executable,"-m","swaag","--config",str(folder / "config.toml"),
-                   "ask","--session","ast-source-holdout-fresh-oneuse"]
+                   "ask","--session",SESSION_NAME]
         fd = os.open(folder / "console.log",os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,0o600)
         with (folder / "task.txt").open("rb") as inp, os.fdopen(fd,"wb") as out:
             fd = -1

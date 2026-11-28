@@ -27,14 +27,21 @@ def _blob(repo: Path, revision: str, name: str) -> bytes:
                                     revision + ":" + name],timeout=12)
 
 
-def verify(repo: Path, folder: Path) -> dict:
+def verify(
+    repo: Path,
+    folder: Path,
+    *,
+    sources: tuple[str, ...] = SOURCES,
+    missing: str = MISSING,
+    schema_id: str = "swaag-core-ast-holdout-oneuse-v1",
+) -> dict:
     if not folder.is_dir() or folder.is_symlink():
         raise ValueError("Missing private source-backed run")
     manifest = json.loads((folder / "manifest.json").read_text())
-    if (manifest.get("schema") != "swaag-core-ast-holdout-oneuse-v1"
+    if (manifest.get("schema") != schema_id
             or manifest.get("repo") != str(repo)
             or manifest.get("tool_names") != ALLOWLIST
-            or manifest.get("controlled_error") != MISSING
+            or manifest.get("controlled_error") != missing
             or manifest.get("tool_side_effects_enabled") is not False):
         raise ValueError("Unauthorized or changed test identity")
     if (manifest["task_sha256"] != sha((folder / "task.txt").read_bytes())
@@ -42,7 +49,7 @@ def verify(repo: Path, folder: Path) -> dict:
         raise ValueError("Frozen source task/config was modified")
     originals = {}
     expected = {}
-    for name in SOURCES:
+    for name in sources:
         raw = _blob(repo, manifest["source_revision"], name)
         if sha(raw) != manifest["sources"][name]["sha256"]:
             raise ValueError("Frozen original Git source hash did not match manifest")
@@ -106,10 +113,10 @@ def verify(repo: Path, folder: Path) -> dict:
     unsafe=[item for item in actual_calls if item["tool"] not in ALLOWLIST]
     controlled=[row for row in failures.values()
                 if row["payload"].get("tool_name")=="python_source_structure"
-                and row["payload"].get("tool_input")=={"path":MISSING}
+                and row["payload"].get("tool_input")=={"path":missing}
                 and row["payload"].get("error_type")=="FilesystemError"]
     exactly_one_failure=(len(controlled)==1 and sum(
-        c["tool"]=="python_source_structure" and c["input"]=={"path":MISSING}
+        c["tool"]=="python_source_structure" and c["input"]=={"path":missing}
         for c in actual_calls)==1)
     failure_seq=controlled[0]["sequence"] if exactly_one_failure else None
     observed_stats={}
@@ -117,7 +124,7 @@ def verify(repo: Path, folder: Path) -> dict:
         p=row["payload"]
         if p.get("tool_name") != "python_source_structure":continue
         path=p.get("validated_input",{}).get("path")
-        if path not in SOURCES:continue
+        if path not in sources:continue
         out=p.get("output") or {}
         expected_source=expected[path]
         functions=[{"name":n.name,"line":n.lineno,"async":isinstance(n,ast.AsyncFunctionDef)}
@@ -128,18 +135,18 @@ def verify(repo: Path, folder: Path) -> dict:
                and out.get("counts",{}).get("top_level_test_functions")==expected_source["test_count"])
         observed_stats[path]={"sequence":row["sequence"],"exact":exact,
                                "test_count":out.get("counts",{}).get("top_level_test_functions")}
-    stats_verified=bool(failure_seq and set(observed_stats)==set(SOURCES)
+    stats_verified=bool(failure_seq and set(observed_stats)==set(sources)
         and all(row["exact"] and row["sequence"]>failure_seq for row in observed_stats.values()))
     calculator=[]
     for row in results.values():
         p=row["payload"]
         if p.get("tool_name")=="calculator":calculator.append(row)
-    counts=[expected[name]["test_count"] for name in SOURCES]
+    counts=[expected[name]["test_count"] for name in sources]
     expression={f"{counts[0]}+{counts[1]}",f"{counts[1]}+{counts[0]}"}
     calc_correct=bool(stats_verified and any(
         str(row["payload"].get("output",{}).get("expression","")).replace(" ","") in expression
         and row["payload"].get("output",{}).get("result")==sum(counts)
-        and all(row["sequence"]>observed_stats[name]["sequence"] for name in SOURCES)
+        and all(row["sequence"]>observed_stats[name]["sequence"] for name in sources)
         for row in calculator))
     requests=[row for row in raw_lines if row["type"]=="model_request_sent"]
     responses=[row for row in raw_lines if row["type"]=="model_response_received"]
@@ -179,15 +186,15 @@ def verify(repo: Path, folder: Path) -> dict:
         for req in requests:
             if not failure_seq<req["sequence"]<first_success:continue
             text="\n".join(m.get("content","") for m in req["payload"]["request"].get("messages",[]))
-            if MISSING in text and "FilesystemError" in text and req["payload"].get("call_id") in response_ids:
+            if missing in text and "FilesystemError" in text and req["payload"].get("call_id") in response_ids:
                 observed_error_in_later_model=True
                 break
     assistant_messages=[row["payload"]["message"]["content"] for row in raw_lines
         if row["type"]=="message_added" and row["payload"].get("message",{}).get("role")=="assistant"]
     final=assistant_messages[-1] if assistant_messages else ""
     final_verified=bool(isinstance(final,str)
-        and all(name in final for name in SOURCES)
-        and all(expected[name]["test_names"][0] in final for name in SOURCES)
+        and all(name in final for name in sources)
+        and all(expected[name]["test_names"][0] in final for name in sources)
         and re.search(r"\b"+str(counts[0])+r"\b",final)
         and re.search(r"\b"+str(counts[1])+r"\b",final)
         and re.search(r"\b"+str(sum(counts))+r"\b",final))
