@@ -144,6 +144,13 @@ evaluator: two file-bound counts and first test names plus their sum must match
 the exact registered tool results. Swapped facts, malformed JSON or missing
 fields cannot become successful turns or trigger a model retry.
 
+**Distinct real Qwen two-source acceptance scenario:**
+`docs/evaluation/nov29-separate-native-two-source-B-original.md` specifies a
+second original with a different user task and source-file pair from the prior
+busy-slot-denied one. Fixed separate one-use identity, original Git AST oracle
+and no-replay evidence remain mandatory. Local HTTP tests are not actual
+resident-model acceptance.
+
 ## Validation
 
 Before starting a SWAAG session, diagnose the **actual selected Python
