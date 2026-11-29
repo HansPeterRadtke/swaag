@@ -113,6 +113,12 @@ default-off experiments, not a general SWAAG reliability claim. See
 `docs/evaluation/nov29-broker-native-ast-source-acceptance.md` and the distinct
 calculator protocol/evidence page.
 
+**Read-only native resume status:** `swaag history native-resume-status
+<session>` verifies whether an original native tool result is uniquely complete
+and no final model request was ever recorded. It never executes a model or
+tool and does not modify the original session; a positive source status still
+requires fresh live authorization and provider admission before resumption.
+
 **Native interrupted-turn recovery acceptance:**
 `docs/evaluation/nov29-broker-native-cancel-and-reconnect-original.md` defines
 a separate source-pinned, broker-gated original Qwen tool case. It intentionally

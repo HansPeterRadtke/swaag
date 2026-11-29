@@ -79,6 +79,35 @@ python -m scripts.demos.verify_nov29_broker_native_cancel_resume_oneuse \
   --out "$FRESH_PRIVATE_EVIDENCE/independent-verdict.json"
 ```
 
+## Read-only CLI check before any live resume
+
+A published `swaag history native-resume-status <SESSION>` subcommand now
+inspects a native original journal without opening a model HTTP connection,
+executing a tool or changing the original history. It independently validates
+session sequence and hash links, the unique original model request and
+accepted provider-native function stream, matching exact registered tool
+schema and current read-only permission, exactly one completed registered
+tool call/result, and a `tool_result` as the latest event. It returns
+`source_eligible_requires_fresh_admission` only when the original final
+provider POST is unambiguously **absent**. Any already sent or uncertain final
+request, revoked permission, added user instruction, missing source or malformed
+journal returns `not_eligible` and a nonzero command exit status. Output
+contains bounded reason and source hashes, **not** the raw model/user message,
+provider ID or file contents.
+
+```
+python -m swaag --config "$FRESH_PRIVATE_EVIDENCE/config.toml"   history native-resume-status swaag-native-original-pre-final-cancel-fresh-20261129
+```
+
+This read-only diagnosis is **not** a model-admission token. A new final request
+still requires a separate explicit owner opt-in, a different active Raspi
+broker lease and matching current owner project exchange service dependency,
+verified current idle inference slot, original-process exit and the full
+source/hash/authority checks in the real `--resume` path. Local HTTP tests
+verify read-only eligible/blocked states before and after a completed final,
+a formerly uncertain sent final and a revoked tool permission. A real
+interrupted Qwen source trial remains separately required.
+
 The first process records `first-started.json` BEFORE any model send and
 `first-result.json` AFTER cancellation, with its own PID, exact original
 lease ID and final verified `tool_result` hash. The existing runtime
