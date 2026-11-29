@@ -163,6 +163,12 @@ For a completed native batch with an as-yet unsent final model request, the
 read-only CLI `swaag history native-batch-resume-status <session>` checks source
 eligibility; it neither admits nor sends any model request.
 
+**Another independent native-batch task:**
+`docs/evaluation/nov29-native-batch-distinct-D-original.md` specifies a
+fresh, fixed and source-verified two-tool Qwen task using authority/history
+test files, not the earlier rejected or refused model requests. An original
+resident-model result is accepted only after its separate source oracle passes.
+
 ## Validation
 
 Before starting a SWAAG session, diagnose the **actual selected Python
