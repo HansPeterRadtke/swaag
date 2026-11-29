@@ -119,14 +119,17 @@ and no final model request was ever recorded. It never executes a model or
 tool and does not modify the original session; a positive source status still
 requires fresh live authorization and provider admission before resumption.
 
-**Native interrupted-turn recovery acceptance:**
-`docs/evaluation/nov29-broker-native-cancel-and-reconnect-original.md` defines
-a separate source-pinned, broker-gated original Qwen tool case. It intentionally
-cancels after one genuine completed native tool result but before the final
-model request; a separately authorized fresh process must finish the answer
-without repeating the original provider call or tool. Simulated no-replay
-and cancellation tests are not evidence of real Qwen recovery until the
-original model run and independent source verifier both succeed.
+**Real Qwen native interrupted-turn recovery accepted:** A distinct new
+source-pinned owner Qwen conversation completed one registered calculator tool,
+was deliberately canceled before its final model request, and was completed
+by a different process under a different fresh broker reservation without
+repeating the original provider request or tool. The two genuine phases took
+about ten and nine seconds, respectively, and the independent original-source
+verifier accepted all fourteen checks. The original source history can be
+reopened read-only, while uncertain already-sent model requests remain
+ineligible for replay. See
+`docs/evaluation/nov29-broker-native-cancel-and-reconnect-original.md`;
+this is one strictly bounded trial, not general autonomous recovery proof.
 
 ## Validation
 

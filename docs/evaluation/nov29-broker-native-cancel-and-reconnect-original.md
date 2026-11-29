@@ -161,3 +161,77 @@ multi-worker delegation, general multi-tool autonomy, frequent-interruption
 reliability, or arbitrary online tools. The normal production JSON-action CLI
 and Voice Assistant remain unchanged. All exact provider receipts and task
 histories remain private under the enrolled project's owner receipt on Thor.
+
+## Genuine resident-Qwen cancellation and fresh-process recovery result
+
+The new original task was frozen to exact Git revision
+`2a3e52f261f75c3aa4c538500a2bff6c50f92290` and prepared in an isolated
+clean Thor worktree and compatible Python/SQLite environment. Its original
+source, first-party tool schema, model profile, fixed user request, read-only
+permissions, manifest and original Git blob hashes are retained privately
+under this SWAAG owner receipt:
+`/data/var/swaag-benchmarks/owner-20261128-swaag-core/receipt-CALTASK_24f185666f81f12d3df7/real-native-cancel-resume-original`.
+This is **not** a replay of the earlier calculator task or an AST scenario.
+
+The first genuine resident Qwen provider-native request offered only the
+registered pure calculator. The model selected `(9 * 7) - 2`, SWAAG executed
+it once, recorded the real provider-issued native function ID and the
+correct original tool result **61**, and the explicit live cancellation
+callback became true immediately after that result's source event committed.
+The brokered continuation then **refused before issuing a final model HTTP
+POST**, leaving exactly one model request/response, one actual registered tool
+call/result, no failure, no retry, no completed final turn and the `tool_result`
+as the last original event. The first separate OS process exited zero after
+**10.627 seconds**. Its first active owner model lease was independently
+released and its shared-model dependency removed before beginning the next
+phase. A fresh audit verified the original result/source hash, that first PID
+had exited, and that the original final model request had never been sent.
+
+A **different actual OS process** used a **different** newly admitted Raspi
+resource-broker lease, a fresh active owner-project model/lease registration,
+and a freshly observed idle Qwen slot. It reopened the exact original
+hash-linked provider tool call and previously saved calculator result from
+the same immutable SWAAG session, constructed the correct `assistant.tool_calls`
+plus matching `role=tool` input, and sent **only the still-unsent native final
+model request**. No original tool or initial provider request was replayed.
+The final result was source-linked and accurate, with an accepted finished
+assistant turn. The resumed process exited zero in **9.294 seconds** and its
+separate second model lease was independently released afterward.
+
+The real model-free context budgets reported **385 exact input tokens** for
+the initial native-function request and **183** for the final assistant/tool
+request, both well inside the configured model window. The provider reported
+**30** and **21** generated completion tokens for the two model calls. The
+append-only original session contains exactly **twelve** event records with
+two genuine model requests/responses, one tool invocation/result, no repeated
+or failed model effects, one user message, one assistant answer, and one
+finished turn. These figures are actual one-off measured receipts, not a
+controlled task-speed comparison or statistically representative reliability
+estimate.
+
+The separately run Git-source/original-native-model-call-ID, source-event,
+permission, calculation, explicit cancellation, separate-process/lease,
+role-matching, exact-context-budget and final-response verifier returned
+**`verified_first_pass`, fourteen of fourteen checks passed**. A further new
+SWAAG CLI process independently reconstructed **one** complete original
+conversation turn and **two** ordinary messages from the persisted session,
+without model access or re-executing a tool. An altered copy of the original
+calculator tool result was detected as invalid, and the original journal
+remained byte-for-byte unchanged. The new read-only CLI
+`history native-resume-status` correctly returned **not eligible** on the
+completed real session, because its final model request had now been sent;
+that check created no provider request or tool effect. The exact private
+original timing/usage source index is retained as
+`measured-real-qwen-native-cancel-reconnect.json` in the same owner receipt.
+
+This establishes **one genuine controlled cancellation after an accepted
+provider-native tool result, followed by successful final-only recovery in a
+second process under a new lease**. It does **not** establish recovery from
+an already-sent and genuinely uncertain provider request: such requests are
+still explicitly refused. It does not demonstrate multiple native tool calls
+within a single uninterrupted task, multi-worker delegation, broad autonomous
+reliability, or voice/Android deployment. It is an experimental, default-off
+source-backed developer capability that leaves the normal SWAAG JSON-action
+agent unchanged. The manager/supervisor has not yet independently reviewed
+this current work receipt; the worker's external-original verifier is distinct
+from that pending organizational acceptance.
