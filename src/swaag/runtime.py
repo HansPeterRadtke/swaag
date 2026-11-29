@@ -10304,6 +10304,12 @@ class AgentRuntime:
                         "error": "provider_native_tool_calls_without_authorized_adapter",
                         "error_type": type(exc).__name__,
                         "provider_native_tool_detail": exc.detail,
+                        "provider_native_prompt_tokens_reported": exc.native_prompt_tokens_reported,
+                        "provider_native_completion_tokens_reported": exc.native_completion_tokens_reported,
+                        "provider_native_first_fragment_seconds": exc.native_first_fragment_seconds,
+                        "provider_native_transport_elapsed_seconds": exc.native_transport_elapsed_seconds,
+                        "provider_native_prompt_tokens_source": exc.native_prompt_tokens_source,
+                        "provider_native_completion_tokens_source": exc.native_completion_tokens_source,
                         "provider_native_tool_fragments": [
                             dict(fragment) for fragment in exc.original_native_fragments
                         ],

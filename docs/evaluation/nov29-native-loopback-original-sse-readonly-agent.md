@@ -85,10 +85,106 @@ only *for that simulated server*. This does not measure Qwen's true model
 context, generated-token accuracy, latency, task success or correctness. The
 existing real-model source-audit successes remain independent, separately
 recorded evidence; they used the established JSON-action path. This new
-native helper is not activated in the ordinary production CLI, does not
-send a follow-up model request after producing the verified tool-result
-messages, and does not by itself provide native model delegation or general
-autonomous computer reliability. The original denied real native-model
+original native tool chooser remains default-off and stops after the tool-result
+messages. A **separately opt-in**, tested native conversation extension can
+continue to a final model reply using exact original assistant and tool
+messages; neither route is activated in the ordinary production CLI. They
+do not provide native model delegation or general autonomous reliability. The original denied real native-model
 probe remains unsent and must not be replayed. A future real provider-native
 run requires a **new** approved, resource-broker-admitted task and independent
 permission, model-origin and source/round-trip acceptance evidence.
+
+
+## November 29 continuation: second native model response and safe reconnect
+
+The same first-party localhost HTTP/SSE test transport now also provides
+`execute_native_readonly_loopback_round_trip_once`. After one source-verified
+native provider call and one actual registered read-only tool result, it
+reconstructs an **OpenAI-compatible assistant/tool conversation** that
+includes the original provider's function-call ID, exact argument JSON and
+canonical source-backed tool output. Its second model request contains four
+actual native role messages—`system`, `user`, `assistant` with `tool_calls`,
+and `tool` with the matching `tool_call_id`—but does **not** advertise any
+new callable tools. The complete original model request, tool-result source
+hash and an independently counted second context budget are persisted before
+sending the second HTTP request. The result is one final assistant-text
+response recorded with its original request hash, completion timing, token
+usage when returned, and exact prior tool-result hash. This is a real
+localhost HTTP two-request sequence, **not** an actual resident Qwen
+inference or a production orchestrator feature.
+
+The final response is accepted only when its stream terminates with both
+`finish_reason=stop` and the exact SSE `[DONE]` marker, and its content is
+nonempty and bounded. The strict terminal-marker requirement applies to this
+explicit private loopback response only; it does not silently change normal
+SWAAG model transports. An unexpected second native function call, malformed
+stream, missing terminal marker, wrong finish reason, cancelled output or
+provider connection problem is preserved as an **uncertain original model
+effect**. The controller records a durable `model_call_failed` event with
+`automatic_retry_suppressed=true`. The already executed tool is never run
+again and the uncertain final provider request is never resent.
+
+An additional explicit recovery path,
+`resume_verified_native_loopback_final_answer_once`, addresses a different
+failure boundary: the actual tool may have completed and produced a durable
+result, but model-source metadata might have become unavailable, the second
+context budget might have exceeded the limit, or a cancellation might have
+been requested **before** the second HTTP model request was issued. Only in
+this no-second-request case, a separately reauthorized fresh runtime can
+read the original session history, verify the contiguous source hash chain,
+reconstruct the actual provider-native tool ID from retained original SSE
+fragments, validate its advertised schema and existing `tool_called` /
+`tool_result` hashes, and finish directly with the final answer. It never
+reissues the first provider model request, rereads the source file, or
+reexecutes the tool. Any previous final `model_request_sent` event, even one
+without a valid response, permanently excludes resumption. A new user
+message, altered source hash, revoked tool permission/read root, or changing
+registered schema also denies it.
+
+Cancellation is enforced at three separate points: before initial model
+admission, before final model admission and during each streaming response.
+The native route uses a strict wrapper so a thrown/unknown cancellation
+callback is interpreted as a **cancel** while streaming. This is different
+from the general production model watcher's historic permissive fallback.
+No model request or tool execution may be authorized by an unavailable
+control callback. The original provider/tool evidence is reconstructed and
+compared with the model-facing assistant/tool messages before the second
+request, preventing a caller from substituting a different tool result in
+memory. All permissions, including the original Python read root, are
+rechecked before disclosing the old result to a new model response.
+
+Source tests include the actual two HTTP model-format POSTs through a fresh
+private server, canonical native assistant/tool roles and provider IDs, one
+registered calculator or real Python AST source read, independently hashed
+original histories and fresh-process readback, failed final output, malformed
+or incomplete SSE, context overflow **before** the second send, explicit
+cancellation/revocation, no-duplicate execution, and safe resumption after
+a pre-send interruption. A combined test run also exposed and repaired
+mutable class-level fake-server request histories; test servers now retain
+their own independently owned request/metadata lists rather than carrying
+prior fixture state across cases. These tests do not measure real Qwen
+accuracy, latency or actual native function generation.
+
+The native first-response error/evidence object also retains any
+**provider-reported** `prompt_tokens` and `completion_tokens` from the
+original SSE usage frames, the first native function fragment's elapsed
+seconds, and the complete original stream elapsed time. The original source
+`model_response_received` event stores those fields alongside the exact
+model-free preflight token count; it labels the server usage count as
+reported, never as independently measured tokenizer truth. The default
+JSON-action controller's fail-closed native tool rejection also retains the
+same optional source usage/timing fields in its private failure event.
+Missing/invalid backend usage remains unknown (`null`) rather than
+inferred from character length or an invented count. The local test
+server returns synthetic usage; these source tests cannot establish the
+resident Qwen model's actual throughput or token overhead.
+
+A separate NEW, source-pinned real resident-Qwen function probe was launched
+as a centrally broker-admitted, registered one-use Thor job. Its independent
+original `/slots` preflight observed the shared model busy. It therefore
+**sent zero model requests** and executed zero tools; the process exited,
+and its exact owner lease was independently released and verified absent.
+This was not a retry of the earlier specifically denied model probe, which
+remains unsent. The explicit no-send result is a limitation, not a negative
+measurement of the model's native function-generation capability. No
+resident service was stopped, restarted, or evicted.

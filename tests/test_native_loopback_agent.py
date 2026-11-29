@@ -7,34 +7,44 @@ network service is contacted. Source/original events are independently read.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import hashlib
 import json
 from pathlib import Path
 import threading
+import time
 from typing import Iterator
 
 import pytest
 
-from swaag.native_loopback_agent import execute_native_readonly_loopback_once
+from swaag.native_loopback_agent import (
+    execute_native_readonly_loopback_once,
+    execute_native_readonly_loopback_round_trip_once,
+    NativeReadOnlyRoundTrip,
+)
 from swaag.native_tool_protocol import NativeToolCallProtocolError
 from swaag.model import LlamaCppClient
 from swaag.runtime import AgentRuntime
 from swaag.events import verify_event_integrity
 
 
+@dataclass
 class SourceState:
-    model_alias='test_loopback_model_origin_source'
-    mode='calculator'
-    expression='17+25'
-    source_path=''
-    n_ctx=16384
-    n_tokens=90
-    http_completions=0
-    props_reads=0
-    requested=[]
-    metadata=[]
-    lock=threading.Lock()
+    model_alias: str = 'test_loopback_model_origin_source'
+    mode: str = 'calculator'
+    expression: str = '17+25'
+    source_path: str = ''
+    n_ctx: int = 16384
+    n_tokens: int = 90
+    http_completions: int = 0
+    props_reads: int = 0
+    # Every original local model server must retain ONLY its own source frames.
+    # Mutable class-level fields leaked preceding test request histories into
+    # later tests when several source suites ran in the same Python process.
+    requested: list[dict] = field(default_factory=list)
+    metadata: list[str] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
     def observe(self,kind,request):
         with self.lock:
             self.metadata.append(kind)
@@ -72,7 +82,16 @@ def local_native_provider() -> Iterator[tuple[str,SourceState]]:
             data=json.loads(raw)
             if self.path=='/apply-template':
                 state.observe('template',data)
-                assert data['tool_choice']=='required' and len(data['tools'])==1
+                if 'tools' in data:
+                    assert data['tool_choice']=='required' and len(data['tools'])==1
+                    assert len(data['messages'])==2
+                else:
+                    assert 'tool_choice' not in data
+                    assert [x['role'] for x in data['messages']]==['system','user','assistant','tool']
+                    assistant=data['messages'][2]
+                    result=data['messages'][3]
+                    assert assistant['tool_calls'][0]['id']==result['tool_call_id']
+                    assert json.loads(result['content'])
                 rendered=('x'*1_060_000 if state.mode=='oversized_template'
                           else json.dumps(data,sort_keys=True))
                 self.respond_json({'prompt':rendered})
@@ -86,13 +105,53 @@ def local_native_provider() -> Iterator[tuple[str,SourceState]]:
                     self.send_header('Connection','close')
                     self.end_headers();self.close_connection=True
                     return
+                token_count=(4090 if state.mode=='final_overflow' and 'tool_call_id' in data.get('content','')
+                             else state.n_tokens)
                 self.respond_json({'n_tokens':(
-                    'untrusted' if state.mode=='token_count_invalid' else state.n_tokens)})
+                    'untrusted' if state.mode=='token_count_invalid' else token_count)})
                 return
             if self.path!='/v1/chat/completions':
                 self.respond_json({},status=404);return
             state.observe('completion',data)
             assert data['stream'] is True
+            if 'tools' not in data:
+                assert 'tool_choice' not in data
+                assert [x['role'] for x in data['messages']]==['system','user','assistant','tool']
+                assert data['messages'][2]['tool_calls'][0]['id']==data['messages'][3]['tool_call_id']
+                result=json.loads(data['messages'][3]['content'])
+                if state.mode=='final_error':
+                    lines=[{'error':'Synthetic native second model request failed after accepted original tool result'}]
+                elif state.mode=='final_model_calls_tool':
+                    lines=[{'choices':[{'index':0,'delta':{'tool_calls':[
+                        {'index':0,'id':'call_unoffered_second_tool','type':'function',
+                         'function':{'name':'calculator','arguments':'{"expression":"1+2"}'}}
+                    ]},'finish_reason':'tool_calls'}]}]
+                else:
+                    answer=(f"The registered calculator returned {result['result']}."
+                            if 'result' in result else
+                            f"The scoped Python file contains {result['counts']['top_level_test_functions']} top-level tests.")
+                    lines=[
+                        {'choices':[{'index':0,'delta':{'content':answer[:len(answer)//2]},'finish_reason':None}]},
+                        {'choices':[{'index':0,'delta':{'content':answer[len(answer)//2:]},
+                            'finish_reason':('length' if state.mode=='final_wrong_finish' else 'stop')}]},
+                        {'choices':[],'usage':{'prompt_tokens':state.n_tokens,'completion_tokens':17}},
+                    ]
+                self.send_response(200)
+                self.send_header('Content-Type','text/event-stream; charset=utf-8')
+                self.send_header('Connection','close');self.end_headers()
+                try:
+                    for item in lines:
+                        self.wfile.write(('data: '+json.dumps(item)+'\n\n').encode())
+                        self.wfile.flush()
+                        if state.mode=='slow_cancel_final_stream':
+                            time.sleep(.25)
+                    if state.mode!='final_no_done':
+                        self.wfile.write(b'data: [DONE]\n\n')
+                    self.wfile.flush()
+                except (OSError,BrokenPipeError):
+                    pass  # A canceled client may have closed its own socket.
+                self.close_connection=True
+                return
             assert data['tool_choice']=='required'
             assert len(data['messages'])==2
             assert data['messages'][0]['role']=='system'
@@ -141,11 +200,18 @@ def local_native_provider() -> Iterator[tuple[str,SourceState]]:
             self.send_header('Content-Type','text/event-stream; charset=utf-8')
             self.send_header('Connection','close')
             self.end_headers()
-            for item in lines:
-                self.wfile.write(('data: '+json.dumps(item)+'\n\n').encode())
-            if state.mode!='missing_done':
-                self.wfile.write(b'data: [DONE]\n\n')
-            self.wfile.flush();self.close_connection=True
+            try:
+                for item in lines:
+                    self.wfile.write(('data: '+json.dumps(item)+'\n\n').encode())
+                    self.wfile.flush()
+                    if state.mode=='slow_cancel_during_stream':
+                        time.sleep(.25)
+                if state.mode!='missing_done':
+                    self.wfile.write(b'data: [DONE]\n\n')
+                self.wfile.flush()
+            except (OSError,BrokenPipeError):
+                pass
+            self.close_connection=True
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
     server.daemon_threads=True
     thread=threading.Thread(target=server.serve_forever,kwargs={'poll_interval':.01},daemon=True)
@@ -217,6 +283,11 @@ def test_real_local_http_native_call_original_id_one_registered_calculator_and_n
         assert response[0].payload['native_provider_request_event_hash']==request[0].hash
         assert response[0].payload['native_tool_action_accepted'] is True
         assert response[0].payload['completion']['original_native_transport_seconds']>=0
+        assert response[0].payload['completion']['native_model_prompt_tokens_reported']==server.n_tokens
+        assert response[0].payload['completion']['native_model_output_tokens_reported']==12
+        assert response[0].payload['completion']['native_model_prompt_tokens_source']=='usage.prompt_tokens'
+        assert response[0].payload['completion']['native_model_output_tokens_source']=='usage.completion_tokens'
+        assert response[0].payload['completion']['native_model_first_fragment_seconds']>=0
         assert len(response[0].payload['provider_native_tool_fragments'])==2
         assert tools[0].payload['provider_response_event_hash']==response[0].hash
         assert receipts[0].payload['provider_tool_called_event_hash']==tools[0].hash

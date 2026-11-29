@@ -9,6 +9,7 @@ real-model acceptance. The normal JSON-action agent is never changed.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import ip_address
 import json
@@ -19,11 +20,13 @@ from urllib.parse import urlsplit
 import requests
 
 from swaag.model import (
-    LlamaCppClient, ModelBackendSlotAdmissionError,
-    ModelNativeToolResponseUnsupported,
+    LlamaCppClient, ModelNativeToolResponseUnsupported,
 )
+from swaag.events import verify_event_integrity
 from swaag.native_tool_protocol import NativeToolCallAccumulator
-from swaag.native_tool_messages import NativeToolConversation
+from swaag.native_tool_messages import (
+    NativeToolConversation, serialize_verified_native_tool_turn,
+)
 from swaag.native_pure_dispatch import (
     execute_verified_native_pure_tool_once,
     execute_verified_native_source_inspection_once,
@@ -37,6 +40,36 @@ if TYPE_CHECKING:
 
 
 _ALLOWED = {"calculator": CalculatorTool, "python_source_structure": PythonSourceStructureTool}
+
+
+def _require_native_cancel_authority(callback: Callable[[], bool]) -> None:
+    """Only an actually observed False permits another native model effect."""
+    if not callable(callback):
+        raise NativeToolCallProtocolError("Explicit live cancellation authority is required")
+    try:
+        result=callback()
+    except Exception as exc:
+        raise NativeToolCallProtocolError(
+            "Native cancellation authority became unavailable; fail closed"
+        ) from exc
+    if type(result) is not bool:
+        raise NativeToolCallProtocolError("Native cancellation result must be a verified boolean")
+    if result:
+        raise NativeToolCallProtocolError("Native call canceled; no further model/tool request permitted")
+
+
+def _native_cancel_requested_or_unknown(callback: Callable[[], bool]) -> bool:
+    """Fail closed DURING model streaming if callback is missing/throws.
+
+    The production model watcher historically treats a thrown cancel callback
+    as False (continue), which is inappropriate for this explicitly scoped
+    native execution: unknown control state cannot authorize more decoding.
+    Feed it True instead, triggering the existing stream preemption path.
+    """
+    try:
+        return callback() is not False
+    except BaseException:
+        return True
 
 
 def _sha(text: str) -> str:
@@ -117,10 +150,18 @@ def _source_verified_budget(
 
     before=props()
     chat_template_options = dict(c.model.chat_template_kwargs or {})
-    serialized=fetch("POST","/apply-template",{
-        "messages":request["messages"],"tools":request["tools"],
-        "tool_choice":"required", "chat_template_kwargs":chat_template_options,
-    })
+    template_request={
+        "messages":request["messages"],
+        "chat_template_kwargs":chat_template_options,
+    }
+    if "tools" in request:
+        if request.get("tool_choice") != "required" or len(request["tools"]) != 1:
+            raise NativeToolCallProtocolError("Only one explicitly required tool schema may be rendered")
+        template_request["tools"] = request["tools"]
+        template_request["tool_choice"] = "required"
+    elif "tool_choice" in request:
+        raise NativeToolCallProtocolError("A final answer cannot request tools without a native function catalog")
+    serialized=fetch("POST","/apply-template",template_request)
     prompt=serialized.get("prompt")
     if not isinstance(prompt,str) or not prompt.strip() or len(prompt)>262_144:
         raise NativeToolCallProtocolError("Exact native function prompt missing/oversized")
@@ -190,8 +231,7 @@ def execute_native_readonly_loopback_once(
             or (function_name == "python_source_structure" and
                 (not config.tools.allow_stateful_tools or not config.tools.read_roots))):
         raise NativeToolCallProtocolError("Configured tool authority does not match native read-only function")
-    if cancel_check() is not False:
-        raise NativeToolCallProtocolError("Native call canceled or cancellation state unknown")
+    _require_native_cancel_authority(cancel_check)
     model_name=config.model.profile_name
     messages=[
         {"role":"system","content":(
@@ -227,8 +267,7 @@ def execute_native_readonly_loopback_once(
         # The model-free original source fingerprint precedes any model
         # transport send and must itself fit exact model context constraints.
         budget=_source_verified_budget(runtime,model_root,request,max_output_tokens=max_output_tokens)
-        if cancel_check() is not False:
-            raise NativeToolCallProtocolError("Native call canceled before model dispatch")
+        _require_native_cancel_authority(cancel_check)
         original_request=runtime.history.record_event(state,"model_request_sent",{
             "call_id":"native_original_"+sha256(json.dumps(request,sort_keys=True).encode()).hexdigest()[:20],
             "kind":"action","prompt_mode":"native_function","attempt":1,
@@ -242,7 +281,8 @@ def execute_native_readonly_loopback_once(
             # retries or fallback are performed even for a connection error.
             try:
                 completion=runtime.client.send_completion(
-                    request,cancel_check=cancel_check,private_loopback_only=True,
+                    request,cancel_check=lambda:_native_cancel_requested_or_unknown(cancel_check),
+                    private_loopback_only=True,
                 )
             except ModelNativeToolResponseUnsupported as exc:
                 provider_transport_error=exc
@@ -297,7 +337,17 @@ def execute_native_readonly_loopback_once(
             "completion":{"text":"provider_native_tool_call_received",
                           "finish_reason":"tool_calls",
                           "original_native_transport_seconds":inference_elapsed,
-                          "native_model_output_tokens_actual":"not_available_from_native_tool_exception"},
+                          "native_model_output_tokens_actual":(
+                              provider_transport_error.native_completion_tokens_reported
+                              if provider_transport_error.native_completion_tokens_reported is not None
+                              else "not_available_from_native_tool_exception"
+                          ),
+                          "native_model_prompt_tokens_reported":provider_transport_error.native_prompt_tokens_reported,
+                          "native_model_output_tokens_reported":provider_transport_error.native_completion_tokens_reported,
+                          "native_model_prompt_tokens_source":provider_transport_error.native_prompt_tokens_source,
+                          "native_model_output_tokens_source":provider_transport_error.native_completion_tokens_source,
+                          "native_model_first_fragment_seconds":provider_transport_error.native_first_fragment_seconds,
+                          "native_model_provider_stream_seconds":provider_transport_error.native_transport_elapsed_seconds},
             "native_tool_action_accepted":True,
             "model_http_request_sent":True,
             "native_provider_request_event_hash":original_request.hash,
@@ -312,3 +362,343 @@ def execute_native_readonly_loopback_once(
             permitted_function_names=frozenset({function_name}),
             native_execution_opt_in=True,cancel_check=cancel_check,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class NativeReadOnlyRoundTrip:
+    """One source-proven native tool plus one completed assistant answer.
+
+    No hidden model/tool retries, no additional model calls after the final
+    response. Distinct source event hashes make both original requests
+    independently auditable without repeating either provider effect.
+    """
+
+    tool_conversation: NativeToolConversation
+    final_assistant_text: str
+    final_request_event_hash: str
+    final_response_event_hash: str
+    final_model_wall_seconds: float
+    final_model_prompt_tokens: int | None
+    final_model_completion_tokens: int | None
+
+
+def _finish_verified_native_tool_result_loopback_once(
+    runtime: AgentRuntime,
+    *,
+    session_id: str,
+    tool_conversation: NativeToolConversation,
+    cancel_check: Callable[[], bool],
+    native_execution_opt_in: bool,
+    max_final_answer_tokens: int,
+) -> NativeReadOnlyRoundTrip:
+    """Complete an already verified read-only tool result without rerunning it."""
+    if native_execution_opt_in is not True or not callable(cancel_check):
+        raise NativeToolCallProtocolError("Explicit native round-trip opt-in and cancellation authority required")
+    if type(max_final_answer_tokens) is not int or not 64 <= max_final_answer_tokens <= 1024:
+        raise NativeToolCallProtocolError("Bounded final native answer token budget required")
+    if not isinstance(tool_conversation, NativeToolConversation):
+        raise NativeToolCallProtocolError("Original native provider tool source conversation required")
+    model_root = _loopback_root(runtime)
+    if runtime.config.model.api_key_env.strip() or type(runtime.client) is not LlamaCppClient:
+        raise NativeToolCallProtocolError("Only a first-party credential-free loopback client is authorized")
+    if len(tool_conversation.messages) != 2 or len(tool_conversation.source_references) != 1:
+        raise NativeToolCallProtocolError("Unverified native tool conversation shape")
+    reference=tool_conversation.source_references[0]
+
+    with session_execution_lock(runtime.history,session_id,blocking=False) as owned:
+        if not owned:
+            raise NativeToolCallProtocolError("Original native session became owned by another worker")
+        state=runtime.create_or_load_session(session_id)
+        runtime._refresh_state_from_history(state)
+        originals=runtime.history.read_history(session_id)
+        if not originals or len(originals)>4096:
+            raise NativeToolCallProtocolError("Original native tool source history missing or unbounded")
+        prior=None
+        prev_sequence=0
+        for event in originals:
+            if event.session_id!=session_id or event.sequence!=prev_sequence+1:
+                raise NativeToolCallProtocolError("Original native session sequence is incomplete")
+            verify_event_integrity(event,prior)
+            prior=event.hash
+            prev_sequence=event.sequence
+        original_model_requests=[e for e in originals if e.event_type=="model_request_sent"]
+        original_tool_results=[e for e in originals if e.event_type=="tool_result"]
+        if len(original_model_requests)!=1 or len(original_tool_results)!=1:
+            raise NativeToolCallProtocolError("Native tool has missing/repeated source model or tool event")
+        result_event=original_tool_results[0]
+        if (originals[-1].hash!=result_event.hash or
+                result_event.hash!=reference["source_tool_result_hash"] or
+                result_event.payload.get("provider_call_id")!=reference["provider_call_id"]):
+            raise NativeToolCallProtocolError("Native source result is no longer latest authoritative session event")
+        accepted_originals=[e for e in originals if
+                            e.hash==tool_conversation.original_provider_response_event_hash
+                            and e.event_type=="model_response_received"]
+        if len(accepted_originals)!=1:
+            raise NativeToolCallProtocolError("Verified original provider response event no longer exists")
+        original_fragments=accepted_originals[0].payload.get("provider_native_tool_fragments")
+        if not isinstance(original_fragments,list) or not 1<=len(original_fragments)<=4096:
+            raise NativeToolCallProtocolError("Original provider-generated native tool fragments unavailable")
+        decoder=NativeToolCallAccumulator(max_calls=1,max_chunks=4096)
+        for frame in original_fragments:
+            if not isinstance(frame,dict):
+                raise NativeToolCallProtocolError("Corrupt immutable provider tool fragment")
+            decoder.add({"choices":[{"index":0,"delta":{"tool_calls":[frame]}}]})
+        calls=decoder.finish()
+        if len(calls)!=1:
+            raise NativeToolCallProtocolError("Exactly one original native function required for final response")
+        recovered=serialize_verified_native_tool_turn(
+            calls,originals,
+            original_provider_response_event_hash=accepted_originals[0].hash,
+            permitted_function_names=frozenset({calls[0].function_name}),
+        )
+        if recovered!=tool_conversation:
+            raise NativeToolCallProtocolError("Native assistant/tool final messages differ from original source evidence")
+        # The authorization used for the original read is not permanent
+        # permission to disclose that result to a new model request. Recheck
+        # current registered schema and file roots WITHOUT executing a tool:
+        # permissions/root changes since the original source read revoke
+        # the final assistant-response delivery as well.
+        prior_tool=calls[0]
+        c=runtime.config.tools
+        if (prior_tool.function_name not in _ALLOWED
+                or prior_tool.function_name not in c.enabled
+                or c.allow_side_effect_tools
+                or (prior_tool.function_name=="calculator" and c.allow_stateful_tools)
+                or (prior_tool.function_name=="python_source_structure"
+                    and (not c.allow_stateful_tools or not c.read_roots))):
+            raise NativeToolCallProtocolError(
+                "Current registered native tool permission was revoked before final response"
+            )
+        selected=runtime.tools.get(prior_tool.function_name)
+        if type(selected) is not _ALLOWED[prior_tool.function_name]:
+            raise NativeToolCallProtocolError("Original tool class was replaced before final response")
+        try:
+            runtime.tools.prepare(
+                prior_tool.function_name,prior_tool.arguments,runtime.config,state,
+                runtime_capabilities=runtime.tool_runtime_capabilities(session_id),
+                tool_call_id=prior_tool.provider_call_id,
+            )
+        except Exception as exc:
+            raise NativeToolCallProtocolError(
+                "Current native input/permission/read-root scope denies original tool result"
+            ) from exc
+        first_request=original_model_requests[0].payload.get("request")
+        if (not isinstance(first_request,dict) or
+                not isinstance(first_request.get("messages"),list) or
+                len(first_request["messages"])!=2 or
+                first_request.get("model")!=runtime.config.model.profile_name):
+            raise NativeToolCallProtocolError("Native initial model roles or identity changed")
+        if any(e.event_type in {"model_call_failed","tool_error"} for e in originals):
+            raise NativeToolCallProtocolError("Earlier native model/tool effect uncertain; final response not authorized")
+        _require_native_cancel_authority(cancel_check)
+
+        assistant,*tool_results=tool_conversation.messages
+        if (assistant.get("role")!="assistant" or len(assistant.get("tool_calls",[]))!=1
+                or tool_results[0].get("role")!="tool"
+                or tool_results[0].get("tool_call_id")!=reference["provider_call_id"]):
+            raise NativeToolCallProtocolError("Original assistant/tool native call IDs are not paired")
+        messages=[*first_request["messages"], assistant,*tool_results]
+        request={
+            "model":runtime.config.model.profile_name,
+            "messages":messages,
+            "max_tokens":max_final_answer_tokens,
+            "temperature":0.0,
+            "top_p":1.0,
+            "seed":runtime.config.model.seed,
+            "cache_prompt":False,
+            "chat_template_kwargs":dict(runtime.config.model.chat_template_kwargs or {}),
+        }
+        # No "tools" are advertised on the final round: a model cannot
+        # receive permission to run a second tool from this transport path.
+        budget=_source_verified_budget(runtime,model_root,request,
+                                       max_output_tokens=max_final_answer_tokens)
+        _require_native_cancel_authority(cancel_check)
+        request_id="native_final_"+sha256(
+            json.dumps({"request":request,"source_tool_result":result_event.hash},
+                       sort_keys=True).encode()).hexdigest()[:20]
+        sent=runtime.history.record_event(state,"model_request_sent",{
+            "call_id":request_id,"kind":"action",
+            "prompt_mode":"native_function_final_answer","attempt":1,
+            "request":request,"budget_report":budget,
+            "native_original_result_event_hash":result_event.hash,
+            "native_original_provider_response_event_hash":tool_conversation.original_provider_response_event_hash,
+        })
+        started=time.monotonic()
+        final_response_received=False
+        try:
+            completion=runtime.client.send_completion(
+                request,cancel_check=lambda:_native_cancel_requested_or_unknown(cancel_check),
+                private_loopback_only=True,require_sse_done=True,
+            )
+            final_response_received=True
+            if (completion.finish_reason!="stop" or
+                    not isinstance(completion.text,str)
+                    or not 1<=len(completion.text)<=8192):
+                raise NativeToolCallProtocolError("Native final response text or finish reason is unverified")
+            _require_native_cancel_authority(cancel_check)
+        except Exception as exc:
+            runtime.history.record_event(state,"model_call_failed",{
+                "call_id":request_id,"kind":"action",
+                "prompt_mode":"native_function_final_answer","attempt":1,
+                "error":"native_final_provider_effect_uncertain_no_retry",
+                "error_type":type(exc).__name__,
+                "model_http_request_sent":(
+                    True if final_response_received or getattr(exc,"network_request_sent",None) is True
+                    else "unknown"
+                ),
+                "provider_effect_uncertain":True,
+                "completion_result_verified":False,
+                "automatic_retry_suppressed":True,
+                "source_final_model_request_event_hash":sent.hash,
+                "native_original_result_event_hash":result_event.hash,
+            })
+            raise
+
+        completed=runtime.history.record_event(state,"model_response_received",{
+            "call_id":request_id,"kind":"action",
+            "prompt_mode":"native_function_final_answer","attempt":1,
+            "completion":{
+                "text":completion.text,
+                "finish_reason":completion.finish_reason,
+                "elapsed_seconds":completion.elapsed_seconds,
+                "prompt_tokens_reported":completion.prompt_tokens,
+                "completion_tokens_reported":completion.completion_tokens,
+            },
+            "native_original_result_event_hash":result_event.hash,
+            "native_final_request_event_hash":sent.hash,
+            "native_original_provider_response_event_hash":tool_conversation.original_provider_response_event_hash,
+        })
+        return NativeReadOnlyRoundTrip(
+            tool_conversation=tool_conversation,
+            final_assistant_text=completion.text,
+            final_request_event_hash=sent.hash,
+            final_response_event_hash=completed.hash,
+            final_model_wall_seconds=round(time.monotonic()-started,4),
+            final_model_prompt_tokens=completion.prompt_tokens,
+            final_model_completion_tokens=completion.completion_tokens,
+        )
+
+
+
+def execute_native_readonly_loopback_round_trip_once(
+    runtime: AgentRuntime,
+    *,
+    session_id: str,
+    user_request: str,
+    function_name: str,
+    cancel_check: Callable[[], bool],
+    native_execution_opt_in: bool = False,
+    max_native_tool_tokens: int = 256,
+    max_final_answer_tokens: int = 256,
+) -> NativeReadOnlyRoundTrip:
+    """Fresh one-use provider-native assistant/tool/assistant conversation.
+
+    The first source-bound model request and registered tool run once. A second
+    original model request returns only the final assistant message. Do not
+    replay either sent model request if its result becomes uncertain.
+    """
+    if native_execution_opt_in is not True or not callable(cancel_check):
+        raise NativeToolCallProtocolError("Explicit native round-trip opt-in and cancellation authority required")
+    if type(max_final_answer_tokens) is not int or not 64 <= max_final_answer_tokens <= 1024:
+        raise NativeToolCallProtocolError("Bounded final native answer token budget required")
+    _loopback_root(runtime)
+    if runtime.config.model.api_key_env.strip() or type(runtime.client) is not LlamaCppClient:
+        raise NativeToolCallProtocolError("Only a first-party credential-free loopback client is authorized")
+    tool_conversation=execute_native_readonly_loopback_once(
+        runtime,session_id=session_id,user_request=user_request,
+        function_name=function_name,cancel_check=cancel_check,
+        native_execution_opt_in=True,max_output_tokens=max_native_tool_tokens,
+    )
+    return _finish_verified_native_tool_result_loopback_once(
+        runtime,session_id=session_id,tool_conversation=tool_conversation,
+        cancel_check=cancel_check,native_execution_opt_in=True,
+        max_final_answer_tokens=max_final_answer_tokens,
+    )
+
+
+def resume_verified_native_loopback_final_answer_once(
+    runtime: AgentRuntime,
+    *,
+    session_id: str,
+    cancel_check: Callable[[], bool],
+    native_execution_opt_in: bool = False,
+    max_final_answer_tokens: int = 256,
+) -> NativeReadOnlyRoundTrip:
+    """Resume ONLY a verified tool result with NO prior final model request.
+
+    This can recover from a pre-final-POST cancellation, temporarily missing
+    read-only model template, or exhausted exact context: only after a fresh
+    explicit authorization and exact durable-history readback. It does not
+    execute the original tool again. A recorded second model POST (completed
+    OR uncertain) makes resumption permanently inadmissible.
+    """
+    if native_execution_opt_in is not True or not callable(cancel_check):
+        raise NativeToolCallProtocolError("Fresh explicit resumption authorization required")
+    _loopback_root(runtime)
+    if runtime.config.model.api_key_env.strip() or type(runtime.client) is not LlamaCppClient:
+        raise NativeToolCallProtocolError("Only a first-party credential-free loopback client is authorized")
+    _require_native_cancel_authority(cancel_check)
+    originals=runtime.history.read_history(session_id)
+    if not originals or len(originals)>4096:
+        raise NativeToolCallProtocolError("No original bounded native session available for recovery")
+    initial_requests=[e for e in originals if e.event_type=="model_request_sent"]
+    accepted_responses=[e for e in originals if e.event_type=="model_response_received"]
+    result_events=[e for e in originals if e.event_type=="tool_result"]
+    if (len(initial_requests)!=1 or len(accepted_responses)!=1 or
+            len(result_events)!=1 or originals[-1].hash!=result_events[0].hash):
+        raise NativeToolCallProtocolError(
+            "Resumption requires exactly one original accepted model tool call and latest tool result, with no prior final POST"
+        )
+    if any(e.event_type in {"model_call_failed","tool_error"} for e in originals):
+        raise NativeToolCallProtocolError("An uncertain prior provider/tool effect forbids native resumption")
+    accepted=accepted_responses[0]
+    fragments=accepted.payload.get("provider_native_tool_fragments")
+    if not isinstance(fragments,list) or not 1<=len(fragments)<=4096:
+        raise NativeToolCallProtocolError("Original native provider stream fragments unavailable")
+    reconstructed=NativeToolCallAccumulator(max_calls=1,max_chunks=4096)
+    for fragment in fragments:
+        if not isinstance(fragment,dict):
+            raise NativeToolCallProtocolError("Corrupt durable provider native fragment")
+        reconstructed.add({"choices":[{"index":0,"delta":{"tool_calls":[fragment]}}]})
+    calls=reconstructed.finish()
+    if len(calls)!=1:
+        raise NativeToolCallProtocolError("Exact original provider native function identity unavailable")
+    function_name=calls[0].function_name
+    if (function_name not in _ALLOWED or
+            accepted.payload.get("native_tool_action_accepted") is not True or
+            accepted.payload.get("model_http_request_sent") is not True):
+        raise NativeToolCallProtocolError("Original native provider response was not independently accepted")
+    original_req=initial_requests[0].payload.get("request")
+    if (not isinstance(original_req,dict) or
+            original_req.get("model")!=runtime.config.model.profile_name or
+            original_req.get("tool_choice")!="required" or
+            not isinstance(original_req.get("tools"),list) or len(original_req["tools"])!=1):
+        raise NativeToolCallProtocolError("Original advertised native function catalog not verified")
+    tool=runtime.tools.get(function_name)
+    declared=original_req["tools"][0]
+    if (type(tool) is not _ALLOWED[function_name] or
+            declared.get("type")!="function" or
+            not isinstance(declared.get("function"),dict) or
+            declared["function"].get("name")!=function_name or
+            declared["function"].get("parameters")!=tool.input_schema):
+        raise NativeToolCallProtocolError("Actual registered tool schema differs from original offered source")
+    c=runtime.config.tools
+    if (function_name not in c.enabled or c.allow_side_effect_tools or
+            (function_name=="calculator" and c.allow_stateful_tools) or
+            (function_name=="python_source_structure" and
+                (not c.allow_stateful_tools or not c.read_roots))):
+        raise NativeToolCallProtocolError("Original scoped native read-only tool authority has been revoked")
+    # Pure: verify original event sequence/hash chain, call/result correlation
+    # and the EXACT provider-issued call ID + original argument bytes.
+    conversation=serialize_verified_native_tool_turn(
+        calls,originals,
+        original_provider_response_event_hash=accepted.hash,
+        permitted_function_names=frozenset({function_name}),
+    )
+    if conversation.source_references[0]["source_tool_result_hash"]!=result_events[0].hash:
+        raise NativeToolCallProtocolError("Native recovery source tool result hash changed")
+    return _finish_verified_native_tool_result_loopback_once(
+        runtime,session_id=session_id,tool_conversation=conversation,
+        cancel_check=cancel_check,native_execution_opt_in=True,
+        max_final_answer_tokens=max_final_answer_tokens,
+    )

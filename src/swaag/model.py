@@ -92,6 +92,12 @@ class ModelNativeToolResponseUnsupported(ModelClientError):
         # Source transport evidence, NOT a claim of executed tool authority.
         self.native_finish_reason: str | None = None
         self.native_stream_done_received: bool = False
+        self.native_prompt_tokens_reported: int | None = None
+        self.native_completion_tokens_reported: int | None = None
+        self.native_first_fragment_seconds: float | None = None
+        self.native_transport_elapsed_seconds: float | None = None
+        self.native_prompt_tokens_source: str | None = None
+        self.native_completion_tokens_source: str | None = None
 
 
 class ModelBackendSlotAdmissionError(ModelClientError):
@@ -1212,7 +1218,12 @@ class LlamaCppClient:
         progress_callback: Callable[[dict[str, Any]], None] | None = None,
         cancel_check: Callable[[], bool] | None = None, cancel_poll_seconds: float = 0.05,
         private_loopback_only: bool = False,
+        require_sse_done: bool = False,
     ) -> CompletionResult:
+        if require_sse_done and not private_loopback_only:
+            raise ModelClientError(
+                "Strict native SSE terminal proof is valid only on scoped private loopback"
+            )
         if private_loopback_only:
             # The experimental native tool adapter may be exercised only on
             # an explicit numeric loopback address. Skip all backend telemetry
@@ -1222,7 +1233,7 @@ class LlamaCppClient:
                 payload, timeout_seconds=timeout_seconds,
                 progress_callback=progress_callback,cancel_check=cancel_check,
                 cancel_poll_seconds=cancel_poll_seconds,
-                private_loopback_only=True,
+                private_loopback_only=True,require_sse_done=require_sse_done,
             )
         with self.activity_monitor().observing() as monitor:
             monitor.wait_for_sample(2.1)
@@ -1333,7 +1344,10 @@ class LlamaCppClient:
         cancel_poll_seconds: float = 0.05,
         backend_monitor: BackendActivityMonitor | None = None,
         private_loopback_only: bool = False,
+        require_sse_done: bool = False,
     ) -> CompletionResult:
+        if require_sse_done and not private_loopback_only:
+            raise ModelClientError("SSE completion-marker requirement is restricted to scoped private loopback")
         progress_lock = threading.RLock()
         def publish_progress(payload):
             if progress_callback is not None:
@@ -1541,6 +1555,7 @@ class LlamaCppClient:
         backend_prompt_tokens: int | None = None
         backend_completion_tokens: int | None = None
         first_token_seconds: float | None = None
+        first_native_fragment_seconds: float | None = None
         prompt_tokens_source: str | None = None
         completion_tokens_source = "stream_event_count"
         finish_reason: str | None = None
@@ -1581,6 +1596,8 @@ class LlamaCppClient:
                 last_body = item
                 try:
                     native_tool_calls.add(item)
+                    if native_tool_calls.saw_any and first_native_fragment_seconds is None:
+                        first_native_fragment_seconds = round(time.monotonic()-started,3)
                 except NativeToolCallProtocolError as exc:
                     failure = ModelNativeToolResponseUnsupported(
                         detail="malformed_provider_native_tool_stream"
@@ -1727,7 +1744,19 @@ class LlamaCppClient:
             failure.original_native_fragments = native_tool_calls.validated_native_fragments
             failure.native_finish_reason = finish_reason
             failure.native_stream_done_received = native_stream_done_received
+            failure.native_prompt_tokens_reported = backend_prompt_tokens
+            failure.native_completion_tokens_reported = backend_completion_tokens
+            failure.native_first_fragment_seconds = first_native_fragment_seconds
+            failure.native_transport_elapsed_seconds = round(time.monotonic()-started,3)
+            failure.native_prompt_tokens_source = prompt_tokens_source
+            failure.native_completion_tokens_source = (
+                completion_tokens_source if backend_completion_tokens is not None else None
+            )
             raise failure
+        if require_sse_done and not native_stream_done_received:
+            raise ModelStreamProtocolError(
+                "Native final-answer response stream ended without a verified [DONE] marker"
+            )
         if not content_parts and "content" not in last_body and not _chat_content(last_body):
             raise ModelStreamProtocolError(f"Streamed completion response missing content: {last_body!r}")
         elapsed_seconds = round(time.monotonic() - started, 3)

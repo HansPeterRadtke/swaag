@@ -50,6 +50,12 @@ def test_actual_native_chat_sse_stream_preserves_provider_tool_id_and_args_but_d
     assert error.value.network_request_sent is True
     assert error.value.detail=='provider_tool_calls_without_native_action_contract'
     assert len(error.value.calls)==1
+    assert error.value.native_prompt_tokens_reported==40
+    assert error.value.native_completion_tokens_reported==13
+    assert error.value.native_prompt_tokens_source=='usage.prompt_tokens'
+    assert error.value.native_completion_tokens_source=='usage.completion_tokens'
+    assert error.value.native_first_fragment_seconds is not None
+    assert error.value.native_transport_elapsed_seconds is not None
     fragments=error.value.original_native_fragments
     assert len(fragments)==2
     assert fragments[0]['id']==original_id
@@ -131,6 +137,9 @@ def test_runtime_records_actual_provider_generated_call_ids_and_disallows_retry_
     assert failure['native_tool_dispatch_allowed'] is False
     assert failure['automatic_retry_suppressed'] is True
     assert failure['error_type']=='ModelNativeToolResponseUnsupported'
+    assert failure['provider_native_prompt_tokens_reported'] is None
+    assert failure['provider_native_completion_tokens_reported'] is None
+    assert failure['provider_native_transport_elapsed_seconds'] is None
     assert failure['provider_native_tool_fragments']==list(original_fragments)
     assert failure['provider_native_tool_calls']==[{
         'index':0,'provider_call_id':original.provider_call_id,
