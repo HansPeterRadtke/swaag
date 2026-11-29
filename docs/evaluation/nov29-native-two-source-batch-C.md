@@ -247,3 +247,42 @@ count were unchanged. This strengthens native tool-result authenticity in
 its bounded recorded read scope; a user with arbitrary access to rewrite
 both the original source files and all trusted local records still requires
 separate Git-based original verification for provenance.
+
+## Prevalidate both physical source files before either batch tool executes
+
+The bounded two-tool batch now performs the same scoped filesystem path
+resolution and maximum source-file size check for **both** user-requested
+files before recording the first `tool_called`. Merely validating the two
+function arguments as strings and checking that the source-reader tool is
+enabled is insufficient: an absent second source, a source larger than the
+registered two-megabyte AST limit, or a symlink that leaves the allowed
+workspace could otherwise be discovered only **after** the first source was
+already read. The preflight also compares the two resolved physical files
+using filesystem identity, refusing a symlink alias or hard link that makes
+apparently different paths refer to the same underlying file. Neither tool is
+executed when one of these conditions is already invalid. The preflight
+itself does not read source contents, create made-up original read events,
+relax read roots, or retry an original provider effect.
+
+Five real first-party local HTTP/SSE regression cases cover missing,
+oversized, symlink-escaping, same-file symlink and same-inode hardlink second
+sources. All five demonstrably failed before this correction with the first
+source tool already executed, and now fail closed with **zero** registered
+source tool calls or final provider requests. This prevents predictable
+partial work, but it is not an atomic filesystem snapshot: files can still
+change between preflight and execution, and execution retains its own fresh
+permission and size checks. When an original model request has already been
+sent, it is not replayed to correct a denied file.
+
+The core batch also preserves exact native-token context limits separately
+for the first model request and the model's later source-grounded final
+request. A local source test forces an impossible first rendered native
+request; the preflight sends **zero** generation requests and executes no
+registered tool. A second test allows two real registered source reads but
+makes their final native-role context too large for the observed model
+window; SWAAG refuses the **unsent** final model request, preserves both
+original tool results and their hash-linked source, and reports that a new
+separate broker/model admission would be necessary for any later final-only
+continuation. It never automatically retries, silently truncates tool
+results, or labels the partial turn successful. Both are local HTTP tests,
+not a claim of successful resident Qwen inference.

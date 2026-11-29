@@ -476,6 +476,7 @@ def execute_verified_native_two_source_batch_once(
         # starting the first one. A malformed/unpermitted second source must
         # never cause the earlier source to be executed speculatively.
         prepared=[]
+        resolved_sources=[]
         for call in calls:
             _verified_cancelled(cancel_check)
             try:
@@ -494,7 +495,41 @@ def execute_verified_native_two_source_batch_once(
                     or actual.effective_kind(invocation.validated_input)!='stateful'
                     or declared[0]['function'].get('parameters')!=actual.input_schema):
                 raise NativeToolCallProtocolError('Batch native source tool schema or permission not equal')
+            # Source-schema validation alone does not check whether the path
+            # actually exists inside the permitted workspace or meets the
+            # registered source tool's two-megabyte limit. Resolve BOTH
+            # files through the same permission-aware filesystem and check
+            # their limits *before* recording/executing the first tool.
+            # This advisory preflight does not read source bytes and does
+            # not manufacture filesystem events; the real tool performs its
+            # own permission and size checks again when it actually reads.
+            try:
+                selected=context.environment.filesystem.resolve_existing_file_path(
+                    invocation.validated_input['path'],
+                    cwd=context.environment.current_cwd,
+                )
+                size=selected.stat().st_size
+                if not 0<=size<=actual.MAX_SOURCE_BYTES:
+                    raise ValueError('Source size outside exact registered AST bound')
+                resolved_sources.append(selected)
+            except (OSError,RuntimeError,ValueError,TypeError) as exc:
+                raise NativeToolCallProtocolError(
+                    'Native batch source preflight refused a missing, escaping or oversized file'
+                ) from exc
             prepared.append((call,actual,context,invocation))
+        # Two different user-supplied path strings are not necessarily two
+        # different files. Reject resolved symlink aliases and hard links to
+        # one inode before executing either source tool. This is an advisory
+        # atomic *preflight*, not an atomic filesystem snapshot: the actual
+        # permissioned readers must still validate paths/bytes on execution.
+        try:
+            if (len(resolved_sources)!=2
+                    or resolved_sources[0].samefile(resolved_sources[1])):
+                raise ValueError('Two requested source paths resolve to the same file')
+        except (OSError,ValueError) as exc:
+            raise NativeToolCallProtocolError(
+                'Native batch requires two existing physically distinct source files'
+            ) from exc
         for call,tool,context,invocation in prepared:
             _verified_cancelled(cancel_check)
             invoked=runtime.history.record_event(state,'tool_called',{

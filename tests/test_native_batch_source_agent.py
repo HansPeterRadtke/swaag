@@ -30,6 +30,7 @@ class LocalBatchState:
     mode: str='good'
     requests: list[dict]=field(default_factory=list)
     n_tokens: int=95
+    n_ctx: int=16384
 
 
 @contextmanager
@@ -44,7 +45,7 @@ def local_native_batch_provider():
             self.end_headers();self.wfile.write(raw);self.wfile.flush();self.close_connection=True
         def do_GET(self):
             if self.path=='/props':self.json({'model_alias':state.model_alias,'chat_template':'fixed_real_local_batch',
-                                             'default_generation_settings':{'n_ctx':16384}})
+                                             'default_generation_settings':{'n_ctx':state.n_ctx}})
             elif self.path=='/slots':self.json([{'id':0,'is_processing':False}])
             else:self.json({},404)
         def do_POST(self):
@@ -55,7 +56,9 @@ def local_native_batch_provider():
                 assert roles in (['system','user'],['system','user','assistant','tool','tool'])
                 self.json({'prompt':json.dumps(data,sort_keys=True)});return
             if self.path=='/tokenize':
-                self.json({'tokens':list(range(state.n_tokens))});return
+                tokens=(1000 if state.mode=='final_context_overflow' and
+                        'tool_call_id' in json.dumps(data) else state.n_tokens)
+                self.json({'tokens':list(range(tokens))});return
             if self.path!='/v1/chat/completions':self.json({},404);return
             assert data.get('stream') is True and data['model']==state.model_alias
             state.requests.append(data)
@@ -132,10 +135,31 @@ def files(tmp_path):
 
 
 def run(make_config,tmp_path,monkeypatch,mode='good',cancel_after_two=False,
-        deny_second_during_tool=False,revoke_permissions_before_provider=False):
+        deny_second_during_tool=False,revoke_permissions_before_provider=False,
+        second_preflight_issue=None):
     first,second=files(tmp_path)
+    if second_preflight_issue=='missing':
+        Path(second).unlink()
+    elif second_preflight_issue=='oversized':
+        Path(second).write_bytes(b'# oversized original source input\n'+b'#'*(2_000_000+1))
+    elif second_preflight_issue=='symlink_escape':
+        outside=tmp_path.parent/(tmp_path.name+'-not-permitted.py')
+        outside.write_text('def test_external():\n    pass\n')
+        Path(second).unlink()
+        Path(second).symlink_to(outside)
+    elif second_preflight_issue=='same_file_symlink':
+        Path(second).unlink()
+        Path(second).symlink_to(first)
+    elif second_preflight_issue=='same_file_hardlink':
+        import os
+        Path(second).unlink()
+        os.link(first,second)
     with local_native_batch_provider() as (base,server):
         server.first=first;server.second=second;server.mode=mode
+        if mode=='first_context_overflow':
+            server.n_ctx=1024;server.n_tokens=1000
+        elif mode=='final_context_overflow':
+            server.n_ctx=1024
         rt=_runtime(make_config,tmp_path,base,tool='python_source_structure',stateful=True,roots=[tmp_path])
         if revoke_permissions_before_provider:
             rt.config.tools.allow_side_effect_tools=True
@@ -643,3 +667,66 @@ def test_rehashed_native_batch_tool_AST_facts_cannot_authorize_final_after_origi
             )
         assert len(server.requests)==1
         assert [e.hash for e in _all_history(rt,sid)]==[e.hash for e in original]
+
+
+@pytest.mark.parametrize('issue',['missing','oversized','symlink_escape',
+                                   'same_file_symlink','same_file_hardlink'])
+def test_native_batch_preflights_both_existing_permitted_source_files_before_first_tool(
+    make_config,tmp_path,monkeypatch,issue,
+):
+    for failure,provider,runtime,session,first,second in run(
+        make_config,tmp_path,monkeypatch,second_preflight_issue=issue,
+    ):
+        assert isinstance(failure,NativeToolCallProtocolError)
+        assert len(provider.requests)==1  # original model request was sent once
+        events=_all_history(runtime,session)
+        assert sum(e.event_type=='model_request_sent' for e in events)==1
+        assert sum(e.event_type=='model_response_received' for e in events)==1
+        # A refused second source should never cause a speculative first read.
+        assert sum(e.event_type=='tool_called' for e in events)==0
+        assert sum(e.event_type=='tool_result' for e in events)==0
+        assert sum(e.event_type=='filesystem_read' for e in events)==0
+        assert sum(e.event_type=='turn_finished' for e in events)==0
+        assert len(provider.requests)==1
+
+
+def test_native_batch_initial_exact_source_token_overflow_never_sends_model_or_runs_tool(
+    make_config,tmp_path,monkeypatch,
+):
+    for err,server,rt,sid,first,second in run(
+        make_config,tmp_path,monkeypatch,mode='first_context_overflow',
+    ):
+        assert isinstance(err,NativeToolCallProtocolError)
+        assert 'context cannot fit' in str(err)
+        assert len(server.requests)==0
+        source=_all_history(rt,sid)
+        assert sum(e.event_type=='model_request_sent' for e in source)==0
+        assert sum(e.event_type=='tool_called' for e in source)==0
+        assert sum(e.event_type=='turn_finished' for e in source)==0
+
+
+def test_native_batch_final_exact_source_token_overflow_preserves_real_tools_without_final_send(
+    make_config,tmp_path,monkeypatch,
+):
+    from swaag.native_recovery_status import inspect_native_batch_final_resume_source
+    from swaag.runtime import AgentRuntime
+    for err,server,rt,sid,first,second in run(
+        make_config,tmp_path,monkeypatch,mode='final_context_overflow',
+    ):
+        assert isinstance(err,NativeToolCallProtocolError)
+        assert 'context cannot fit' in str(err)
+        assert len(server.requests)==1
+        source=_all_history(rt,sid)
+        assert source[-1].event_type=='tool_result'
+        assert sum(e.event_type=='model_request_sent' for e in source)==1
+        assert sum(e.event_type=='model_response_received' for e in source)==1
+        assert sum(e.event_type=='tool_called' for e in source)==2
+        assert sum(e.event_type=='tool_result' for e in source)==2
+        assert sum(e.event_type=='turn_finished' for e in source)==0
+        assert sum(e.event_type=='model_retry_scheduled' for e in source)==0
+        eligibility=inspect_native_batch_final_resume_source(AgentRuntime(rt.config),sid)
+        assert eligibility['source_eligible'] is True,eligibility
+        assert eligibility['model_request_count']==1
+        assert eligibility['registered_tool_result_count']==2
+        assert eligibility['requires_new_active_broker_and_project_exchange_admission'] is True
+        assert len(server.requests)==1
