@@ -426,3 +426,112 @@ def execute_brokered_two_native_source_inspections_once(
     return _native_final_two_sources(runtime,session_id,first=first,second=second,
                                      lease_id=lease_id,cancel_check=cancel_check,
                                      max_output_tokens=max_final_tokens)
+
+
+def resume_brokered_two_native_source_inspections_after_first_once(
+    runtime, *, session_id: str, first_source_path: str,
+    second_source_path: str, lease_id: str,
+    cancel_check: Callable[[],bool],
+    explicit_two_step_resume_opt_in: bool=False,
+    max_tool_tokens: int=256,max_final_tokens: int=256,
+) -> NativeTwoSourceResult:
+    """Resume ONLY the never-sent second model request after a real first tool.
+
+    This does not send the original first provider request, does not execute
+    its tool again, and does not accept a previous second-model POST even if
+    its result is missing or uncertain. Fresh broker/exchange/idle checks
+    occur independently in _native_second_read and _native_final_two_sources.
+    """
+    if explicit_two_step_resume_opt_in is not True or not callable(cancel_check):
+        raise NativeToolCallProtocolError('Fresh explicit native two-source continuation authority required')
+    if (type(runtime.client) is not LlamaCppClient
+            or not isinstance(first_source_path,str) or not isinstance(second_source_path,str)
+            or not first_source_path or not second_source_path
+            or first_source_path==second_source_path):
+        raise NativeToolCallProtocolError('Exact distinct original source paths are required to resume')
+    c=runtime.config.tools
+    if (c.enabled!=['python_source_structure'] or c.allow_side_effect_tools
+            or not c.allow_stateful_tools or not c.read_roots):
+        raise NativeToolCallProtocolError('Original registered native source authority revoked')
+    _require_native_cancel_authority(cancel_check)
+    originals=_validated_source(runtime,session_id,expected_requests=1,
+                                expected_results=1,expected_latest='tool_result')
+    _,user_text=_original_first_message_source(runtime,originals)
+    if first_source_path not in user_text or second_source_path not in user_text:
+        raise NativeToolCallProtocolError('Original user request does not authorize these source files')
+    source_hash=_verify_result_target(originals,first_source_path,nth_result=0)
+    first=_read_first_native_tool(runtime,originals)
+    if first.source_references[0]['source_tool_result_hash']!=source_hash:
+        raise NativeToolCallProtocolError('Original first provider-native tool source changed')
+    second=_native_second_read(
+        runtime,session_id,first=first,expected_path=second_source_path,
+        lease_id=lease_id,cancel_check=cancel_check,max_output_tokens=max_tool_tokens,
+    )
+    updated=_validated_source(runtime,session_id,expected_requests=2,
+                              expected_results=2,expected_latest='tool_result')
+    second_hash=_verify_result_target(updated,second_source_path,nth_result=1)
+    if second.source_references[0]['source_tool_result_hash']!=second_hash:
+        raise NativeToolCallProtocolError('Second resumed native read source is not authoritative')
+    return _native_final_two_sources(
+        runtime,session_id,first=first,second=second,
+        lease_id=lease_id,cancel_check=cancel_check,max_output_tokens=max_final_tokens,
+    )
+
+
+def resume_brokered_two_native_final_answer_only_once(
+    runtime, *, session_id: str, first_source_path: str,
+    second_source_path: str, lease_id: str,
+    cancel_check: Callable[[],bool],
+    explicit_two_source_final_resume_opt_in: bool=False,
+    max_final_tokens: int=256,
+) -> NativeTwoSourceResult:
+    """Resume an unissued final POST only after TWO completed original tools.
+
+    A final model_request_sent already in the journal, even if the stream
+    failed, makes this source permanently ineligible for another POST.
+    """
+    if explicit_two_source_final_resume_opt_in is not True or not callable(cancel_check):
+        raise NativeToolCallProtocolError('Fresh explicit native two-source final-only authority required')
+    if (type(runtime.client) is not LlamaCppClient
+            or not isinstance(first_source_path,str) or
+            not isinstance(second_source_path,str)
+            or not first_source_path or not second_source_path
+            or first_source_path==second_source_path):
+        raise NativeToolCallProtocolError('Only first-party client and two distinct original source paths permitted')
+    c=runtime.config.tools
+    if (c.enabled!=['python_source_structure'] or not c.allow_stateful_tools
+            or c.allow_side_effect_tools or not c.read_roots):
+        raise NativeToolCallProtocolError('Original native filesystem read permission revoked')
+    _require_native_cancel_authority(cancel_check)
+    rows=_validated_source(runtime,session_id,expected_requests=2,
+                           expected_results=2,expected_latest='tool_result')
+    _,user_text=_original_first_message_source(runtime,rows)
+    if first_source_path not in user_text or second_source_path not in user_text:
+        raise NativeToolCallProtocolError('Original two-source user authority changed')
+    first_hash=_verify_result_target(rows,first_source_path,nth_result=0)
+    second_hash=_verify_result_target(rows,second_source_path,nth_result=1)
+    first=_read_first_native_tool(runtime,rows)
+    second_response=[e for e in rows if e.event_type=='model_response_received'][-1]
+    fragments=second_response.payload.get('provider_native_tool_fragments')
+    if not isinstance(fragments,list) or not 1<=len(fragments)<=4096:
+        raise NativeToolCallProtocolError('Second original provider fragments unavailable')
+    parser=NativeToolCallAccumulator(max_calls=1,max_chunks=4096)
+    for f in fragments:
+        if not isinstance(f,dict):
+            raise NativeToolCallProtocolError('Second original provider frame invalid')
+        parser.add({'choices':[{'index':0,'delta':{'tool_calls':[f]}}]})
+    calls=parser.finish()
+    if len(calls)!=1 or calls[0].function_name!='python_source_structure':
+        raise NativeToolCallProtocolError('Second native source reader call missing')
+    second=serialize_verified_native_tool_turn(
+        calls,rows,original_provider_response_event_hash=second_response.hash,
+        permitted_function_names=frozenset({'python_source_structure'}),
+        max_prior_completed_native_calls=1,
+    )
+    if (first.source_references[0]['source_tool_result_hash']!=first_hash or
+            second.source_references[0]['source_tool_result_hash']!=second_hash):
+        raise NativeToolCallProtocolError('Original native source results changed before final')
+    return _native_final_two_sources(
+        runtime,session_id,first=first,second=second,
+        lease_id=lease_id,cancel_check=cancel_check,max_output_tokens=max_final_tokens,
+    )

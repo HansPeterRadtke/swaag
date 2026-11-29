@@ -144,3 +144,54 @@ the required source-derived counts and names is **rejected** by the separate
 Git/AST verifier. That controller response is not proof of answer accuracy.
 These failures and the corresponding distinct provider POST counts are retained
 in local source test receipts, not presented as real Qwen results.
+
+## Source-only two-step cancellation and continuation
+
+The controller now also exposes two separate **explicitly opted-in** recovery
+paths. If a verified first native file read was recorded but there was never
+any second provider model request, a fresh process can independently reconstruct
+the original first provider-issued call ID and tool result, confirm its
+original user/source and current permission, and submit **only** the second
+read and final answer. A different path allows the final-only reply when
+**both** original source reads completed but no final provider model request
+was sent. Both paths require a newly admitted live broker+exchange model
+lease and idle inference slot before each remaining provider request. Neither
+path reruns an original provider request or registered tool. No prior
+`model_request_sent` event is ever silently removed, rewritten or treated as
+proof that a request was not transmitted.
+
+First-party local HTTP tests exercised both allowed completions after a real
+recorded first or second tool result, including fresh runtime history loading,
+exact original hash preservation, and correct assistant/tool role context.
+They also deliberately inserted an altered source result, revoked a tool
+permission, canceled the first stage, truncated second and final provider SSE
+streams, and left an uncertain final POST recorded. All these invalid sources
+failed before any forbidden retry. This strengthens the bounded source-only
+recovery but **does not prove a real interrupted Qwen two-source sequence**.
+
+## November 29 actual resident Qwen preflight and unavailable inference slot
+
+At frozen Git source revision `2bd4a20f31d57e1db8005841f32f50e623a75401`,
+the new two-source original was prepared in a separate clean, isolated Thor
+worktree with verified Python and SQLite. Its original Git AST oracle found
+**fifteen** top-level test functions in the first file and **ten** in the
+second, combined **twenty-five**. The original user request did **not** embed
+those answers. The actual resident Qwen server accepted all three native chat
+templates without generating any response: original `system/user` context,
+`system/user/assistant/tool` second source selection, and
+`system/user/assistant/tool/assistant/tool` final synthesis. Its exact
+model-free token counts were **506**, **836** and **792** respectively. These
+observations are model-free compatibility evidence, **not** provider-native
+tool-call execution.
+
+A separately granted Raspi broker lease and matching active project model
+registration were in place for the fresh original, but the final `/slots`
+preflight observed that the resident shared Qwen inference slot had become
+occupied. SWAAG **refused before any original model POST**. There is no
+`original_one_use_started` marker, generation receipt, or native source
+`tool_result` for this case; it was not relabeled as a passed or failed real
+model task. The unused resource lease was released and its service dependency
+was deregistered. Other model users, their models and prior immutable SWAAG
+originals were not interrupted. **No retry of this denied original was
+performed in this authorized turn.** The prepared private original and
+model-free preflight evidence remain protected for independent review.

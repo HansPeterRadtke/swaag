@@ -291,3 +291,188 @@ def test_native_final_provider_stream_without_done_keeps_both_real_tool_results_
         assert sum(e.event_type=='model_call_failed' for e in rows)==1
         assert sum(e.event_type=='turn_finished' for e in rows)==0
         assert sum(e.event_type=='model_retry_scheduled' for e in rows)==0
+
+
+def test_two_native_tool_session_resumes_after_first_completed_tool_without_repeating_any_original_effect(
+    make_config,tmp_path,monkeypatch,
+):
+    from swaag.runtime import AgentRuntime
+    from swaag.native_multi_source_agent import resume_brokered_two_native_source_inspections_after_first_once
+    for first_error,server,rt,sid,first_path,second_path in run_local(
+        make_config,tmp_path,monkeypatch,cancel_after_first=True,
+    ):
+        assert isinstance(first_error,NativeToolCallProtocolError)
+        original=_all_history(rt,sid)
+        assert original[-1].event_type=='tool_result'
+        assert len(server.sent)==1
+        fresh=AgentRuntime(rt.config)
+        result=resume_brokered_two_native_source_inspections_after_first_once(
+            fresh,session_id=sid,first_source_path=first_path,
+            second_source_path=second_path,lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            cancel_check=lambda:False,explicit_two_step_resume_opt_in=True,
+            max_tool_tokens=128,max_final_tokens=128)
+        assert result.registered_tool_results==2
+        assert len(server.sent)==3
+        completed=_all_history(fresh,sid)
+        assert [e.hash for e in completed[:len(original)]]==[e.hash for e in original]
+        assert sum(e.event_type=='model_request_sent' for e in completed)==3
+        assert sum(e.event_type=='tool_called' for e in completed)==2
+        assert sum(e.event_type=='tool_result' for e in completed)==2
+        assert sum(e.event_type=='turn_finished' for e in completed)==1
+        assert 'Combined 4' in result.final_assistant_text
+        with pytest.raises(NativeToolCallProtocolError):
+            resume_brokered_two_native_source_inspections_after_first_once(
+                AgentRuntime(rt.config),session_id=sid,
+                first_source_path=first_path,second_source_path=second_path,
+                lease_id='rb_cccccccccccccccccccccccccccccccc',
+                cancel_check=lambda:False,explicit_two_step_resume_opt_in=True)
+        assert len(server.sent)==3
+
+
+def test_uncertain_second_native_model_post_never_resumed_or_replayed(
+    make_config,tmp_path,monkeypatch,
+):
+    from swaag.runtime import AgentRuntime
+    from swaag.native_multi_source_agent import resume_brokered_two_native_source_inspections_after_first_once
+    for first_error,server,rt,sid,first_path,second_path in run_local(
+        make_config,tmp_path,monkeypatch,cancel_after_first=True,
+    ):
+        assert isinstance(first_error,NativeToolCallProtocolError)
+        server.mode='second_no_done'
+        fresh=AgentRuntime(rt.config)
+        with pytest.raises(Exception):
+            resume_brokered_two_native_source_inspections_after_first_once(
+                fresh,session_id=sid,first_source_path=first_path,
+                second_source_path=second_path,
+                lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                cancel_check=lambda:False,explicit_two_step_resume_opt_in=True,
+                max_tool_tokens=128,max_final_tokens=128)
+        assert len(server.sent)==2
+        records=_all_history(fresh,sid)
+        assert sum(e.event_type=='model_request_sent' for e in records)==2
+        assert sum(e.event_type=='model_call_failed' for e in records)==1
+        assert sum(e.event_type=='tool_called' for e in records)==1
+        with pytest.raises(NativeToolCallProtocolError):
+            resume_brokered_two_native_source_inspections_after_first_once(
+                AgentRuntime(rt.config),session_id=sid,
+                first_source_path=first_path,second_source_path=second_path,
+                lease_id='rb_cccccccccccccccccccccccccccccccc',
+                cancel_check=lambda:False,explicit_two_step_resume_opt_in=True)
+        assert len(server.sent)==2
+
+
+def test_second_completed_native_tool_allows_fresh_final_only_without_repeating_source_reads(
+    make_config,tmp_path,monkeypatch,
+):
+    from swaag.runtime import AgentRuntime
+    from swaag.native_multi_source_agent import resume_brokered_two_native_final_answer_only_once
+    first,second=write_src(tmp_path)
+    with local_two_native_tool_provider() as (base,server):
+        server.first_path=first;server.second_path=second
+        rt=_runtime(make_config,tmp_path,base,tool='python_source_structure',stateful=True,roots=[tmp_path])
+        permit=NativeBrokerAdmission(owner='owner-20261128-swaag-core',
+            lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            model_alias=server.model_alias,base_url=base,verified_at='fixture_only')
+        monkeypatch.setattr('swaag.native_multi_source_agent.verify_shared_broker_admission',lambda *a,**k:permit)
+        monkeypatch.setattr('swaag.native_loopback_agent._native_model_root',lambda *a,**k:base)
+        monkeypatch.setattr('swaag.native_multi_source_agent._native_model_root',lambda *a,**k:base)
+        state=rt.create_or_load_session()
+        user=f'Read {first} and then {second}; summarize test counts and first test names.'
+        def cancel_after_second():
+            return sum(e.event_type=='tool_result' for e in rt.history.read_history(state.session_id))>=2
+        with pytest.raises(NativeToolCallProtocolError,match='cancel'):
+            execute_brokered_two_native_source_inspections_once(
+                rt,session_id=state.session_id,user_request=user,
+                first_source_path=first,second_source_path=second,
+                lease_id=permit.lease_id,cancel_check=cancel_after_second,
+                explicit_two_step_opt_in=True,max_tool_tokens=128,max_final_tokens=128)
+        assert len(server.sent)==2
+        original=_all_history(rt,state.session_id)
+        assert original[-1].event_type=='tool_result'
+        fresh=AgentRuntime(rt.config)
+        answer=resume_brokered_two_native_final_answer_only_once(
+            fresh,session_id=state.session_id,first_source_path=first,
+            second_source_path=second,lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            cancel_check=lambda:False,explicit_two_source_final_resume_opt_in=True,
+            max_final_tokens=128)
+        assert len(server.sent)==3
+        assert 'Combined 4' in answer.final_assistant_text
+        completed=_all_history(fresh,state.session_id)
+        assert [e.hash for e in completed[:len(original)]]==[e.hash for e in original]
+        assert sum(e.event_type=='tool_called' for e in completed)==2
+        assert sum(e.event_type=='model_request_sent' for e in completed)==3
+        with pytest.raises(NativeToolCallProtocolError):
+            resume_brokered_two_native_final_answer_only_once(
+                AgentRuntime(rt.config),session_id=state.session_id,
+                first_source_path=first,second_source_path=second,
+                lease_id='rb_cccccccccccccccccccccccccccccccc',
+                cancel_check=lambda:False,explicit_two_source_final_resume_opt_in=True)
+        assert len(server.sent)==3
+
+
+def test_native_two_step_resume_after_first_refuses_revoked_source_tool_permission_before_provider_post(
+    make_config,tmp_path,monkeypatch,
+):
+    from swaag.runtime import AgentRuntime
+    from swaag.native_multi_source_agent import resume_brokered_two_native_source_inspections_after_first_once
+    for first_error,server,rt,sid,first,second in run_local(
+        make_config,tmp_path,monkeypatch,cancel_after_first=True,
+    ):
+        assert isinstance(first_error,NativeToolCallProtocolError)
+        assert len(server.sent)==1
+        new_config=rt.config
+        new_config.tools.allow_side_effect_tools=True
+        with pytest.raises(NativeToolCallProtocolError,match='revoked'):
+            resume_brokered_two_native_source_inspections_after_first_once(
+                AgentRuntime(new_config),session_id=sid,first_source_path=first,
+                second_source_path=second,lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                cancel_check=lambda:False,explicit_two_step_resume_opt_in=True,
+                max_tool_tokens=128,max_final_tokens=128)
+        assert len(server.sent)==1
+
+
+def test_native_two_step_resume_refuses_tampered_first_tool_result_even_when_lease_would_be_valid(
+    make_config,tmp_path,monkeypatch,
+):
+    from copy import deepcopy
+    from swaag.runtime import AgentRuntime
+    from swaag.native_multi_source_agent import resume_brokered_two_native_source_inspections_after_first_once
+    for first_error,server,rt,sid,first,second in run_local(
+        make_config,tmp_path,monkeypatch,cancel_after_first=True,
+    ):
+        assert isinstance(first_error,NativeToolCallProtocolError)
+        pristine=_all_history(rt,sid)
+        mutated=deepcopy(pristine)
+        mutated[-1].payload['output']['counts']['top_level_test_functions']=999
+        fresh=AgentRuntime(rt.config)
+        monkeypatch.setattr(fresh.history,'read_history',lambda session:mutated)
+        with pytest.raises(Exception,match='hash|Hash'):
+            resume_brokered_two_native_source_inspections_after_first_once(
+                fresh,session_id=sid,first_source_path=first,second_source_path=second,
+                lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                cancel_check=lambda:False,explicit_two_step_resume_opt_in=True,
+                max_tool_tokens=128,max_final_tokens=128)
+        assert len(server.sent)==1
+        assert _all_history(rt,sid)[-1].payload['output']['counts']['top_level_test_functions']==2
+
+
+def test_native_two_step_uncertain_sent_final_is_never_eligible_for_final_only_resume(
+    make_config,tmp_path,monkeypatch,
+):
+    from swaag.runtime import AgentRuntime
+    from swaag.native_multi_source_agent import resume_brokered_two_native_final_answer_only_once
+    for err,server,rt,sid,first,second in run_local(
+        make_config,tmp_path,monkeypatch,'final_no_done',
+    ):
+        assert isinstance(err,Exception)
+        assert len(server.sent)==3
+        events=_all_history(rt,sid)
+        assert sum(e.event_type=='model_request_sent' for e in events)==3
+        assert sum(e.event_type=='model_call_failed' for e in events)==1
+        with pytest.raises(NativeToolCallProtocolError):
+            resume_brokered_two_native_final_answer_only_once(
+                AgentRuntime(rt.config),session_id=sid,first_source_path=first,
+                second_source_path=second,lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                cancel_check=lambda:False,explicit_two_source_final_resume_opt_in=True,
+                max_final_tokens=128)
+        assert len(server.sent)==3
