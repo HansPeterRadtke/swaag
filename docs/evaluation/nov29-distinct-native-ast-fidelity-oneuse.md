@@ -58,3 +58,51 @@ calculation, completion contradictions, hash-chain integrity, model/tool
 elapsed timing and terminal oracle before claiming real task success.
 Local tests establish only isolation, correct source selection and no-model
 preflight; real acceptance remains separately dependent on an actual run.
+
+## Actual accepted broker-admitted Qwen Coder holdout
+
+On November 29 the separately prepared original source revision
+`3fdd67b7108f9d19eb5abaee2e5bcb76b9dd355f` was run once against the
+existing resident Thor Qwen Coder model, with one active separately reserved
+Raspi resource-broker lease, the verified idle inference slot, private frozen
+read-only tool configuration and isolated Python 3.13 / SQLite 3.53.1.
+The full original user text, manifest, source file hashes, read-only
+configuration, executed model/tool requests, response/turn hash-chain,
+console, exact run receipt and independently written immutable verdict are
+retained under this owner's private project receipt directory at
+`/data/var/swaag-benchmarks/owner-20261128-swaag-core/receipt-CALTASK_9fdc0b506a682900c8e3/real-native-ast-fidelity-new-once`.
+
+The real model selected four permitted tools: one deliberate
+`python_source_structure` call on the frozen nonexistent file, producing the
+actual `FilesystemError`, then two successful model-selected source-inspection
+calls on the two real pinned Python test files, then a `calculator` call with
+`14 + 5` returning **19**. The source inspection counts and first function
+names matched independent Python AST parsing of the original Git blob hashes.
+No shell execution, browser action, file write, account access, or repeated
+failed tool call occurred. The original source journal records **404** events
+and eight actual model request/response pairs, all with original native
+`system`/`user`/`assistant` roles rather than fabricated provider tool IDs.
+
+The real process exited zero after **229.648 seconds**. The independently
+executed read-only verifier checked all fourteen original source, permission,
+model/tool, controlled error, recovery, calculator, final answer and completion
+criteria: **`verified_first_pass`, 14 of 14 passed**. The original model's
+first legacy-flat completion evaluation was contradictory and correctly
+rejected; a later model evaluation gave a consistent accepted final result.
+No source result or model request was replayed, no incomplete first review
+was converted into an artificial success, and the previously failed separate
+manual-source experiment remains explicitly failed. The eight provider-
+reported input-token counts were 3,974, 4,610, 5,580, 6,334, 6,673, 5,838,
+6,882 and 5,857. Actual model-response elapsed seconds were 30.248,
+22.532, 24.919, 23.376, 48.950, 16.466, 40.740 and 18.066. All four
+actual tool calls individually took under 0.04 seconds; the aggregate
+elapsed time is dominated by model responses rather than tool execution.
+
+This is **one real, independently accepted, bounded core-agent source task**.
+It is not evidence of reliable performance on arbitrary work, a controlled
+same-input latency benefit over the manual-read trial, autonomous delegation
+through multiple real workers, or provider-native `assistant.tool_calls`
+execution. The exact shared model state differed between runs, and the AST
+tool changed both the source context shape and the model instructions.
+Preserve both original outcomes separately and quantify broader reliability
+with additional distinct, authorized, independently source-backed tasks.

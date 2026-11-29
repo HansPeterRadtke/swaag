@@ -65,6 +65,16 @@ Run the agent CLI with `python -m swaag --help`. Run the benchmark CLI with `pyt
 
 **November 20, 2026 read-only live agent source-audit and verified recovery:** See docs/evaluation/real-readonly-agent-demonstration-2026-11-20.md, docs/evaluation/real-readonly-agent-observed-metrics-2026-11-20.json and docs/evaluation/nov20-real-agent-demo-sales-handoff.md. A model-controlled developer task used real scoped read_file/list_files/calculator operations and recovered missing-file evidence, but first miscalculated and timed out; a separate corrective turn then succeeded in the same durable session. An independent tool-receipt oracle verified the corrected outcome, not first-pass success. Neither this evaluation nor its source tests establish a production voice agent, enterprise security acceptance or buyer demand.
 
+**November 29 distinct real SWAAG source-inspection acceptance:** A separately
+broker-admitted resident-Qwen multi-step developer task recovered an actual
+missing-file error, inspected two real source files using the registered
+non-executing Python AST tool, calculated the correct result and passed all
+fourteen independent source/role/tool/final-answer checks. The different
+manual-read task failed numerical accuracy and remains rejected; see
+`docs/evaluation/nov29-distinct-native-ast-fidelity-oneuse.md` and
+`docs/evaluation/nov29-native-reliability-distinct-oneuse.md`. Live provider-
+native function-call item acceptance and general success rate remain open.
+
 **November 20 independent evidence integrity check:** The preserved demo journal still verifies, while forged/duplicate/mismatched synthetic receipt journals are now explicitly rejected; see docs/evaluation/read-only-demo-verifier-integrity-2026-11-20.md. This does not prove first-attempt autonomy or production deployment.
 
 **November 20 real voice no-action integration:** See `docs/evaluation/voice-noaction-verified-integration-2026-11-20.md` for checksum-grounded recorded-speech recognition, independent tool-free Qwen responses, exact reconnect playback, spoofed speaker fail-closed behavior, sample ASR errors and the canonical SWAAG authority/latency acceptance boundary. No production voice-to-TTS deployment is claimed.
