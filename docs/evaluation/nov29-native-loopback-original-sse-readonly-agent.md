@@ -273,3 +273,43 @@ of general cross-worker or production agent resumption. True resident
 native function generation remains unverified after the distinct
 broker-admitted probe observed a busy shared model slot and sent zero
 model requests. The old denied probe has not been retried.
+
+## November 29 actual backend tokenizer response compatibility correction
+
+A separate read-only, broker-admitted metadata check reached the actual
+resident Qwen Coder `llama.cpp` backend at its existing private endpoint,
+without sending a single generation request. Its real `/props` and
+`/apply-template` accepted the existing registered calculator native function
+schema with `system` and `user` roles; `/tokenize` returned **only** the
+`tokens` field, containing an array of **293** original integer token IDs
+for that exact rendered test prompt. The model alias and chat-template hash
+remained identical before and after counting. The original source response
+and prompt are not committed; private read-only metadata receipt and safe
+hashes are in the owner-only November 29 core project receipt.
+
+Previously `_source_verified_budget` required an `n_tokens` integer; that
+field is absent from the resident backend's actual successful tokenizer
+response. The existing strict pre-inference code would reject every such
+otherwise-valid real native tool request before the first model POST. Its
+mock provider had returned `n_tokens`, hiding this compatibility defect.
+
+The corrected model-free tokenizer preflight accepts either a positive,
+bounded `n_tokens` count or the length of a nonempty array of verified
+nonnegative integer token IDs. If both formats occur they **must agree**.
+Boolean values, strings, out-of-range numbers, empty or oversized arrays,
+missing fields and contradictory count/ID responses fail before the source
+model-request event or any HTTP generation request. The exact backend token
+count and the original request context cap remain authoritative, not
+character-based estimates. No changes were made to the unchanged
+loopback-only credential/origin restriction, default JSON-action path,
+permissioned tools or no-replay behavior. The real shared Qwen backend was
+**not** used to emit native tool calls in this metadata check; provider-native
+function execution remains an independent, unverified acceptance milestone.
+
+New deterministic localhost original-HTTP tests exercise both token-list-only
+and matching dual-form responses through the complete permissioned source
+path, plus contradictory, malformed and empty token-ID replies with zero
+model requests. The focused native source and final-answer regression run
+passed **59 tests**. This does not certify actual resident native-model
+inference, throughput, or task accuracy; its material result is removal of a
+previously deterministic preflight failure on the current real server.

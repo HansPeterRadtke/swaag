@@ -168,8 +168,24 @@ def _source_verified_budget(
     if not isinstance(prompt,str) or not prompt.strip() or len(prompt)>262_144:
         raise NativeToolCallProtocolError("Exact native function prompt missing/oversized")
     tokenized=fetch("POST","/tokenize",{"content":prompt})
-    tokens=tokenized.get("n_tokens")
-    if type(tokens) is not int or tokens <=0:
+    # Real llama.cpp /tokenize commonly returns the complete `tokens`
+    # integer-ID array, whereas older compatible sources report `n_tokens`.
+    # Both are exact backend observations, not estimated character counts.
+    # If both fields are present they must agree; malformed, empty or
+    # contradictory sources fail BEFORE the model request is persisted.
+    reported=tokenized.get("n_tokens")
+    original_ids=tokenized.get("tokens")
+    if original_ids is not None:
+        if (not isinstance(original_ids,list) or not 1<=len(original_ids)<=262_144
+                or any(type(token) is not int or token<0 or token>2**31-1
+                       for token in original_ids)):
+            raise NativeToolCallProtocolError("Exact native function token IDs unavailable")
+        if reported is not None and (type(reported) is not int or reported!=len(original_ids)):
+            raise NativeToolCallProtocolError("Native function token count and IDs disagree")
+        tokens=len(original_ids)
+    else:
+        tokens=reported
+    if type(tokens) is not int or tokens<=0 or tokens>262_144:
         raise NativeToolCallProtocolError("Exact native function token count unavailable")
     after=props()
     if after!=before:

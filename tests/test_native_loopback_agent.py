@@ -107,8 +107,21 @@ def local_native_provider() -> Iterator[tuple[str,SourceState]]:
                     return
                 token_count=(4090 if state.mode=='final_overflow' and 'tool_call_id' in data.get('content','')
                              else state.n_tokens)
-                self.respond_json({'n_tokens':(
-                    'untrusted' if state.mode=='token_count_invalid' else token_count)})
+                if state.mode=='token_ids_only':
+                    self.respond_json({'tokens':list(range(token_count))})
+                elif state.mode=='token_ids_and_matching_count':
+                    self.respond_json({'tokens':list(range(token_count)),
+                                       'n_tokens':token_count})
+                elif state.mode=='token_ids_and_conflicting_count':
+                    self.respond_json({'tokens':list(range(token_count)),
+                                       'n_tokens':token_count+1})
+                elif state.mode=='token_ids_invalid':
+                    self.respond_json({'tokens':[1,True,3]})
+                elif state.mode=='token_ids_empty':
+                    self.respond_json({'tokens':[]})
+                else:
+                    self.respond_json({'n_tokens':(
+                        'untrusted' if state.mode=='token_count_invalid' else token_count)})
                 return
             if self.path!='/v1/chat/completions':
                 self.respond_json({},status=404);return
@@ -415,6 +428,42 @@ def test_loopback_source_token_budget_disallows_proxy_environment(monkeypatch,ma
             cancel_check=lambda:False)
         assert server.http_completions==1
         assert json.loads(result.messages[1]['content'])['result']==42
+
+
+@pytest.mark.parametrize('mode',['token_ids_only','token_ids_and_matching_count'])
+def test_real_llama_cpp_token_id_array_is_counted_exactly_before_native_http_model_send(make_config,tmp_path,mode):
+    with local_native_provider() as (base,server):
+        server.mode=mode
+        runtime=_runtime(make_config,tmp_path,base)
+        session=runtime.create_or_load_session()
+        result=execute_native_readonly_loopback_once(runtime,
+            session_id=session.session_id,user_request='Actual llama.cpp token IDs can be counted exactly.',
+            function_name='calculator',native_execution_opt_in=True,
+            cancel_check=lambda:False)
+        assert server.http_completions==1
+        originals=_all_history(runtime,session.session_id)
+        requests=[e for e in originals if e.event_type=='model_request_sent']
+        assert len(requests)==1
+        assert requests[0].payload['budget_report']['exact_native_input_tokens']==server.n_tokens
+        assert json.loads(result.messages[1]['content'])['result']==42
+
+
+@pytest.mark.parametrize('mode',[
+    'token_ids_and_conflicting_count','token_ids_invalid','token_ids_empty',
+])
+def test_invalid_or_conflicting_llama_cpp_token_id_array_fails_closed_before_inference(make_config,tmp_path,mode):
+    with local_native_provider() as (base,server):
+        server.mode=mode
+        runtime=_runtime(make_config,tmp_path,base)
+        session=runtime.create_or_load_session()
+        with pytest.raises(NativeToolCallProtocolError,match='token'):
+            execute_native_readonly_loopback_once(runtime,
+                session_id=session.session_id,user_request='Token IDs cannot authorize an uncertain budget.',
+                function_name='calculator',native_execution_opt_in=True,
+                cancel_check=lambda:False)
+        assert server.http_completions==0
+        assert not any(e.event_type in ('model_request_sent','tool_called','tool_result')
+                       for e in _all_history(runtime,session.session_id))
 
 
 @pytest.mark.parametrize('mode',[
