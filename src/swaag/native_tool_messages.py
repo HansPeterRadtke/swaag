@@ -21,6 +21,7 @@ from swaag.native_tool_protocol import (
     _json_arguments_strict,
     _CALL_ID,
     _FUNCTION,
+    NativeToolCallAccumulator,
 )
 from swaag.types import HistoryEvent
 # Use strict JSON: NaN/Infinity are not valid native tool response content.
@@ -45,6 +46,7 @@ def serialize_verified_native_tool_turn(
     permitted_function_names: frozenset[str],
     max_original_events: int = 4096,
     max_tool_result_chars: int = 1_048_576,
+    max_prior_completed_native_calls: int = 0,
 ) -> NativeToolConversation:
     """Serialize ONLY source-linked, previously authorized native tool events.
 
@@ -63,6 +65,8 @@ def serialize_verified_native_tool_turn(
         raise NativeToolCallProtocolError("Original event chain limit must be bounded")
     if not isinstance(max_tool_result_chars, int) or not 1 <= max_tool_result_chars <= 4_194_304:
         raise NativeToolCallProtocolError("Native tool-result size must be bounded")
+    if type(max_prior_completed_native_calls) is not int or max_prior_completed_native_calls not in (0,1):
+        raise NativeToolCallProtocolError("At most one previously completed source-linked native tool may be retained")
     # Do not materialize an unbounded provider/user-supplied event iterator
     # before applying the configured source-history bound.
     collected = []
@@ -113,11 +117,65 @@ def serialize_verified_native_tool_turn(
             raise NativeToolCallProtocolError("Original provider argument JSON does not match parsed arguments")
         calls_by_id[call.provider_call_id] = call
 
+    # This optional continuation is tightly bounded to ONE earlier completed
+    # registered native tool. Re-prove that preceding tool against its exact
+    # original accepted provider response and *complete historical source
+    # prefix*, rather than silently ignoring an unrelated call ID. The
+    # default serializer remains strictly one-original-response-only.
+    prior_events=[e for e in originals if
+                  e.sequence < original_response.sequence
+                  and e.event_type in {"tool_called","tool_result"}
+                  and e.payload.get("provider_call_id") not in calls_by_id]
+    verified_prior_ids: frozenset[str] = frozenset()
+    if prior_events:
+        ids={e.payload.get("provider_call_id") for e in prior_events}
+        if (max_prior_completed_native_calls != 1 or len(ids)!=1
+                or not all(isinstance(i,str) for i in ids)
+                or len(prior_events)!=2
+                or [e.event_type for e in prior_events]!=["tool_called","tool_result"]):
+            raise NativeToolCallProtocolError("Unverified previous native tool or duplicated prior effect")
+        old_call,old_result=prior_events
+        old_response=[e for e in originals if
+                      e.hash==old_call.payload.get("provider_response_event_hash")
+                      and e.event_type=="model_response_received"
+                      and e.sequence<old_call.sequence]
+        if (len(old_response)!=1
+                or old_result.payload.get("provider_response_event_hash")!=old_response[0].hash):
+            raise NativeToolCallProtocolError("Prior native tool lacks accepted model response source")
+        old_fragments=old_response[0].payload.get("provider_native_tool_fragments")
+        if not isinstance(old_fragments,list) or not 1<=len(old_fragments)<=4096:
+            raise NativeToolCallProtocolError("Prior model-native source fragments missing")
+        old_decoder=NativeToolCallAccumulator(max_calls=1,max_chunks=4096)
+        for frame in old_fragments:
+            if not isinstance(frame,dict):
+                raise NativeToolCallProtocolError("Prior original provider-native fragment invalid")
+            old_decoder.add({"choices":[{"index":0,"delta":{"tool_calls":[frame]}}]})
+        old_calls=old_decoder.finish()
+        if len(old_calls)!=1 or old_calls[0].provider_call_id not in ids:
+            raise NativeToolCallProtocolError("Previous real provider native function ID inconsistent")
+        source_prefix=originals[:old_result.sequence]
+        earlier=serialize_verified_native_tool_turn(
+            old_calls,source_prefix,
+            original_provider_response_event_hash=old_response[0].hash,
+            permitted_function_names=frozenset({old_calls[0].function_name}),
+            max_original_events=max_original_events,
+            max_tool_result_chars=max_tool_result_chars,
+            max_prior_completed_native_calls=0,
+        )
+        if (len(earlier.source_references)!=1
+                or earlier.source_references[0]["source_tool_result_hash"]!=old_result.hash):
+            raise NativeToolCallProtocolError("Prior native tool result was not fully source verified")
+        verified_prior_ids=frozenset(ids)
+
     calls_seen: dict[str, HistoryEvent] = {}
     results_seen: dict[str, HistoryEvent] = {}
     for event in originals:
         cid = event.payload.get("provider_call_id")
         if cid is None:
+            continue
+        if cid in verified_prior_ids and event.sequence < original_response.sequence:
+            # Complete previous response/tool was independently validated
+            # against its ORIGINAL prefix; never authorize it again here.
             continue
         if event.event_type not in {"tool_called", "tool_result"} or cid not in calls_by_id:
             raise NativeToolCallProtocolError("Unknown native function-call identity in source chain")

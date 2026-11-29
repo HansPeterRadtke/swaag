@@ -101,6 +101,7 @@ def _execute_verified_native_single_read_only_tool_once(
     native_execution_opt_in: bool = False,
     cancel_check: Callable[[], bool] | None = None,
     read_only_source: bool = False,
+    allow_one_prior_completed_native_tool: bool = False,
 ) -> NativeToolConversation:
     """Perform one independently admitted registered read-only tool, once only.
 
@@ -316,6 +317,7 @@ def _execute_verified_native_single_read_only_tool_once(
             runtime.history.read_history(state.session_id),
             original_provider_response_event_hash=model_response.hash,
             permitted_function_names=permitted_function_names,
+            max_prior_completed_native_calls=(1 if allow_one_prior_completed_native_tool else 0),
         )
 
 
@@ -349,6 +351,7 @@ def execute_verified_native_source_inspection_once(
     permitted_function_names: frozenset[str],
     native_execution_opt_in: bool = False,
     cancel_check: Callable[[], bool] | None = None,
+    allow_one_prior_completed_native_tool: bool = False,
 ) -> NativeToolConversation:
     """Execute only the scoped stateful Python AST source reader, no writes."""
     return _execute_verified_native_single_read_only_tool_once(
@@ -358,4 +361,5 @@ def execute_verified_native_source_inspection_once(
         native_execution_opt_in=native_execution_opt_in,
         cancel_check=cancel_check,
         read_only_source=True,
+        allow_one_prior_completed_native_tool=allow_one_prior_completed_native_tool,
     )

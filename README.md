@@ -131,6 +131,15 @@ ineligible for replay. See
 `docs/evaluation/nov29-broker-native-cancel-and-reconnect-original.md`;
 this is one strictly bounded trial, not general autonomous recovery proof.
 
+**Experimental sequential provider-native source inspection:** A separately
+broker-gated adapter now preserves two actual registered Python AST source
+reads, their distinct original model-generated function-call IDs, and a final
+assistant response in one durable conversation. The default one-tool tool-ID
+boundary remains strict. See
+`docs/evaluation/nov29-native-broker-sequential-source-two-step.md` for the
+one-use exact-source real Qwen challenge, independent verifier and limitations;
+passing local HTTP tests alone does not prove the real model's two-step output.
+
 ## Validation
 
 Before starting a SWAAG session, diagnose the **actual selected Python
