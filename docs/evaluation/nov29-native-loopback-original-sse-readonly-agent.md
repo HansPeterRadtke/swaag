@@ -212,23 +212,44 @@ completed final model-response hashes. The assistant content is tagged
 local tool-execution authority. The original raw model/tool histories remain
 available, complete and unchanged by ordinary history projection.
 
-There is a narrow two-event crash window: the model response may already
-have been durably accepted while the ordinary final assistant message is
-not yet saved. A new **default-off, local-only**
+Standard SWAAG turn accounting is separate from message projection. The
+source of a real accepted native turn now includes the existing
+`turn_started` event after its original user message but before the first
+model HTTP request, followed by exactly one `turn_finished` event after
+its verified final assistant message. The latter records the original
+assistant text, `tool_steps=1` and source response/result hashes. It does
+**not** invent a normal JSON-action `BudgetReport`: the exact source-reported
+model context and usage evidence remain attached to each of the two original
+`model_request_sent`/`model_response_received` events. A newly started
+SWAAG CLI/history reader now reports **one** reconstructed user-assistant
+turn and one successful turn for a genuinely completed native round-trip,
+not the previous zero counter. Incomplete/failed native provider requests
+must not generate a `turn_finished` source event or an artificial success.
+The source records from older revisions remain immutable and are **not**
+retrospectively relabeled as accepted turns.
+
+There are two narrow adjacent crash windows: the model response may already
+have been durably accepted while the ordinary assistant message is not yet
+saved, or that message may have been saved while the normal `turn_finished`
+accounting event is still missing. A new **default-off, local-only**
 `repair_verified_native_final_message_projection_once` helper addresses
 only that case. It takes a fresh explicit projection authorization and
 live cancellation callback, obtains the existing nonblocking session
 execution lock and verifies the entire original event hash chain. It
-requires the **latest** original event to be the sole completed native
-final model response with verified `[DONE]`, exactly two original model
-requests/responses, one actual read-only tool result, and exactly one
-original user message. The saved final request must contain exact
+requires the **latest** original event to be either the sole completed
+native final model response with verified `[DONE]`, or its immediately
+following single, source-linked final assistant `message_added`, exactly
+two original model requests/responses, one actual read-only tool result,
+one `turn_started`, and exactly one original user message. It refuses an
+existing `turn_finished` or any newer user instruction. The saved final request must contain exact
 `system`, `user`, `assistant` and `tool` messages with original provider
 call ID and arguments; their bodies must match the independently
 reconstructed first model/tool event sources. Current tool registry,
 schema, configured permissions and read roots are independently checked
 before the projection is exposed. It then appends only the missing
-assistant message; it performs **zero** model, tool, browser or other
+assistant message if absent, then one verified `turn_finished` event. If
+the final assistant message already exists, it writes **only** the missing
+turn accounting event; it performs **zero** model, tool, browser or other
 external effects.
 
 A duplicate projection, a changed user request, revoked scope, an
@@ -237,8 +258,9 @@ an old model response superseded by a newer control message, or a prior
 failed/unverified final model request all cause a no-effect refusal. A
 fresh runtime must **never** interpret an uncertain provider outcome as a
 completed final response, and the original read-only tool cannot execute
-again during projection repair. Source tests simulate a process crash at
-exactly the assistant-message write after a real local two-POST completion
+again during projection repair. Source tests simulate process crashes at
+both the assistant-message write and the following turn-accounting write
+after a real local two-POST completion
 and independently validate that the finished original session can be
 reconstructed without replay; alternate tests verify revocation and a
 later user instruction prevent stale answer insertion. The repaired

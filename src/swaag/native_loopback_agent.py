@@ -287,6 +287,15 @@ def execute_native_readonly_loopback_once(
                 },
             )),
         })
+        # Ordinary SWAAG turn accounting requires a source `turn_started`
+        # and exactly one `turn_finished` after a real accepted assistant
+        # message. Without them, the CLI correctly sees message text but
+        # reports zero successful turns and an incorrect session turn_count.
+        runtime.history.record_event(state,"turn_started",{
+            "turn_index":state.turn_count+1,
+            "user_text":user_request,
+            "execution_loop":"native_readonly_loopback",
+        })
         original_request=runtime.history.record_event(state,"model_request_sent",{
             "call_id":"native_original_"+sha256(json.dumps(request,sort_keys=True).encode()).hexdigest()[:20],
             "kind":"action","prompt_mode":"native_function","attempt":1,
@@ -605,6 +614,18 @@ def _finish_verified_native_tool_result_loopback_once(
                 },
             )),
         })
+        runtime.history.record_event(state,"turn_finished",{
+            "turn_index":state.turn_count+1,
+            "assistant_text":completion.text,
+            "tool_steps":1,
+            # Exact model-free native prompt/context budget evidence lives in
+            # the original two model_request_sent events; do not synthesize
+            # an unrelated normal JSON-action BudgetReport here.
+            "budget_reports":[],
+            "execution_loop":"native_readonly_loopback",
+            "native_final_response_event_hash":completed.hash,
+            "native_original_tool_result_event_hash":result_event.hash,
+        })
         return NativeReadOnlyRoundTrip(
             tool_conversation=tool_conversation,
             final_assistant_text=completion.text,
@@ -776,17 +797,33 @@ def repair_verified_native_final_message_projection_once(
             verify_event_integrity(event,previous)
             previous=event.hash
             sequence=event.sequence
-        completed=originals[-1]
+        latest=originals[-1]
+        message_already_recorded=(
+            latest.event_type=="message_added" and
+            latest.payload.get("message",{}).get("role")=="assistant" and
+            latest.payload["message"].get("metadata",{}).get("source")==
+                "native_loopback_verified_final_answer"
+        )
+        completed=originals[-2] if message_already_recorded else latest
         if (completed.event_type!="model_response_received" or
                 completed.payload.get("prompt_mode")!="native_function_final_answer" or
                 completed.payload.get("native_final_stream_done") is not True):
             raise NativeToolCallProtocolError("Latest original source is not a verified completed native final response")
-        original_users=[e for e in originals if e.event_type=="message_added"]
-        if (len(original_users)!=1 or
-                original_users[0].payload.get("message",{}).get("role")!="user" or
-                original_users[0].payload["message"].get("metadata",{}).get("source")!=
+        original_users=[e for e in originals if
+                        e.event_type=="message_added" and
+                        e.payload.get("message",{}).get("role")=="user"]
+        original_assistants=[e for e in originals if
+                            e.event_type=="message_added" and
+                            e.payload.get("message",{}).get("role")=="assistant"]
+        turn_starts=[e for e in originals if e.event_type=="turn_started"]
+        if (len(original_users)!=1 or len(turn_starts)!=1 or
+                len(original_assistants)!=(1 if message_already_recorded else 0) or
+                any(e.event_type=="turn_finished" for e in originals) or
+                turn_starts[0].payload.get("turn_index")!=state.turn_count+1 or
+                turn_starts[0].payload.get("user_text")!=original_users[0].payload.get("message",{}).get("content") or
+                original_users[0].payload.get("message",{}).get("metadata",{}).get("source")!=
                     "native_loopback_original_user"):
-            raise NativeToolCallProtocolError("Missing or changed original native user message; no repair")
+            raise NativeToolCallProtocolError("Missing, repeated or changed original native turn source evidence")
         reqs=[e for e in originals if e.event_type=="model_request_sent"]
         responses=[e for e in originals if e.event_type=="model_response_received"]
         tool_results=[e for e in originals if e.event_type=="tool_result"]
@@ -868,16 +905,38 @@ def repair_verified_native_final_message_projection_once(
                 not 1<=len(completion["text"])<=8192):
             raise NativeToolCallProtocolError("Native final original completion is not verified")
         _require_native_cancel_authority(cancel_check)
-        result=Message(
-            role="assistant",content=completion["text"],created_at=utc_now_iso(),
-            metadata={
-                "source":"native_loopback_verified_final_answer",
-                "source_model_response_event_hash":completed.hash,
-                "source_tool_result_event_hash":tool_results[0].hash,
-                "source_original_provider_response_event_hash":accepted.hash,
-                "source_generated_authority":"untrusted_model_output",
-                "projection_recovered_after_original_final_commit":True,
-            },
-        )
-        runtime.history.record_event(state,"message_added",{"message":asdict(result)})
+        if message_already_recorded:
+            original_message=original_assistants[0].payload.get("message")
+            if (not isinstance(original_message,dict) or
+                    original_message.get("content")!=completion["text"] or
+                    not isinstance(original_message.get("metadata"),dict) or
+                    original_message["metadata"].get("source_model_response_event_hash")!=completed.hash or
+                    original_message["metadata"].get("source_tool_result_event_hash")!=tool_results[0].hash or
+                    original_message["metadata"].get("source_original_provider_response_event_hash")!=accepted.hash or
+                    original_message["metadata"].get("source_generated_authority")!="untrusted_model_output"):
+                raise NativeToolCallProtocolError("Previously projected final native message does not match committed source")
+            result=Message(**original_message)
+        else:
+            result=Message(
+                role="assistant",content=completion["text"],created_at=utc_now_iso(),
+                metadata={
+                    "source":"native_loopback_verified_final_answer",
+                    "source_model_response_event_hash":completed.hash,
+                    "source_tool_result_event_hash":tool_results[0].hash,
+                    "source_original_provider_response_event_hash":accepted.hash,
+                    "source_generated_authority":"untrusted_model_output",
+                    "projection_recovered_after_original_final_commit":True,
+                },
+            )
+            runtime.history.record_event(state,"message_added",{"message":asdict(result)})
+        runtime.history.record_event(state,"turn_finished",{
+            "turn_index":state.turn_count+1,
+            "assistant_text":completion["text"],
+            "tool_steps":1,
+            "budget_reports":[],
+            "execution_loop":"native_readonly_loopback",
+            "native_final_response_event_hash":completed.hash,
+            "native_original_tool_result_event_hash":tool_results[0].hash,
+            "recovered_final_turn_accounting":True,
+        })
         return result

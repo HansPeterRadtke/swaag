@@ -81,6 +81,9 @@ def test_full_native_assistant_tool_final_answer_uses_real_HTTP_registered_calcu
         assert model_requests[-1].payload['budget_report']['required_tokens']<=runtime.config.model.context_limit
         assert result.final_request_event_hash==model_requests[-1].hash
         assert result.final_response_event_hash==model_responses[-1].hash
+        assert [e.event_type for e in original if e.event_type in ('turn_started','turn_finished')]==['turn_started','turn_finished']
+        assert original[-1].payload['assistant_text']==result.final_assistant_text
+        assert original[-1].payload['tool_steps']==1
         assert not any(e.event_type in ('tool_error','model_call_failed','retry','model_retry_scheduled') for e in original)
         fresh=AgentRuntime(runtime.config)
         assert [(e.sequence,e.hash) for e in original]==[(e.sequence,e.hash) for e in _all_history(fresh,session.session_id)]
@@ -110,8 +113,10 @@ def test_full_native_scoped_AST_source_reader_final_answer_is_grounded_in_actual
         assert kinds.count('file_read_requested')==kinds.count('filesystem_read')==1
         assert kinds.count('tool_called')==kinds.count('tool_result')==1
         assert kinds.index('tool_result')<kinds.index('model_request_sent',kinds.index('tool_result'))
-        assert kinds[-1]=='message_added'
+        assert kinds[-1]=='turn_finished'
+        assert kinds.count('turn_started')==1 and kinds.count('turn_finished')==1
         assert kinds.count('message_added')==2
+        assert AgentRuntime(runtime.config).create_or_load_session(session.session_id).turn_count==1
         assert kinds.index('model_response_received',kinds.index('tool_result'))<len(kinds)-1
 
 
@@ -233,7 +238,9 @@ def test_exact_durable_tool_result_resumes_after_prior_pre_final_context_failure
         assert sum(e.event_type=='model_response_received' for e in after)==2
         assert sum(e.event_type=='tool_called' for e in after)==sum(e.event_type=='tool_result' for e in after)==1
         assert [e.payload['message']['role'] for e in after if e.event_type=='message_added']==['user','assistant']
-        assert AgentRuntime(runtime.config).create_or_load_session(session.session_id).messages[-1].content==reply.final_assistant_text
+        assert sum(e.event_type=='turn_finished' for e in after)==1
+        restored=AgentRuntime(runtime.config).create_or_load_session(session.session_id)
+        assert restored.messages[-1].content==reply.final_assistant_text and restored.turn_count==1
         with pytest.raises(NativeToolCallProtocolError,match='original accepted model tool call|no prior final POST'):
             resume_verified_native_loopback_final_answer_once(
                 AgentRuntime(runtime.config),session_id=session.session_id,
@@ -523,10 +530,12 @@ def test_repair_fully_received_native_final_answer_projection_after_crash_withou
         assert projected.metadata['projection_recovered_after_original_final_commit'] is True
         assert server.http_completions==2
         after=_all_history(recovered,session.session_id)
-        assert [e.hash for e in after[:-1]]==[e.hash for e in before]
-        assert after[-1].event_type=='message_added'
-        assert after[-1].payload['message']['content']==projected.content
-        assert [m.role for m in AgentRuntime(runtime.config).create_or_load_session(session.session_id).messages]==['user','assistant']
+        assert [e.hash for e in after[:len(before)]]==[e.hash for e in before]
+        assert [e.event_type for e in after[-2:]]==['message_added','turn_finished']
+        assert after[-2].payload['message']['content']==projected.content
+        restored=AgentRuntime(runtime.config).create_or_load_session(session.session_id)
+        assert [m.role for m in restored.messages]==['user','assistant']
+        assert restored.turn_count==1
         with pytest.raises(NativeToolCallProtocolError,match='Latest original source is not'):
             repair_verified_native_final_message_projection_once(
                 AgentRuntime(runtime.config),session_id=session.session_id,
@@ -608,3 +617,52 @@ def test_repair_projection_rejects_revoked_source_read_root_after_committed_fina
         assert server.http_completions==2
         assert len([e for e in _all_history(runtime,session.session_id) if e.event_type=='message_added'])==1
         assert source.read_text()=='def test_first(): pass\ndef test_second(): pass\n'
+
+
+def test_crash_after_assistant_projection_but_before_turn_finished_recovers_only_accounting(make_config,tmp_path):
+    from swaag.native_loopback_agent import repair_verified_native_final_message_projection_once
+    with local_native_provider() as (base,server):
+        runtime=_runtime(make_config,tmp_path,base)
+        session=runtime.create_or_load_session()
+        normal=runtime.history.record_event
+        def fail_before_accounting(state,kind,payload,*args,**kwargs):
+            if kind=='turn_finished':
+                raise OSError('simulated crash after native message, before turn counter')
+            return normal(state,kind,payload,*args,**kwargs)
+        runtime.history.record_event=fail_before_accounting
+        with pytest.raises(OSError,match='simulated crash'):
+            _run(runtime,session.session_id)
+        assert server.http_completions==2
+        originals=_all_history(runtime,session.session_id)
+        assert originals[-1].event_type=='message_added'
+        assert originals[-1].payload['message']['role']=='assistant'
+        assert sum(e.event_type=='turn_started' for e in originals)==1
+        assert sum(e.event_type=='turn_finished' for e in originals)==0
+        assert [m.role for m in AgentRuntime(runtime.config).create_or_load_session(session.session_id).messages]==['user','assistant']
+        assert AgentRuntime(runtime.config).create_or_load_session(session.session_id).turn_count==0
+        latest=originals[-1].hash
+
+        fresh=AgentRuntime(runtime.config)
+        result=repair_verified_native_final_message_projection_once(
+            fresh,session_id=session.session_id,cancel_check=lambda:False,
+            native_projection_opt_in=True,
+        )
+        assert result.content=='The registered calculator returned 42.'
+        assert server.http_completions==2
+        after=_all_history(fresh,session.session_id)
+        assert [e.hash for e in after[:len(originals)]]==[e.hash for e in originals]
+        assert after[-2].hash==latest
+        assert after[-1].event_type=='turn_finished'
+        assert after[-1].payload['assistant_text']==result.content
+        assert sum(e.event_type=='message_added' for e in after)==2
+        assert sum(e.event_type=='turn_finished' for e in after)==1
+        restored=AgentRuntime(runtime.config).create_or_load_session(session.session_id)
+        assert restored.turn_count==1
+        assert [m.role for m in restored.messages]==['user','assistant']
+        with pytest.raises(NativeToolCallProtocolError,match='Latest original source is not'):
+            repair_verified_native_final_message_projection_once(
+                AgentRuntime(runtime.config),session_id=session.session_id,
+                cancel_check=lambda:False,native_projection_opt_in=True,
+            )
+        assert server.http_completions==2
+        assert sum(e.event_type=='tool_called' for e in after)==1
