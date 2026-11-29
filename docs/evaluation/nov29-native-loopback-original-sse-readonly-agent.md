@@ -313,3 +313,13 @@ model requests. The focused native source and final-answer regression run
 passed **59 tests**. This does not certify actual resident native-model
 inference, throughput, or task accuracy; its material result is removal of a
 previously deterministic preflight failure on the current real server.
+
+A distinct local two-POST native conversation regression also exercises the
+real backend's token-ID-array-only response format on **both** verified model
+context budgets: original native function advertisement and source-linked
+final assistant/tool-role response. It checks original role order, source
+budget receipts, no extra tool authority, exactly two simulated HTTP model
+posts and the actual registered calculator execution. The combined final
+and initial native test modules passed 53 cases. This closes a second-request
+coverage gap but remains a simulated generation transport; no claim of a
+real provider-native response is made.

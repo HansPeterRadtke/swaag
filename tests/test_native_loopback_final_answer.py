@@ -92,6 +92,28 @@ def test_full_native_assistant_tool_final_answer_uses_real_HTTP_registered_calcu
         assert server.http_completions==2
 
 
+def test_real_llama_cpp_token_id_array_authorizes_both_exact_native_context_budgets(make_config,tmp_path):
+    # The actual resident backend reports `tokens`, not `n_tokens`, on
+    # BOTH the initial function-call and the final assistant turn budget.
+    # This stays a local synthetic SSE model for the two generation requests.
+    with local_native_provider() as (base,server):
+        server.mode='token_ids_only'
+        runtime=_runtime(make_config,tmp_path,base)
+        session=runtime.create_or_load_session()
+        result=_run(runtime,session.session_id)
+        assert result.final_assistant_text=='The registered calculator returned 42.'
+        assert server.http_completions==2
+        requests=[e for e in _all_history(runtime,session.session_id)
+                  if e.event_type=='model_request_sent']
+        assert len(requests)==2
+        assert all(e.payload['budget_report']['exact_native_input_tokens']==server.n_tokens
+                   for e in requests)
+        assert requests[-1].payload['request']['messages'][-1]['role']=='tool'
+        assert all(e.payload['budget_report']['model_free_source_confirmation'] is True
+                   for e in requests)
+        assert result.final_model_prompt_tokens==server.n_tokens
+
+
 def test_full_native_scoped_AST_source_reader_final_answer_is_grounded_in_actual_file_read(make_config,tmp_path):
     source=tmp_path/'safe_read_only.py'
     source.write_text('def test_one(): pass\ndef test_two(): pass\n')
