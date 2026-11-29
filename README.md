@@ -113,6 +113,15 @@ default-off experiments, not a general SWAAG reliability claim. See
 `docs/evaluation/nov29-broker-native-ast-source-acceptance.md` and the distinct
 calculator protocol/evidence page.
 
+**Native interrupted-turn recovery acceptance:**
+`docs/evaluation/nov29-broker-native-cancel-and-reconnect-original.md` defines
+a separate source-pinned, broker-gated original Qwen tool case. It intentionally
+cancels after one genuine completed native tool result but before the final
+model request; a separately authorized fresh process must finish the answer
+without repeating the original provider call or tool. Simulated no-replay
+and cancellation tests are not evidence of real Qwen recovery until the
+original model run and independent source verifier both succeed.
+
 ## Validation
 
 Before starting a SWAAG session, diagnose the **actual selected Python

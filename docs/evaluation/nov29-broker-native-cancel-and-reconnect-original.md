@@ -1,0 +1,134 @@
+# Source-pinned native function cancellation after real tool result; separate-process recovery
+
+This is a **new**, independently identifiable, broker-admitted resident-Qwen
+source task, not a replay of either completed November 29 provider-native
+calculator or AST inspection original. The newly frozen user request asks the
+registered **pure calculator** to compute `(9 * 7) - 2` (expected **61**).
+The model's actual assistant native `tool_calls`, its provider-issued function
+ID, original raw argument JSON, real registered pure tool output, and complete
+append-only SWAAG session history must be preserved and source-verifiable.
+No filesystem write, shell, browser, external-account, stateful or side-effect
+tool is granted. The user instruction is fixed; the model may not be
+requeried when an original effect's status is uncertain.
+
+Unlike the earlier single-process test, this original task deliberately
+cancels **after the first real native model tool response and completed
+registered calculator `tool_result`, but BEFORE sending the first final-model
+request**. The first process is then required to exit. A different OS process
+must use a **different newly registered owner resource-broker lease** to
+reconstruct the accepted original native assistant/tool messages from durable
+source history and send *only the still-unsent final model request*. A final
+request ever recorded as sent or uncertain is not eligible for another POST.
+The adapter verifies the actual currently active Raspi broker reservation and
+the matching current Raspi owner-project exchange model dependency before
+**each** permitted model request, and independently requires a presently idle
+verified single Qwen inference slot. An idle observation is not exclusive
+backend ownership. Original model/tool events are never fabricated, queued for
+implicit retries, or taken from a previous canceled run.
+
+The source is
+`scripts/demos/nov29_broker_native_cancel_resume_oneuse.py`, with an
+**independent** Git/source/blob/native tool ID/session verifier at
+`scripts/demos/verify_nov29_broker_native_cancel_resume_oneuse.py`.
+The separate immutable `prepare` step writes the exact original clean Git
+revision and SHA-256 source blobs, user request, read-only tool schema,
+explicit private model configuration, two-stage no-replay permissions, and
+initial manifest. Preparing performs **zero** model requests. The task and
+verifier source files themselves are included in the original Git blob
+fingerprint. The owner-specific model endpoint is supplied ONLY through
+process-local `SWAAG_BROKERED_NATIVE_MODEL_URL` as an explicit numeric private
+address, not committed or inferred through DNS or the public repository.
+
+## Three distinct controlled stages
+
+Run from a **new** clean detached source worktree with a correctly installed
+isolated SWAAG Python runtime (including SQLite >= 3.51.3), and a new private
+evidence directory not present before `--prepare`. The earlier two accepted
+real native trials and their frozen worktrees must remain unchanged.
+
+```
+# A: source-only freeze; no model use and no broker lease required.
+SWAAG_BROKERED_NATIVE_MODEL_URL="$LOCAL_PRIVATE_QWEN_URL" \
+python -m scripts.demos.nov29_broker_native_cancel_resume_oneuse \
+  --repo "$PINNED_NEW_SOURCE" --evidence "$FRESH_PRIVATE_EVIDENCE" --prepare
+
+# B: separately broker-admit and register the FIRST exact owner model lease;
+# verify the only inference slot is idle before this single original effect.
+SWAAG_BROKERED_NATIVE_MODEL_URL="$LOCAL_PRIVATE_QWEN_URL" \
+SWAAG_NOV29_NATIVE_CANCEL_ORIGINAL_ONCE=1 \
+python -m scripts.demos.nov29_broker_native_cancel_resume_oneuse \
+  --repo "$PINNED_NEW_SOURCE" --evidence "$FRESH_PRIVATE_EVIDENCE" --first \
+  --lease-id "$FIRST_ACTIVE_OWNER_BROKER_LEASE"
+
+# The first process must exit; recheck original source and model effects,
+# then RELEASE only its completed lease. Never repeat stage B.
+
+# C: separately broker-admit/register a NEW lease and recheck shared slot.
+# This MUST run in a NEW OS process, under a distinct lease identifier.
+SWAAG_BROKERED_NATIVE_MODEL_URL="$LOCAL_PRIVATE_QWEN_URL" \
+SWAAG_NOV29_NATIVE_RESUME_FINAL_ONLY_ONCE=1 \
+python -m scripts.demos.nov29_broker_native_cancel_resume_oneuse \
+  --repo "$PINNED_NEW_SOURCE" --evidence "$FRESH_PRIVATE_EVIDENCE" --resume \
+  --lease-id "$NEW_ACTIVE_OWNER_BROKER_LEASE"
+
+# After this process exits, release only its second lease, then independently
+# inspect the immutable original, with NO model calls or tool execution.
+SWAAG_BROKERED_NATIVE_MODEL_URL="$LOCAL_PRIVATE_QWEN_URL" \
+python -m scripts.demos.verify_nov29_broker_native_cancel_resume_oneuse \
+  --repo "$PINNED_NEW_SOURCE" --evidence "$FRESH_PRIVATE_EVIDENCE" \
+  --out "$FRESH_PRIVATE_EVIDENCE/independent-verdict.json"
+```
+
+The first process records `first-started.json` BEFORE any model send and
+`first-result.json` AFTER cancellation, with its own PID, exact original
+lease ID and final verified `tool_result` hash. The existing runtime
+cancellation callback is set to **False** throughout the real first provider
+stream and real tool execution. It becomes **True** only after the complete
+registered tool_result is stored in HistoryStore. The normal brokered adapter
+must then refuse to advance to the final model POST. A first-stage exit code
+of zero **alone** is not acceptance: an independent event readback must find
+exactly one model request, one model response, one tool call/result, no
+`model_call_failed`, no final request, and the `tool_result` as latest durable
+event. An unexpected final send or tool failure fails the experiment.
+
+Before a fresh resume, SWAAG requires the original process PID to be absent,
+**different first/resume lease identities**, an intact matching original Git
+source/task/config manifest, no prior `resume-started.json`, and the exact
+original source-chain hash and event counts. The newly authorized model
+request is durably written BEFORE its provider POST. Missing or uncertain
+original evidence, revived prior PID, stale lease, changed user authority,
+revoked tool permissions or cancellation aborts the resume without retry.
+Even when the source was accepted but a subsequent resume model POST fails,
+its marker remains consumed; no implicit regeneration or later replay may
+replace it. The actual `tool_result` is not re-executed by the resume path.
+
+The independent verifier reopens all frozen source Git blobs, both one-use
+markers and source-linked phase receipts, the original model-generated native
+function ID and expression AST, actual registered calculator result 61, exact
+initial/final model roles and input budgets, provider-generated assistant/tool
+call-ID correlation, complete original event hash chain, cancellation point,
+completion stream marker, accurate final answer, two genuinely different
+process PIDs/leases, and the total absence of duplicate tools, model retries,
+errors or unauthorized effects. It returns `verified_first_pass` only if **all
+fourteen evidence checks** pass. A failed verification is retained verbatim;
+never rewrite an original ledger to make a negative result disappear.
+
+## Model-free boundary tests and remaining scope
+
+The source-only tests use a fresh local HTTP/SSE source fixture with the real
+first-party SWAAG client, registered calculator and durable event store. They
+cover the complete first/cancel/separate-fake-worker/resume/final chain,
+uncertain sent-final no-replay, original source-tampering rejection, dirty Git
+refusal, prior process still running, identical-lease denial and explicit
+opt-in failure. A simulated second-worker PID is **only** used in the local
+fixture; the real harness always checks genuine process PIDs and two distinct
+OS processes. Passing this fixture is not real Qwen recovery acceptance.
+
+This single experiment, if completed against the genuine resident Qwen model,
+would prove **one bounded interruption-and-reconnection path** where the
+interruption occurs **before** a final provider POST. It does not demonstrate
+recovery from an already-sent uncertain request (which must remain blocked),
+multi-worker delegation, general multi-tool autonomy, frequent-interruption
+reliability, or arbitrary online tools. The normal production JSON-action CLI
+and Voice Assistant remain unchanged. All exact provider receipts and task
+histories remain private under the enrolled project's owner receipt on Thor.
