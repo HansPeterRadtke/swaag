@@ -16,7 +16,7 @@ from swaag.native_loopback_agent import (
 )
 from swaag.native_broker_agent import (
     verify_shared_broker_admission, execute_native_brokered_readonly_round_trip_once,
-    _BROKER_COMMAND,
+    _BROKER_COMMAND, _EXCHANGE_COMMAND,
 )
 from swaag.native_tool_protocol import NativeToolCallProtocolError
 from tests.test_native_loopback_agent import local_native_provider
@@ -49,17 +49,35 @@ def status(*,state='active',owner='owner-20261128-swaag-core',expires=None):
     ]}}})
 
 
+def exchange_status(*,lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                    state='active',included=True,criticality='temporary_project',
+                    model='qwen3-coder-30b-a3b-instruct-q4-k-m:14833'):
+    services=([{'host':'thor','name':model,'criticality':criticality,
+               'purpose':'One original shared model call with exact owner lease '+lease_id,
+               'resume_required':False}] if included else [])
+    return json.dumps({'projects': {'owner-20261128-swaag-core': {
+        'status':state,'services':services}}})
+
+
+def read_broker_and_exchange(command,**kwargs):
+    if command==_BROKER_COMMAND:
+        return SimpleNamespace(returncode=0,stdout=status(),stderr='')
+    if command==_EXCHANGE_COMMAND:
+        return SimpleNamespace(returncode=0,stdout=exchange_status(),stderr='')
+    raise AssertionError('Unexpected control plane command')
+
+
 def test_exact_broker_lease_checks_control_plane_and_one_idle_slot_without_generation(make_config,tmp_path,monkeypatch):
     rt=runtime(make_config,tmp_path); calls=[]
     def read(command,**kwargs):
-        calls.append((command,kwargs));return SimpleNamespace(returncode=0,stdout=status(),stderr='')
+        calls.append((command,kwargs));return read_broker_and_exchange(command,**kwargs)
     monkeypatch.setattr('swaag.native_broker_agent.subprocess.run',read)
     monkeypatch.setattr('swaag.native_broker_agent._read_direct_json',lambda url:[{'id':0,'is_processing':False}])
     permit=verify_shared_broker_admission(rt,lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',cancel_check=lambda:False)
     assert type(permit) is NativeBrokerAdmission and permit.lease_id=='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
     assert _native_model_root(rt,permit)=='http://10.9.1.7:14833'
-    assert len(calls)==1 and calls[0][0]==_BROKER_COMMAND
-    assert calls[0][1]['timeout']==25 and calls[0][1]['stdin']==subprocess.DEVNULL
+    assert len(calls)==2 and [x[0] for x in calls]==[_BROKER_COMMAND,_EXCHANGE_COMMAND]
+    assert all(x[1]['timeout']==25 and x[1]['stdin']==subprocess.DEVNULL for x in calls)
     assert not rt.history.list_session_entries()
 
 
@@ -67,8 +85,10 @@ def test_exact_broker_lease_checks_control_plane_and_one_idle_slot_without_gener
     ('active','different_project',None),('active','owner-20261128-swaag-core',10)])
 def test_reject_non_owner_denied_or_expired_source_without_slot_query(make_config,tmp_path,monkeypatch,state,owner,expires):
     rt=runtime(make_config,tmp_path)
-    monkeypatch.setattr('swaag.native_broker_agent.subprocess.run',lambda *args,**kwargs:
-                        SimpleNamespace(returncode=0,stdout=status(state=state,owner=owner,expires=expires),stderr=''))
+    def deny_before_exchange(command,**kwargs):
+        assert command==_BROKER_COMMAND, 'Expired, wrong-owner or queued lease must skip exchange'
+        return SimpleNamespace(returncode=0,stdout=status(state=state,owner=owner,expires=expires),stderr='')
+    monkeypatch.setattr('swaag.native_broker_agent.subprocess.run',deny_before_exchange)
     monkeypatch.setattr('swaag.native_broker_agent._read_direct_json',lambda *args,**kwargs:
                         pytest.fail('Denied lease must not contact model backend'))
     with pytest.raises(NativeToolCallProtocolError):
@@ -77,8 +97,7 @@ def test_reject_non_owner_denied_or_expired_source_without_slot_query(make_confi
 
 def test_missing_or_busy_slots_fail_closed_without_model_or_tool_event(make_config,tmp_path,monkeypatch):
     rt=runtime(make_config,tmp_path)
-    monkeypatch.setattr('swaag.native_broker_agent.subprocess.run',lambda *args,**kwargs:
-                        SimpleNamespace(returncode=0,stdout=status(),stderr=''))
+    monkeypatch.setattr('swaag.native_broker_agent.subprocess.run',read_broker_and_exchange)
     for slots in ([{'id':0,'is_processing':True}],[], [{'id':0,'is_processing':'false'}]):
         monkeypatch.setattr('swaag.native_broker_agent._read_direct_json',lambda *args,**kwargs:slots)
         with pytest.raises(NativeToolCallProtocolError,match='slot'):
@@ -380,3 +399,46 @@ def test_strict_brokered_http_transport_refuses_provider_redirect_without_follow
         with pytest.raises((ModelHTTPError,ModelStreamProtocolError)):
             client.send_completion(request,private_broker_admitted_only=True,require_sse_done=True)
         assert server.http_completions==1
+
+
+@pytest.mark.parametrize('exchange_mode', [
+    'missing_registration','stale_report','wrong_model','wrong_purpose',
+    'wrong_criticality','exchange_denied','exchange_malformed',
+])
+def test_native_private_broker_verifies_exact_current_exchange_model_lease_before_any_send(
+    make_config,tmp_path,monkeypatch,exchange_mode,
+):
+    rt=runtime(make_config,tmp_path);observed=[]
+    def read(command,**kwargs):
+        observed.append(command)
+        if command==_BROKER_COMMAND:
+            return SimpleNamespace(returncode=0,stdout=status(),stderr='')
+        assert command==_EXCHANGE_COMMAND
+        if exchange_mode=='exchange_denied':
+            return SimpleNamespace(returncode=255,stdout='',stderr='unavailable')
+        if exchange_mode=='exchange_malformed':
+            return SimpleNamespace(returncode=0,stdout='not json',stderr='')
+        if exchange_mode=='missing_registration':
+            content=exchange_status(included=False)
+        elif exchange_mode=='stale_report':
+            content=exchange_status(state='idle')
+        elif exchange_mode=='wrong_model':
+            content=exchange_status(model='other-model:14833')
+        elif exchange_mode=='wrong_purpose':
+            content=exchange_status(lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+        elif exchange_mode=='wrong_criticality':
+            content=exchange_status(criticality='continuous')
+        else:
+            raise AssertionError('Unrecognized test mode')
+        return SimpleNamespace(returncode=0,stdout=content,stderr='')
+    monkeypatch.setattr('swaag.native_broker_agent.subprocess.run',read)
+    monkeypatch.setattr('swaag.native_broker_agent._read_direct_json',lambda *a,**k:
+                        pytest.fail('No model/backend probe after unregistered dependency'))
+    with pytest.raises(NativeToolCallProtocolError):
+        execute_native_brokered_readonly_round_trip_once(
+            rt,session_id='broker_without_registered_project_model',
+            user_request='Read no model until registered.',function_name='calculator',
+            lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            cancel_check=lambda:False,native_broker_execution_opt_in=True)
+    assert observed==[_BROKER_COMMAND,_EXCHANGE_COMMAND]
+    assert not rt.history.list_session_entries()

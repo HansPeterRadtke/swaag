@@ -32,6 +32,11 @@ _BROKER_COMMAND = (
     "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
     "-o", "ConnectTimeout=6", "raspi", "/data/bin/resource-broker", "status",
 )
+_EXCHANGE_COMMAND = (
+    "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+    "-o", "ConnectTimeout=6", "raspi", "/data/bin/owner-project-exchange", "status",
+)
+_SERVICE_NAME = _MODEL + ":14833"
 
 
 def _read_direct_json(url: str, *, maximum_bytes: int = 4096) -> object:
@@ -100,6 +105,37 @@ def verify_shared_broker_admission(
     needed_headroom=max(90,int(runtime.config.model.max_generation_wall_seconds)+60)
     if (type(expiry) not in (int,float) or expiry < time.time()+needed_headroom):
         raise NativeToolCallProtocolError("Broker lease lacks verified remaining generation headroom")
+    # A broker reservation is NOT project registration. The independent
+    # Raspi owner-project exchange must simultaneously declare the exact
+    # shared resident model/lease as this active project's dependency before
+    # either original provider POST. A missing or stale registration never
+    # becomes implicit authority to use another consumer's model service.
+    try:
+        declared=subprocess.run(_EXCHANGE_COMMAND,stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,text=True,timeout=25,
+                                check=False,stdin=subprocess.DEVNULL)
+    except (OSError,subprocess.SubprocessError) as exc:
+        raise NativeToolCallProtocolError("Owner project dependency source unavailable; no model send") from exc
+    if declared.returncode!=0 or len(declared.stdout)>2_000_000:
+        raise NativeToolCallProtocolError("Owner project dependency status unavailable or excessive")
+    try:
+        report=json.loads(declared.stdout)["projects"][_OWNER]
+        services=report["services"]
+    except (ValueError,KeyError,TypeError) as exc:
+        raise NativeToolCallProtocolError("Owner project dependency registration is unverified") from exc
+    if not isinstance(services,list) or report.get("status")!="active":
+        raise NativeToolCallProtocolError("No active owner project model dependency report")
+    registered=[record for record in services if
+        isinstance(record,dict) and record.get("host")=="thor"
+        and record.get("name")==_SERVICE_NAME]
+    if (len(registered)!=1
+            or registered[0].get("criticality")!="temporary_project"
+            or registered[0].get("resume_required") is not False
+            or not isinstance(registered[0].get("purpose"),str)
+            or lease_id not in registered[0]["purpose"]):
+        raise NativeToolCallProtocolError(
+            "Exact original owner project model/lease dependency not registered"
+        )
     _require_native_cancel_authority(cancel_check)
     if require_idle:
         slots=_read_direct_json(private_root+"/slots")

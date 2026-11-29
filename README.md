@@ -97,7 +97,9 @@ The independent original-source oracle passed all fourteen checks; original
 end-to-end wall time was about ten seconds. This capability is experimental,
 explicitly opted-in and still isolated from the normal JSON-action CLI.
 Current source requires an operator-private process-local model endpoint (no
-published overlay URL). Native interrupted-final recovery is source-tested,
+published overlay URL), and each provider request independently requires both
+a current Raspi resource-broker lease and its matching active owner-project
+exchange model dependency. Native interrupted-final recovery is source-tested,
 not yet established against a genuinely interrupted real Qwen request. See
 `docs/evaluation/nov29-broker-private-original-native-function-oneuse.md`.
 

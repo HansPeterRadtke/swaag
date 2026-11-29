@@ -23,6 +23,15 @@ It must never replay one of their model requests or replace prior verdicts.
 
 Before either model HTTP request, the adapter independently queries the
 existing trusted Raspi resource broker over strict-host-key, batch-mode SSH.
+The **Raspi owner-project exchange is separately checked before either model
+POST**, requiring this exact enrolled SWAAG project to report active, with
+one matching Thor Coder model service, `temporary_project` classification,
+`resume_required=false` and the **same exact active lease ID in its declared
+purpose**. A broker reservation is not project registration; absent,
+refused, stale, mismatched or forged exchange metadata fails **before** any
+model request. This additional preflight does not automatically publish a
+resource claim or replace the project's obligation to register and then
+release the shared model dependency in Raspi.
 It requires the exact currently active unexpired lease ID owned by
 `owner-20261128-swaag-core`, enough real expiry headroom for the configured
 hard model-generation deadline, a first-party `LlamaCppClient`, the exact
@@ -183,3 +192,20 @@ be rewritten, force-pushed or concealed without separately authorized
 preservation/rotation review. The original source-bound model evidence still
 points to that immutable historical revision; it must not be relabeled as a
 run of the corrected version.
+
+## November 29 shared-model exchange registration safety guard
+
+After the original two separately verified live native Qwen trials, source
+inspection revealed that checking only the resource-broker reservation could
+admit a model request without a matching current project-exchange dependency.
+The published experimental adapter now requires both distinct control-plane
+sources on **each** native provider POST, before any inference. Exactly one
+active owner project report must include its exact pinned shared model and
+active lease ID; wrong-owner, missing model, stale project, incorrect lease,
+wrong criticality, refused or malformed exchange status are all rejected
+without contacting the model. Independently simulated unit tests verify
+these negative paths and retain the original no-replay bound. This change is
+source-tested and **not** attributed retrospectively to either earlier
+original real-provider trial. Both earlier actual calls were externally
+registered correctly by the project worker and their original histories
+remain unchanged.
