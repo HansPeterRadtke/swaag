@@ -28,6 +28,7 @@ from swaag.native_tool_protocol import (
     NativeToolCallProtocolError,
     _json_arguments_strict,
     _CALL_ID,
+    NativeToolCallAccumulator,
 )
 from swaag.session_lock import session_execution_lock
 from swaag.tools.base import _validate_schema_value
@@ -363,3 +364,180 @@ def execute_verified_native_source_inspection_once(
         read_only_source=True,
         allow_one_prior_completed_native_tool=allow_one_prior_completed_native_tool,
     )
+
+
+def execute_verified_native_two_source_batch_once(
+    runtime: AgentRuntime,
+    *,
+    session_id: str,
+    calls: tuple[NativeToolCallEvidence, ...],
+    original_provider_response_event_hash: str,
+    expected_paths: tuple[str, str],
+    cancel_check: Callable[[], bool],
+    explicit_two_source_batch_opt_in: bool = False,
+) -> NativeToolConversation:
+    """Execute exactly two original provider-issued read-only AST calls once.
+
+    This is deliberately distinct from the public single native-tool source
+    dispatcher. Two calls must originate from ONE independently accepted
+    provider response; each has a separate original provider-issued ID and
+    different exact user-permitted file. No code execution, partial replay,
+    unregistered tool or uncertain second attempt is authorized.
+    """
+    if explicit_two_source_batch_opt_in is not True or not callable(cancel_check):
+        raise NativeToolCallProtocolError(
+            'Explicit fresh native two-source batch authorization required'
+        )
+    if (type(expected_paths) is not tuple or len(expected_paths)!=2
+            or not all(isinstance(p,str) and 1<=len(p)<=4096 for p in expected_paths)
+            or expected_paths[0]==expected_paths[1]):
+        raise NativeToolCallProtocolError('Two distinct exact source paths required')
+    if (type(calls) is not tuple or len(calls)!=2
+            or not all(type(call) is NativeToolCallEvidence for call in calls)
+            or [call.index for call in calls]!=[0,1]
+            or len({call.provider_call_id for call in calls})!=2
+            or any(call.function_name!='python_source_structure' for call in calls)
+            or tuple(call.arguments.get('path') for call in calls)!=expected_paths):
+        raise NativeToolCallProtocolError(
+            'Only two ordered registered source files from original native provider are allowed'
+        )
+    for call in calls:
+        if (not _CALL_ID.fullmatch(call.provider_call_id)
+                or not isinstance(call.argument_json,str)
+                or len(call.argument_json)>4096
+                or _json_arguments_strict(call.argument_json)!=call.arguments
+                or set(call.arguments)!={'path'}):
+            raise NativeToolCallProtocolError('Native batch function ID or source argument invalid')
+    c=runtime.config.tools
+    if (c.enabled!=['python_source_structure'] or not c.allow_stateful_tools
+            or c.allow_side_effect_tools or not c.read_roots):
+        raise NativeToolCallProtocolError('Registered read-only AST scope not authorized')
+    _verified_cancelled(cancel_check)
+    with session_execution_lock(runtime.history,session_id,blocking=False) as owned:
+        if not owned:
+            raise NativeToolCallProtocolError('Original native batch session already owned')
+        state=runtime.create_or_load_session(session_id)
+        runtime._refresh_state_from_history(state)
+        originals=runtime.history.read_history(session_id)
+        if not 4<=len(originals)<=4096:
+            raise NativeToolCallProtocolError('Original native batch source history unavailable')
+        previous=None
+        for index,item in enumerate(originals):
+            if item.session_id!=session_id or item.sequence!=index+1:
+                raise NativeToolCallProtocolError('Native original batch source sequence was reordered')
+            verify_event_integrity(item,previous)
+            previous=item.hash
+        if (originals[-1].event_type!='model_response_received'
+                or originals[-1].hash!=original_provider_response_event_hash
+                or any(e.event_type in ('model_call_failed','tool_error','tool_called','tool_result','turn_finished')
+                       for e in originals)):
+            raise NativeToolCallProtocolError('Only a new accepted original batch response may execute tools')
+        received=originals[-1]
+        if (received.payload.get('native_tool_action_accepted') is not True
+                or received.payload.get('model_http_request_sent') is not True
+                or received.payload.get('provider_native_tool_calls')!=[
+                    call.bounded_metadata() for call in calls]):
+            raise NativeToolCallProtocolError('Batch was not the exact accepted provider-native source')
+        fragments=received.payload.get('provider_native_tool_fragments')
+        if not isinstance(fragments,list) or not 1<=len(fragments)<=4096:
+            raise NativeToolCallProtocolError('Original native batch fragments unavailable')
+        parsed=NativeToolCallAccumulator(max_calls=2,max_chunks=4096)
+        for frag in fragments:
+            if not isinstance(frag,dict):
+                raise NativeToolCallProtocolError('Native original provider fragment invalid')
+            parsed.add({'choices':[{'index':0,'delta':{'tool_calls':[frag]}}]})
+        if parsed.finish()!=calls:
+            raise NativeToolCallProtocolError('Reconstructed actual provider native batch differs')
+        requests=[e for e in originals if e.event_type=='model_request_sent']
+        user=[e for e in originals if e.event_type=='message_added' and
+              e.payload.get('message',{}).get('role')=='user']
+        turns=[e for e in originals if e.event_type=='turn_started']
+        if (len(requests)!=1 or len(user)!=1 or len(turns)!=1
+                or received.payload.get('native_provider_request_event_hash')!=requests[0].hash
+                or received.payload.get('call_id')!=requests[0].payload.get('call_id')
+                or requests[0].payload.get('prompt_mode')!='native_function'
+                or received.payload.get('prompt_mode')!='native_function'):
+            raise NativeToolCallProtocolError('Original model request/response user authority mismatch')
+        req=requests[0].payload.get('request')
+        declared=req.get('tools') if isinstance(req,dict) else None
+        if (not isinstance(req,dict) or req.get('model')!=runtime.config.model.profile_name
+                or not isinstance(declared,list) or len(declared)!=1
+                or declared[0].get('type')!='function'
+                or not isinstance(declared[0].get('function'),dict)
+                or declared[0]['function'].get('name')!='python_source_structure'
+                or req.get('tool_choice')!='required'
+                or not isinstance(req.get('messages'),list) or len(req['messages'])!=2
+                or [m.get('role') for m in req['messages']]!=['system','user']
+                or req['messages'][1].get('content')!=user[0].payload.get('message',{}).get('content')
+                or user[0].payload['message'].get('metadata',{}).get('source')!='native_broker_original_user'
+                or any(path not in req['messages'][1]['content'] for path in expected_paths)):
+            raise NativeToolCallProtocolError('Original batch model catalog/user path authority not verified')
+        # Validate BOTH invocations and current tool permissions before
+        # starting the first one. A malformed/unpermitted second source must
+        # never cause the earlier source to be executed speculatively.
+        prepared=[]
+        for call in calls:
+            _verified_cancelled(cancel_check)
+            try:
+                tool=runtime.tools.get('python_source_structure')
+                _validate_schema_value(call.arguments,tool.input_schema,
+                                       path='native.python_source_structure')
+                actual,context,invocation=runtime.tools.prepare(
+                    call.function_name,call.arguments,runtime.config,state,
+                    runtime_capabilities=runtime.tool_runtime_capabilities(state.session_id),
+                    tool_call_id=call.provider_call_id,
+                )
+            except Exception as exc:
+                raise NativeToolCallProtocolError('Original native batch source authority denied') from exc
+            if (type(actual) is not PythonSourceStructureTool
+                    or actual.kind!='stateful'
+                    or actual.effective_kind(invocation.validated_input)!='stateful'
+                    or declared[0]['function'].get('parameters')!=actual.input_schema):
+                raise NativeToolCallProtocolError('Batch native source tool schema or permission not equal')
+            prepared.append((call,actual,context,invocation))
+        for call,tool,context,invocation in prepared:
+            _verified_cancelled(cancel_check)
+            invoked=runtime.history.record_event(state,'tool_called',{
+                'tool_name':call.function_name,'tool_input':invocation.raw_input,
+                'provider_call_id':call.provider_call_id,
+                'provider_response_event_hash':received.hash,
+            })
+            try:
+                _verified_cancelled(cancel_check)
+                output=runtime.tools.execute_prepared(tool,context,invocation)
+                if output.context_updates:
+                    raise NativeToolCallProtocolError('Read-only batch tool requested context mutation')
+                required=tool.required_generated_event_types(invocation.validated_input)
+                observed={event.event_type for event in output.generated_events}
+                if (not required<=observed or not observed<={'file_read_requested','filesystem_read'}
+                        or any(e.derived_writes for e in output.generated_events)):
+                    raise NativeToolCallProtocolError('Original source read events absent or unauthorized')
+                for event in output.generated_events:
+                    recorded=runtime.history.record_event(
+                        state,event.event_type,event.payload,
+                        metadata=event.metadata,derived_writes=event.derived_writes,
+                    )
+                    tool.generated_event_recorded(event,recorded,context)
+            except Exception as exc:
+                runtime.history.record_event(state,'tool_error',{
+                    'tool_name':call.function_name,'tool_input':invocation.raw_input,
+                    'provider_call_id':call.provider_call_id,
+                    'provider_response_event_hash':received.hash,
+                    'provider_tool_called_event_hash':invoked.hash,
+                    'error_type':type(exc).__name__,
+                    'error':'Registered native batch source call did not complete; no replay',
+                })
+                raise NativeToolCallProtocolError('Registered native batch read failed; no retry') from exc
+            runtime.history.record_event(state,'tool_result',{
+                'tool_name':call.function_name,'raw_input':invocation.raw_input,
+                'validated_input':invocation.validated_input,
+                'output':to_jsonable(output.output),
+                'provider_call_id':call.provider_call_id,
+                'provider_response_event_hash':received.hash,
+                'provider_tool_called_event_hash':invoked.hash,
+            })
+        return serialize_verified_native_tool_turn(
+            calls,runtime.history.read_history(session_id),
+            original_provider_response_event_hash=received.hash,
+            permitted_function_names=frozenset({'python_source_structure'}),
+        )

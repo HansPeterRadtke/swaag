@@ -91,3 +91,26 @@ separate accepted tasks. The previous denied two-source attempt remains
 unexecuted. Neither earlier outcome is silently counted as the result of this
 new scenario. Only a new completed original with the real model and an
 independently accepted verdict can establish the new two-source capability.
+
+## Actual first real Qwen B result — preserved controller limitation
+
+The previously prepared fresh B original was executed once with a valid new
+Raspi lease and an idle Qwen slot. The actual resident model returned **two
+provider-native `python_source_structure` calls** in the first assistant
+response, with distinct valid provider-generated IDs and the requested two
+paths in exactly the requested order. SWAAG's earlier strictly sequential
+controller rejected `len(calls)==2`, emitted one durable `model_call_failed`
+with the original native stream fragments and did not execute any tool.
+The source was a real rejected controller protocol, **not** an incorrect file
+selection by Qwen and **not** a verified two-tool success. A fresh independent
+source reconstruction of the original immutable event journal verified the
+two names/arguments, IDs, order and absence of source tool effects. The
+original request was never replayed; its own lease was released after the
+model process exited. The protected precise evidence is in the enrolled
+project's Thor receipt; no raw private provider/user transcript is published.
+
+A separate default-off batch controller was therefore created and tested,
+without altering this failed original: see
+`nov29-native-two-source-batch-C.md`. A new independently authorized source
+revision, different two-file task and one-use original C are required for
+any future real provider-native batch acceptance claim.

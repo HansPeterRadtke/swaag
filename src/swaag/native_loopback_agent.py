@@ -31,6 +31,7 @@ from swaag.native_tool_messages import (
 from swaag.native_pure_dispatch import (
     execute_verified_native_pure_tool_once,
     execute_verified_native_source_inspection_once,
+    execute_verified_native_two_source_batch_once,
 )
 from swaag.session_lock import session_execution_lock
 from swaag.tools.builtin import CalculatorTool, PythonSourceStructureTool
@@ -308,8 +309,9 @@ def _execute_native_readonly_once(
     native_execution_opt_in: bool = False,
     max_output_tokens: int = 256,
     broker_admission: NativeBrokerAdmission | None = None,
+    ordered_two_source_paths: tuple[str,str] | None = None,
 ) -> NativeToolConversation:
-    """One first-party native SSE function + real scoped tool, with no retry.
+    """First-party native SSE function(s) + real scoped tool, no retry.
 
     The model target MUST be loopback, and the session must be fresh. The
     immutable model request and response precede the permissioned tool call.
@@ -320,8 +322,19 @@ def _execute_native_readonly_once(
         raise NativeToolCallProtocolError("Explicit native execution and live cancel authority required")
     if function_name not in _ALLOWED:
         raise NativeToolCallProtocolError("Only explicitly scoped first-party read-only tools are permitted")
+    batch=ordered_two_source_paths is not None
+    if batch and (broker_admission is None or function_name!="python_source_structure"
+                  or type(ordered_two_source_paths) is not tuple
+                  or len(ordered_two_source_paths)!=2
+                  or any(not isinstance(p,str) or not 1<=len(p)<=4096
+                         for p in ordered_two_source_paths)
+                  or ordered_two_source_paths[0]==ordered_two_source_paths[1]):
+        raise NativeToolCallProtocolError(
+            "Two-source native batch requires distinct paths and separate broker admission")
     if not isinstance(user_request,str) or not 1 <= len(user_request) <= 4096 or "\x00" in user_request:
         raise NativeToolCallProtocolError("Original user request must be bounded text")
+    if batch and any(path not in user_request for path in ordered_two_source_paths):
+        raise NativeToolCallProtocolError("Original user did not request both native source paths")
     if type(max_output_tokens) is not int or not 64 <= max_output_tokens <= 1024:
         raise NativeToolCallProtocolError("Finite native tool-call model output budget required")
     if type(runtime.client) is not LlamaCppClient:
@@ -343,12 +356,23 @@ def _execute_native_readonly_once(
         raise NativeToolCallProtocolError("Configured tool authority does not match native read-only function")
     _require_native_cancel_authority(cancel_check)
     model_name=config.model.profile_name
-    messages=[
-        {"role":"system","content":(
+    if batch:
+        source_instruction=(
+            "This is an explicitly scoped, read-only TWO-source native function "
+            "selection turn. Call exactly the one advertised function TWICE, "
+            "with TWO separate original native tool IDs in ONE model response. "
+            "The first path must be "+ordered_two_source_paths[0]+" and the "
+            "second path must be "+ordered_two_source_paths[1]+". Do not call "
+            "any other function, invent source results or execute source code."
+        )
+    else:
+        source_instruction=(
             "This is an explicitly scoped, read-only tool-selection turn. "
             "Call exactly the advertised function once and supply only its "
             "JSON arguments. Do not invent a completed tool result."
-        )},
+        )
+    messages=[
+        {"role":"system","content":source_instruction},
         {"role":"user","content":user_request},
     ]
     request={
@@ -432,11 +456,19 @@ def _execute_native_readonly_once(
                     raise NativeToolCallProtocolError(
                         "Unfinished native function stream cannot authorize a tool"
                     ) from exc
-                if len(exc.calls)!=1 or exc.calls[0].function_name!=function_name:
+                if batch:
+                    if (len(exc.calls)!=2 or
+                            any(c.function_name!=function_name for c in exc.calls) or
+                            tuple(c.arguments.get('path') for c in exc.calls)!=ordered_two_source_paths or
+                            len({c.provider_call_id for c in exc.calls})!=2):
+                        raise NativeToolCallProtocolError(
+                            "Original native batch must contain exactly two ordered permitted file reads"
+                        ) from exc
+                elif len(exc.calls)!=1 or exc.calls[0].function_name!=function_name:
                     raise NativeToolCallProtocolError("Native model selected an unadvertised/multiple tool") from exc
                 # Reconstruct the original actual SSE fragments and compare
                 # exact provider-issued id/function/raw JSON, not our own IDs.
-                stream=NativeToolCallAccumulator()
+                stream=NativeToolCallAccumulator(max_calls=2 if batch else 1)
                 for fragment in exc.original_native_fragments:
                     stream.add({"choices":[{"index":0,"delta":{"tool_calls":[fragment]}}]})
                 if stream.finish()!=exc.calls:
@@ -490,9 +522,16 @@ def _execute_native_readonly_once(
             "native_tool_action_accepted":True,
             "model_http_request_sent":True,
             "native_provider_request_event_hash":original_request.hash,
-            "provider_native_tool_calls":[call.bounded_metadata()],
+            "provider_native_tool_calls":[c.bounded_metadata() for c in provider_transport_error.calls],
             "provider_native_tool_fragments":provider_fragments,
         })
+        if batch:
+            return execute_verified_native_two_source_batch_once(
+                runtime,session_id=session_id,calls=provider_transport_error.calls,
+                original_provider_response_event_hash=native_response.hash,
+                expected_paths=ordered_two_source_paths,cancel_check=cancel_check,
+                explicit_two_source_batch_opt_in=True,
+            )
         helper=(execute_verified_native_pure_tool_once if function_name=="calculator"
                 else execute_verified_native_source_inspection_once)
         return helper(

@@ -151,6 +151,15 @@ busy-slot-denied one. Fixed separate one-use identity, original Git AST oracle
 and no-replay evidence remain mandatory. Local HTTP tests are not actual
 resident-model acceptance.
 
+**Native multi-tool provider batch research:**
+`docs/evaluation/nov29-native-two-source-batch-C.md` documents a separate
+explicitly broker-gated path for the actual Qwen behavior of generating two
+registered read-only source function calls in one original response. The
+controller preserves both original provider IDs and verifies the two real
+read results before a final answer; it never replays a denied old request.
+Independent original Git/tool/JSON verification remains necessary before any
+claim of real Qwen batch acceptance.
+
 ## Validation
 
 Before starting a SWAAG session, diagnose the **actual selected Python
