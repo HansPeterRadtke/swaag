@@ -89,6 +89,9 @@ class ModelNativeToolResponseUnsupported(ModelClientError):
         self.calls = calls
         self.detail = detail
         self.original_native_fragments: tuple[dict[str, Any], ...] = ()
+        # Source transport evidence, NOT a claim of executed tool authority.
+        self.native_finish_reason: str | None = None
+        self.native_stream_done_received: bool = False
 
 
 class ModelBackendSlotAdmissionError(ModelClientError):
@@ -1208,7 +1211,19 @@ class LlamaCppClient:
         self, payload: dict[str, Any], *, timeout_seconds: int | None = None,
         progress_callback: Callable[[dict[str, Any]], None] | None = None,
         cancel_check: Callable[[], bool] | None = None, cancel_poll_seconds: float = 0.05,
+        private_loopback_only: bool = False,
     ) -> CompletionResult:
+        if private_loopback_only:
+            # The experimental native tool adapter may be exercised only on
+            # an explicit numeric loopback address. Skip all backend telemetry
+            # probes and bypass proxy/environment routing for this ONE local
+            # model POST; never follow a loopback server redirect elsewhere.
+            return self._send_completion(
+                payload, timeout_seconds=timeout_seconds,
+                progress_callback=progress_callback,cancel_check=cancel_check,
+                cancel_poll_seconds=cancel_poll_seconds,
+                private_loopback_only=True,
+            )
         with self.activity_monitor().observing() as monitor:
             monitor.wait_for_sample(2.1)
             observation = monitor.snapshot()
@@ -1317,6 +1332,7 @@ class LlamaCppClient:
         cancel_check: Callable[[], bool] | None = None,
         cancel_poll_seconds: float = 0.05,
         backend_monitor: BackendActivityMonitor | None = None,
+        private_loopback_only: bool = False,
     ) -> CompletionResult:
         progress_lock = threading.RLock()
         def publish_progress(payload):
@@ -1349,7 +1365,25 @@ class LlamaCppClient:
         }
         request_kwargs.update(self._request_headers_kwargs())
         url = completion_url(self.config.model.base_url, self.config.model.completion_endpoint)
-        if backend_monitor is not None:
+        private_session: requests.Session | None = None
+        if private_loopback_only:
+            parsed=urlparse(url)
+            try:
+                target=ipaddress.ip_address(parsed.hostname or "")
+            except ValueError as exc:
+                raise ModelClientError("Native loopback inference requires numeric loopback address") from exc
+            if (parsed.scheme!="http" or not target.is_loopback
+                    or parsed.username or parsed.password or parsed.query or parsed.fragment
+                    or not parsed.port):
+                raise ModelClientError("Native loopback inference cannot use a remote provider")
+            private_session=requests.Session()
+            private_session.trust_env=False
+            try:
+                response=private_session.post(url,**request_kwargs,allow_redirects=False)
+            except BaseException:
+                private_session.close()
+                raise
+        elif backend_monitor is not None:
             response = NativeCompletionResponse(url, stream_payload,
                 headers=request_kwargs.get("headers"), connect_timeout=self.config.model.connect_timeout_seconds)
         else:
@@ -1461,6 +1495,8 @@ class LlamaCppClient:
                 close = getattr(response, "close", None)
                 if callable(close):
                     close()
+            if private_session is not None:
+                private_session.close()
             if cancel_observed.is_set():
                 raise ModelCallPreempted("model call preempted while reading error response") from exc
             raise ModelHTTPError(
@@ -1476,6 +1512,8 @@ class LlamaCppClient:
         except Exception as exc:
             stop_watcher.set()
             response.close()
+            if private_session is not None:
+                private_session.close()
             if watcher is not None:
                 watcher.join()
             if hard_deadline_observed.is_set():
@@ -1506,6 +1544,7 @@ class LlamaCppClient:
         prompt_tokens_source: str | None = None
         completion_tokens_source = "stream_event_count"
         finish_reason: str | None = None
+        native_stream_done_received = False
         chat_usage: dict[str, Any] | None = None
         # SSE is UTF-8 even when requests infers Latin-1 for text/event-stream.
         # Set the incremental decoder before consuming chunks so split multibyte
@@ -1527,6 +1566,7 @@ class LlamaCppClient:
                 if line.startswith("data:"):
                     line = line[5:].strip()
                 if line == "[DONE]":
+                    native_stream_done_received = True
                     break
                 if not line:
                     continue
@@ -1653,6 +1693,8 @@ class LlamaCppClient:
             close = getattr(response, "close", None)
             if callable(close):
                 close()
+            if private_session is not None:
+                private_session.close()
         if hard_deadline_observed.is_set():
             raise ModelGenerationWallTimeout(
                 f"Generation exceeded absolute {hard_generation_seconds:.1f}s wall deadline; "
@@ -1683,6 +1725,8 @@ class LlamaCppClient:
                 detail="provider_tool_calls_without_native_action_contract",
             )
             failure.original_native_fragments = native_tool_calls.validated_native_fragments
+            failure.native_finish_reason = finish_reason
+            failure.native_stream_done_received = native_stream_done_received
             raise failure
         if not content_parts and "content" not in last_body and not _chat_content(last_body):
             raise ModelStreamProtocolError(f"Streamed completion response missing content: {last_body!r}")
