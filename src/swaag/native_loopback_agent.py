@@ -44,6 +44,50 @@ if TYPE_CHECKING:
 _ALLOWED = {"calculator": CalculatorTool, "python_source_structure": PythonSourceStructureTool}
 
 
+@dataclass(frozen=True, slots=True)
+class NativeBrokerAdmission:
+    """Explicit separate broker verifier's one-request shared-model authority.
+
+    Ordinary public loopback functions do not accept this object. A private
+    multi-turn adapter must independently reverify it before every provider
+    model POST; merely constructing this record is not resource admission.
+    """
+    owner: str
+    lease_id: str
+    model_alias: str
+    base_url: str
+    verified_at: str
+
+
+def _native_model_root(runtime: AgentRuntime, broker: NativeBrokerAdmission | None) -> str:
+    if broker is None:
+        return _loopback_root(runtime)
+    if type(broker) is not NativeBrokerAdmission:
+        raise NativeToolCallProtocolError("Only an explicitly verified native broker admission is allowed")
+    u = urlsplit(runtime.config.model.base_url)
+    if (u.scheme != "http" or u.username or u.password or u.fragment or u.query
+            or u.path.rstrip("/") not in ("", "/v1") or not u.hostname or not u.port):
+        raise NativeToolCallProtocolError("Brokered native endpoint must be a numeric private address")
+    try:
+        ip=ip_address(u.hostname)
+    except ValueError as exc:
+        raise NativeToolCallProtocolError("Brokered native endpoint must not use DNS") from exc
+    if (not ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_unspecified
+            or broker.owner!="owner-20261128-swaag-core"
+            or broker.model_alias!=runtime.config.model.profile_name
+            or broker.base_url!=f"{u.scheme}://{u.hostname}:{u.port}"
+            or runtime.config.model.api_key_env.strip()
+            or runtime.config.model.completion_endpoint!="/chat/completions"
+            or runtime.config.model.max_retries != 0):
+        raise NativeToolCallProtocolError("Shared model permission, identity or native transport was not attested")
+    # This source adapter is pinned to the currently configured owner Thor
+    # Qwen Coder service. Other models need a new separately reviewed adapter.
+    if (broker.base_url!="http://10.8.0.7:14833" or
+            broker.model_alias!="qwen3-coder-30b-a3b-instruct-q4-k-m"):
+        raise NativeToolCallProtocolError("Unknown shared model source; no fallback")
+    return broker.base_url
+
+
 def _require_native_cancel_authority(callback: Callable[[], bool]) -> None:
     """Only an actually observed False permits another native model effect."""
     if not callable(callback):
@@ -217,6 +261,26 @@ def execute_native_readonly_loopback_once(
     native_execution_opt_in: bool = False,
     max_output_tokens: int = 256,
 ) -> NativeToolConversation:
+    """Existing public LOOPBACK-ONLY entrypoint; never accepts a broker permit."""
+    return _execute_native_readonly_once(
+        runtime, session_id=session_id,user_request=user_request,
+        function_name=function_name,cancel_check=cancel_check,
+        native_execution_opt_in=native_execution_opt_in,max_output_tokens=max_output_tokens,
+        broker_admission=None,
+    )
+
+
+def _execute_native_readonly_once(
+    runtime: AgentRuntime,
+    *,
+    session_id: str,
+    user_request: str,
+    function_name: str,
+    cancel_check: Callable[[], bool],
+    native_execution_opt_in: bool = False,
+    max_output_tokens: int = 256,
+    broker_admission: NativeBrokerAdmission | None = None,
+) -> NativeToolConversation:
     """One first-party native SSE function + real scoped tool, with no retry.
 
     The model target MUST be loopback, and the session must be fresh. The
@@ -234,7 +298,7 @@ def execute_native_readonly_loopback_once(
         raise NativeToolCallProtocolError("Finite native tool-call model output budget required")
     if type(runtime.client) is not LlamaCppClient:
         raise NativeToolCallProtocolError("Native tool requires original first-party LlamaCppClient transport")
-    model_root = _loopback_root(runtime)
+    model_root = _native_model_root(runtime,broker_admission)
     if runtime.config.model.api_key_env.strip():
         raise NativeToolCallProtocolError(
             "Loopback-only source test forbids forwarding bearer credentials"
@@ -296,7 +360,8 @@ def execute_native_readonly_loopback_once(
             "message":asdict(Message(
                 role="user", content=user_request,created_at=utc_now_iso(),
                 metadata={
-                    "source":"native_loopback_original_user",
+                    "source":("native_loopback_original_user" if broker_admission is None
+                              else "native_broker_original_user"),
                     "native_original_request_sha256":_sha(
                         json.dumps(request,sort_keys=True,ensure_ascii=True)
                     ),
@@ -310,7 +375,8 @@ def execute_native_readonly_loopback_once(
         runtime.history.record_event(state,"turn_started",{
             "turn_index":state.turn_count+1,
             "user_text":user_request,
-            "execution_loop":"native_readonly_loopback",
+            "execution_loop":("native_readonly_loopback" if broker_admission is None
+                             else "native_broker_readonly"),
         })
         original_request=runtime.history.record_event(state,"model_request_sent",{
             "call_id":"native_original_"+sha256(json.dumps(request,sort_keys=True).encode()).hexdigest()[:20],
@@ -326,7 +392,8 @@ def execute_native_readonly_loopback_once(
             try:
                 completion=runtime.client.send_completion(
                     request,cancel_check=lambda:_native_cancel_requested_or_unknown(cancel_check),
-                    private_loopback_only=True,
+                    private_loopback_only=(broker_admission is None),
+                    private_broker_admitted_only=(broker_admission is not None),
                 )
             except ModelNativeToolResponseUnsupported as exc:
                 provider_transport_error=exc
@@ -434,6 +501,7 @@ def _finish_verified_native_tool_result_loopback_once(
     cancel_check: Callable[[], bool],
     native_execution_opt_in: bool,
     max_final_answer_tokens: int,
+    broker_admission: NativeBrokerAdmission | None = None,
 ) -> NativeReadOnlyRoundTrip:
     """Complete an already verified read-only tool result without rerunning it."""
     if native_execution_opt_in is not True or not callable(cancel_check):
@@ -442,7 +510,7 @@ def _finish_verified_native_tool_result_loopback_once(
         raise NativeToolCallProtocolError("Bounded final native answer token budget required")
     if not isinstance(tool_conversation, NativeToolConversation):
         raise NativeToolCallProtocolError("Original native provider tool source conversation required")
-    model_root = _loopback_root(runtime)
+    model_root = _native_model_root(runtime,broker_admission)
     if runtime.config.model.api_key_env.strip() or type(runtime.client) is not LlamaCppClient:
         raise NativeToolCallProtocolError("Only a first-party credential-free loopback client is authorized")
     if len(tool_conversation.messages) != 2 or len(tool_conversation.source_references) != 1:
@@ -572,7 +640,9 @@ def _finish_verified_native_tool_result_loopback_once(
         try:
             completion=runtime.client.send_completion(
                 request,cancel_check=lambda:_native_cancel_requested_or_unknown(cancel_check),
-                private_loopback_only=True,require_sse_done=True,
+                private_loopback_only=(broker_admission is None),
+                private_broker_admitted_only=(broker_admission is not None),
+                require_sse_done=True,
             )
             final_response_received=True
             if (completion.finish_reason!="stop" or
@@ -620,7 +690,8 @@ def _finish_verified_native_tool_result_loopback_once(
             "message":asdict(Message(
                 role="assistant",content=completion.text,created_at=utc_now_iso(),
                 metadata={
-                    "source":"native_loopback_verified_final_answer",
+                    "source":("native_loopback_verified_final_answer" if broker_admission is None
+                              else "native_broker_verified_final_answer"),
                     "source_model_response_event_hash":completed.hash,
                     "source_tool_result_event_hash":result_event.hash,
                     "source_original_provider_response_event_hash":(
@@ -638,7 +709,8 @@ def _finish_verified_native_tool_result_loopback_once(
             # the original two model_request_sent events; do not synthesize
             # an unrelated normal JSON-action BudgetReport here.
             "budget_reports":[],
-            "execution_loop":"native_readonly_loopback",
+            "execution_loop":("native_readonly_loopback" if broker_admission is None
+                              else "native_broker_readonly"),
             "native_final_response_event_hash":completed.hash,
             "native_original_tool_result_event_hash":result_event.hash,
         })

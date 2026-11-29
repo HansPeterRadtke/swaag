@@ -1219,12 +1219,15 @@ class LlamaCppClient:
         cancel_check: Callable[[], bool] | None = None, cancel_poll_seconds: float = 0.05,
         private_loopback_only: bool = False,
         require_sse_done: bool = False,
+        private_broker_admitted_only: bool = False,
     ) -> CompletionResult:
-        if require_sse_done and not private_loopback_only:
+        if private_loopback_only and private_broker_admitted_only:
+            raise ModelClientError("Only one strict native transport mode may be selected")
+        if require_sse_done and not (private_loopback_only or private_broker_admitted_only):
             raise ModelClientError(
-                "Strict native SSE terminal proof is valid only on scoped private loopback"
+                "Strict native SSE terminal proof valid only on scoped private loopback or broker-admitted private adapter"
             )
-        if private_loopback_only:
+        if private_loopback_only or private_broker_admitted_only:
             # The experimental native tool adapter may be exercised only on
             # an explicit numeric loopback address. Skip all backend telemetry
             # probes and bypass proxy/environment routing for this ONE local
@@ -1233,7 +1236,9 @@ class LlamaCppClient:
                 payload, timeout_seconds=timeout_seconds,
                 progress_callback=progress_callback,cancel_check=cancel_check,
                 cancel_poll_seconds=cancel_poll_seconds,
-                private_loopback_only=True,require_sse_done=require_sse_done,
+                private_loopback_only=private_loopback_only,
+                private_broker_admitted_only=private_broker_admitted_only,
+                require_sse_done=require_sse_done,
             )
         with self.activity_monitor().observing() as monitor:
             monitor.wait_for_sample(2.1)
@@ -1345,9 +1350,12 @@ class LlamaCppClient:
         backend_monitor: BackendActivityMonitor | None = None,
         private_loopback_only: bool = False,
         require_sse_done: bool = False,
+        private_broker_admitted_only: bool = False,
     ) -> CompletionResult:
-        if require_sse_done and not private_loopback_only:
-            raise ModelClientError("SSE completion-marker requirement is restricted to scoped private loopback")
+        if private_loopback_only and private_broker_admitted_only:
+            raise ModelClientError("Only one strict native transport mode may be selected")
+        if require_sse_done and not (private_loopback_only or private_broker_admitted_only):
+            raise ModelClientError("SSE completion-marker requirement allowed only on scoped private loopback or broker-admitted private adapter")
         progress_lock = threading.RLock()
         def publish_progress(payload):
             if progress_callback is not None:
@@ -1380,16 +1388,19 @@ class LlamaCppClient:
         request_kwargs.update(self._request_headers_kwargs())
         url = completion_url(self.config.model.base_url, self.config.model.completion_endpoint)
         private_session: requests.Session | None = None
-        if private_loopback_only:
+        if private_loopback_only or private_broker_admitted_only:
             parsed=urlparse(url)
             try:
                 target=ipaddress.ip_address(parsed.hostname or "")
             except ValueError as exc:
-                raise ModelClientError("Native loopback inference requires numeric loopback address") from exc
-            if (parsed.scheme!="http" or not target.is_loopback
+                raise ModelClientError("Strict native inference requires verified numeric local/private address") from exc
+            permitted_target=(target.is_loopback if private_loopback_only
+                              else target.is_private and not target.is_link_local
+                                   and not target.is_unspecified and not target.is_multicast)
+            if (parsed.scheme!="http" or not permitted_target
                     or parsed.username or parsed.password or parsed.query or parsed.fragment
                     or not parsed.port):
-                raise ModelClientError("Native loopback inference cannot use a remote provider")
+                raise ModelClientError("Strict native inference requires verified numeric local/private address")
             private_session=requests.Session()
             private_session.trust_env=False
             try:

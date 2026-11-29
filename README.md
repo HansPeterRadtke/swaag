@@ -89,6 +89,15 @@ native function-call item acceptance and general success rate remain open.
 
 **November 21 real Phonon voice-reply/reconnect acceptance:** `docs/evaluation/real-phonon-voice-staged-reconnect-2026-11-21.md` describes the repeatable source-pinned local no-action script, actual speech synthesis, original input ASR, four-socket replay and accurate production limitations. Run `scripts/demos/verify_real_voice_phonon_reconnect.py` only with explicit live opt-in and after checking broker/model dependencies.
 
+**November 29 strictly broker-admitted native function acceptance:** The
+experimental shared-provider adapter remains default-off and separately
+resource-gated. It preserves the original loopback-only source boundary,
+strict native SSE tool identity, exact context budgets, registered read-only
+tool execution and durable no-replay history. See
+`docs/evaluation/nov29-broker-private-original-native-function-oneuse.md`
+for the one-use real-model protocol and evidence limits; this source alone
+is not a real native provider success claim.
+
 ## Validation
 
 Before starting a SWAAG session, diagnose the **actual selected Python
