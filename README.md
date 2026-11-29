@@ -184,6 +184,13 @@ a pair of context-budget and orchestrator-control regression files. See the
 E section of `docs/evaluation/nov29-native-two-source-batch-C.md`. No earlier
 denied provider request may be replayed or counted as a new real success.
 
+**Source-verified real Qwen-native two-tool demonstration:**
+`docs/evaluation/nov29-real-qwen-native-two-source-E-verified.md` records the
+original fixed source and model, two real registered source reads, correct
+native role/tool IDs and final JSON, independent 14/14 original checks,
+18.085-second task duration and the precise limits of this single success.
+It does not authorize replay of the completed original.
+
 ## Validation
 
 Before starting a SWAAG session, diagnose the **actual selected Python
