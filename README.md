@@ -81,6 +81,21 @@ Run the agent CLI with `python -m swaag --help`. Run the benchmark CLI with `pyt
 
 ## Validation
 
+Before starting a SWAAG session, diagnose the **actual selected Python
+interpreter** without importing the agent, contacting a model or modifying a
+history database:
+
+    .venv/bin/python scripts/check_swaag_environment.py --json
+
+This independently checks the currently declared Python three point eleven
+syntax minimum, the required SQLite version at least 3.51.3, and the installed
+OpenTelemetry context module. It distinguishes an old environment from an
+actual syntax failure and runs even when normal SWAAG imports are unavailable.
+A compatible environment does **not** prove the model server, durable history,
+or agent task quality; the installed-package and live acceptance checks remain
+separate. Use the exact runtime intended for the agent, not arbitrary system
+`python3`.
+
 Before declaring a deployed runtime current, run the read-only, host-independent package and SQLite preflight:
 
     python3 scripts/verify-installed-package.py --repo /data/src/github/swaag --venv /data/var/swaag/venv
