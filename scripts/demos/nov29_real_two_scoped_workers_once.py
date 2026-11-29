@@ -292,9 +292,12 @@ def run_once(repo: Path, evidence: Path, lease: str) -> int:
             'status':result.get('status'),'duration':result['elapsed_seconds'],
             'model_requests':result['history_event_counts'].get('model_request_sent',0),
             'actual_tool_calls':result['history_event_counts'].get('tool_called',0)},flush=True)
-        if result.get('status')=='failed_or_uncertain':
-            # A sent-but-unknown model result is not permission to run
-            # another independent worker against the same backend.
+        if result.get('status')!='completed':
+            # A worker may have reached a *terminal failed* state after an
+            # uncertain model POST; a bounded exception is not its only
+            # failure form. Preserve the original and do not launch the next
+            # worker's model request before explicit review. Distinct tasks
+            # do not imply permission to compound unknown provider effects.
             break
     _record_new(evidence / 'result.json',{'schema':FORMAT,'first_original_started':True,
       'run_elapsed_seconds':round(time.monotonic()-started,3), 'workers':results,

@@ -43,9 +43,15 @@ limits the controller to three action rounds and registered read-only source
 parsing. It runs one WorkerManager task at a time to avoid competing for the
 single shared model slot. It records each worker's actual status, session ID,
 provider request/tool counts, original response and measured elapsed time;
-its original must **never be rerun** after uncertain provider effects. The
-independent verification command reads actual original Git blobs and worker
-histories but does not issue any new model request or execute any tool:
+its original must **never be rerun** after uncertain provider effects. If
+worker A reaches a terminal `failed` or `canceled` state (not merely a thrown
+exception), the driver preserves its original failure receipt and **does not
+start worker B**. This avoids compounding a possibly sent, unverified first
+model request with a second original model request. A separate local negative
+test exercises this exact boundary with an injected uncertain first-provider
+failure. The independent verification command reads actual original Git blobs
+and worker histories but does not issue any new model request or execute any
+tool:
 
 `python -m scripts.demos.verify_nov29_real_two_scoped_workers_once --repo "$CLEAN_GIT_REPO" --evidence "$NEW_PRIVATE_ORIGINAL" --out "$NEW_PRIVATE_ORIGINAL/independent-verdict.json"`
 

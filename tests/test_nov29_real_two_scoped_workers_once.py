@@ -260,3 +260,38 @@ def test_worker_source_symlink_cannot_escape_its_disjoint_root(frozen_source:Pat
     with pytest.raises((PermissionError,ValueError,RuntimeError)):
         registry.dispatch('python_source_structure',{'path':str(shortcut)},config,state)
     assert not (folder/'.original_once_started.json').exists()
+
+
+def test_original_stops_after_terminal_failed_first_worker_without_contacting_second_model(
+    frozen_source: Path, tmp_path: Path, monkeypatch,
+):
+    """A terminal failed worker is not the same as a thrown deadline error."""
+    from scripts.demos import nov29_real_two_scoped_workers_once as scenario
+    from tests.test_worker_uncertain_model_resume import _UncertainAfterSend
+    from tests.test_workers import _ObjectiveClient
+    folder=tmp_path/'first_worker_model_uncertain_second_never_started'
+    manifest=prepare(frozen_source,folder)
+    first_client=_UncertainAfterSend()
+    second_client=_ObjectiveClient()
+    source_runtime=AgentRuntime
+    opened=[]
+    def private_runtime(cfg):
+        side='a' if str(cfg.tools.read_roots[0]).endswith('worker-scopes/a') else 'b'
+        opened.append(side)
+        return source_runtime(cfg,model_client=first_client if side=='a' else second_client)
+    monkeypatch.setattr(scenario,'AgentRuntime',private_runtime)
+    from swaag import native_broker_agent as broker
+    monkeypatch.setattr(broker,'verify_shared_broker_admission',lambda *_a,**_kw:None)
+    monkeypatch.setenv(scenario.ONE_USE,'1')
+    result=scenario.run_once(frozen_source,folder,'rb_synthetic_local_test_no_network')
+    assert result==3
+    summary=json.loads((folder/'result.json').read_text())
+    assert set(summary['workers'])=={'a'}
+    assert summary['workers']['a']['status']=='failed'
+    assert summary['workers']['a']['history_event_counts']['model_request_sent']==1
+    assert first_client.calls==1
+    assert opened==['a','b']  # Construction only; no second model request.
+    assert not list((folder/'sessions/b').rglob('complete_history.jsonl'))
+    assert not (folder/'result-b.json').exists()
+    assert (folder/'.original_once_started.json').exists()
+    assert summary['never_retry_original'] is True
