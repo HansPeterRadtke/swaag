@@ -196,8 +196,10 @@ It does not authorize replay of the completed original.
 a separately source-pinned, one-use native batch F task. Its first process
 must stop after two real read-only source tools, and a new authorized process
 can send only the never-sent final answer. The original source, broker leases,
-provider IDs and immutable journal are independently verified; local fake
-provider tests do not prove real Qwen reconnection.
+provider IDs and immutable journal are independently verified. A genuine
+resident Qwen interrupted two-tool run with a separate-process final-only
+continuation passed all eighteen independent original source checks; local
+fake-provider tests alone would not establish this real-model result.
 
 ## Validation
 

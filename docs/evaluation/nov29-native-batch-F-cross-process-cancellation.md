@@ -97,10 +97,92 @@ or synthetic provider does **not** count as a completed resident Qwen
 recovery demonstration. The results of any real F run must be reported only
 when independently reconstructed from its original private source events.
 
-As of this source document's initial creation, the previously verified real E
-full two-tool task took 18.085 seconds with fourteen of fourteen source
-checks passed, but it did not deliberately stop before final generation.
-That historical provider effect is consumed and is not replayable. No claims
-of general SWAAG agent reliability or multiworker delegation follow from a
-single accepted task. Keep all raw private model streams, original user
-text, exact lease tokens and source histories out of public Git.
+## Actual real Qwen F outcome and independent readback — 29 November
+
+**Verified outcome: FIRST accepted interrupted two-tool native workflow with
+a fresh separate-process final-only continuation.** The original was
+prepared and source-frozen on clean Git revision
+`a90861ed868fcc2fea28d86a13c57d27327d2f96`, using the two permitted
+Python test source files above. The original Git source oracle contained
+**15** and **9** top-level test functions, whose first names were respectively
+`test_multiple_workers_have_independent_durable_sessions` and
+`test_same_task_reuses_derived_history_after_raw_overflow`. The original user
+request did **not** include these counts or names. The correct combined
+strict-JSON answer was **24**.
+
+The owner broker independently admitted and registered the **first** Qwen
+source request only after checking the original source, the model's actual
+native chat-template/token budget and an idle single inference slot. One
+actual resident `qwen3-coder-30b-a3b-instruct-q4-k-m` model response returned
+two distinct provider-issued `python_source_structure` calls IN ONE native
+response. SWAAG executed both through the real registered permissioned
+read-only file/AST tools. The original process deliberately canceled after
+the two `tool_result` events; its durable original journal recorded **one**
+model request/response, two actual source tool results and **no** final
+model request, and the process exited successfully. Its exact broker lease
+and temporary shared-model dependency were then released.
+
+A read-only CLI independently reopened that original session, verified both
+source results and the unchanged hash-linked journal prefix, and reported
+`source_eligible_requires_fresh_admission`. An actual **second operating-system
+process** used a separately granted and registered, different owner broker
+lease, after a new idle-slot check, to send the **never-sent final** model
+request only. It reused the original provider-generated native IDs, exact
+`assistant.tool_calls, tool, tool` role items and two real tool results without
+repeating the initial model request or either tool. Its strict JSON answer
+passed the original source-fact evaluator and the final process exited zero.
+The second lease and model dependency were independently released.
+
+| Actual source-backed measurement | Observed F original |
+| --- | ---: |
+| Initial process own elapsed | **27.386 seconds** |
+| Separate final process own elapsed | **18.307 seconds** |
+| Original model requests across both processes | **2** |
+| Original provider-native function calls | **2**, distinct IDs |
+| Actual registered source-tool executions | **2**, not repeated |
+| Actual file-read requested/result event pairs | **2** |
+| Native first/final message roles | `system,user` / `system,user,assistant,tool,tool` |
+| Exact backend native input tokens | **672** first / **1,542** final |
+| Provider-reported completion tokens | **143** first / **49** final |
+| Model request-to-response event intervals | **21.459 / 13.212 seconds** |
+| Source-tool call-to-result event intervals | **0.037 / 0.026 seconds** |
+| Independently recomputed original acceptance | **18 / 18 passed** |
+
+The two process durations are not a single continuous task duration; time
+between their executions and external lease changes is deliberately excluded
+from those measurements. The model event intervals include observed model
+request/response transport and may reflect current scheduling or contention;
+no unmeasured component or population latency distribution is invented.
+
+After both processes exited, the independent original read-only verifier
+checked the exact frozen Git blobs, tool schema/permissions, both original
+native provider IDs, original file-read source bytes and AST declarations,
+full event-chain hashes, both model role sequences and bounded input tokens,
+correct strict JSON answer, unchanged pre-final journal prefix, distinct
+process IDs, **different** real registered broker leases and the absence of
+any repeated tool effect. Its stored verdict is `verified_first_pass`, all
+**eighteen** checks positive. A separate fresh read-only CLI check then
+confirmed the now-completed original is **not eligible for any further final
+request**, with its complete journal SHA unchanged. The protected exact
+manifest, one-use markers, first/final result receipts, logs and original
+session/independent verdict are retained privately in the enrolled SWAAG
+project receipt, not in this public source tree.
+
+The first-party local HTTP negative tests independently covered a changed
+original journal before final, incomplete initial native SSE stream, missing
+new final lease, redaction-bearing source exclusion and an incomplete final
+model response that must never be retried. These local tests supplement the
+real accepted interruption, but do not prove crash recovery when a model
+request has **already** been sent with an uncertain provider effect; such a
+request remains strictly non-replayable. Nor does one successful two-tool
+source task establish arbitrary native multi-tool catalog support,
+statistically meaningful reliability or real cross-worker delegation.
+
+The earlier independently accepted real E full two-tool task took 18.085
+seconds and passed fourteen of fourteen separate source checks, but did not
+exercise an intentional interruption. E and F are different source-frozen
+originals; neither historical provider effect may be replayed. Keep raw
+private model streams, source transcript, live lease IDs and exact provider
+function IDs outside public Git and website materials. Only verified,
+public-safe facts may be handed to the one shared sales/website worker;
+external publication or account activity requires separate authorization.
