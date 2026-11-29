@@ -120,3 +120,42 @@ leave the shared runtime unchanged. Private evidence includes wheel and
 installed package SHA, dependency hashes, read-only compatibility reports,
 CLI outputs and the actual preflight failure and success reports. No model
 replay or irreversible provider action is part of this acceptance procedure.
+
+## Additional installed-runtime persistence check and consumer inventory
+
+The isolated-installed package was also exercised **without any model** by
+constructing a new `AgentRuntime` from the installed site-packages against
+explicit private session, workspace and logging roots. It wrote its own
+`session_created` and `environment_initialized` events; the original event
+history had zero `model_request_sent`, `tool_called` or `tool_result` events.
+A separate invocation of the **installed** `swaag sessions --json` command
+then reopened and identified exactly that private session on **both Jetson
+and Nitro**. This proves basic installed CLI/history persistence under those
+qualified prefixes, not full native-model or active-service acceptance.
+
+The shared-unit inspection found, on Jetson and Nitro, service definitions
+for `swaag-communication.service` and `thor-swaag-communication.service`
+whose `ExecStart` points directly at the **shared**, currently stale SWAAG
+virtual environment. Both were inactive at the sampled moment, but an
+inactive registered service can later start. Jetson's separate
+`swaag-otel-collector.service` was active with its own collector executable;
+that service was not stopped or changed. No process using the shared SWAAG
+Python executable appeared in the sampled process list; no package file
+handles were found in the sampled read-only check. Neither an empty process
+list nor a missing project-exchange consumer claim establishes a future
+exclusive release window. Accordingly **the shared Jetson and Nitro venvs
+were deliberately not modified**. Site-package bytes and qualified SQLite
+for the isolated candidate, not a shared-service switch, are the achieved
+acceptance level.
+
+The failed first Nitro candidate, which had a compatible but off-lock
+snapshot of current shared dependencies, was replaced by a private candidate
+with the lock-matching base runtime dependencies and a verified private
+SQLite/ICU bundle. After confirming the retained candidate passed its real
+installed-package and no-model checks, comparing the 226 SWAAG installed
+source files byte-for-byte with the now-redundant first candidate, and
+confirming zero open file consumers, **only the disposable old candidate
+prefix was deleted**, reclaiming about 71 MB. The protected original source,
+private logs, shared runtime, retained correct candidate and independent
+qualification evidence were untouched. The exact file-level SHA records and
+before/after available-byte measurements are preserved privately.
