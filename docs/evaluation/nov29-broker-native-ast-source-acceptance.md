@@ -76,3 +76,56 @@ All original trial requests, source hashes, transcripts, timestamps, model
 usage and source event journals must remain owner-private under the exact
 project receipt on Thor. The experiment does not change the normal SWAAG CLI
 or the separate Voice Assistant project.
+
+## Actual separate Qwen provider-native AST source result
+
+On November 29 the independent new original model task at frozen source
+revision **`a83609df183756855a135b609146fd0a955fde47`** completed on the
+existing resident Thor Qwen Coder model under a new active exact owner Raspi
+resource broker reservation. The original process exited zero and the
+reservation was independently released; neither model service nor another
+client was interrupted. This task was **not** a replay of the successful
+calculator provider-native original, which remains preserved separately.
+
+The model generated a real provider-native `python_source_structure`
+function call with its original provider-issued function ID, selecting the
+scoped read-only registered AST tool on the actual current
+`tests/test_native_broker_agent.py` file. The permissioned tool read exact
+original Git source bytes without importing or executing Python, generated
+its real `file_read_requested` and `filesystem_read` events, and returned
+**thirteen** top-level `test_` declarations. The model's final response
+also correctly named the first declaration,
+`test_exact_broker_lease_checks_control_plane_and_one_idle_slot_without_generation`.
+The final model request contained the actual original assistant function call
+and matching `role=tool` message with the unchanged call ID; no extra tools
+were offered or executed. There were no model retries or tool errors.
+
+The real original task used **two** Qwen model requests and **one** genuine
+registered source reader in **16.510 seconds** total. The first and final
+model-free native budget checks returned **449** and **867** actual input
+tokens; the provider reported **80** and **36** completion tokens. The original
+append-only event journal contains **fourteen** events, including one scoped
+file-read request and result, one durable user message and one final assistant
+message. Both original model responses completed, with a final finished turn.
+
+The separately executed original Git-blob, AST-derived test-name/count,
+source file-hash, model/tool-call-ID, context budget, read permission,
+final-answer and event-chain oracle returned **`verified_first_pass`,
+fourteen of fourteen checks passing**. A separate newly started SWAAG CLI
+process reconstructed **one** complete turn with **two** ordinary conversation
+messages and the same original last event hash, without model or tool replay.
+A corruption attempt against a copied original `tool_result` was detected and
+rejected; the original journal SHA-256 was byte-identical afterward. The
+entire source/evidence verification is preserved privately under
+`/data/var/swaag-benchmarks/owner-20261128-swaag-core/receipt-CALTASK_610127a45385d1c5ed11/real-native-ast-new-original`
+with independent replay evidence in the parent receipt directory.
+
+This is the **second distinct, source-backed real provider-native SWAAG tool
+accepted on Qwen**, after the independently verified registered pure calculator
+trial (ten seconds, fourteen of fourteen checks). The two tasks used different
+model function schemas and permissions. Two successes on constrained developer
+tasks are not a statistically meaningful general autonomous reliability rate,
+not a controlled latency improvement, and do not establish multi-worker
+delegation, arbitrary tool safety, public deployment or recovery from a real
+interrupted provider transaction. The production default JSON-action CLI was
+not changed or activated by either trial.
