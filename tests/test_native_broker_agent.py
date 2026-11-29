@@ -22,9 +22,14 @@ from swaag.native_tool_protocol import NativeToolCallProtocolError
 from tests.test_native_loopback_agent import local_native_provider
 
 
+@pytest.fixture(autouse=True)
+def _private_source_is_a_synthetic_rfc1918_fixture(monkeypatch):
+    monkeypatch.setenv('SWAAG_BROKERED_NATIVE_MODEL_URL','http://10.9.1.7:14833')
+
+
 def runtime(make_config,tmp_path):
     cfg=make_config(
-        model__base_url='http://10.8.0.7:14833/v1',
+        model__base_url='http://10.9.1.7:14833/v1',
         model__profile_name='qwen3-coder-30b-a3b-instruct-q4-k-m',
         model__provider_name='llama.cpp',
         model__cache_enabled=False,
@@ -52,7 +57,7 @@ def test_exact_broker_lease_checks_control_plane_and_one_idle_slot_without_gener
     monkeypatch.setattr('swaag.native_broker_agent._read_direct_json',lambda url:[{'id':0,'is_processing':False}])
     permit=verify_shared_broker_admission(rt,lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',cancel_check=lambda:False)
     assert type(permit) is NativeBrokerAdmission and permit.lease_id=='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
-    assert _native_model_root(rt,permit)=='http://10.8.0.7:14833'
+    assert _native_model_root(rt,permit)=='http://10.9.1.7:14833'
     assert len(calls)==1 and calls[0][0]==_BROKER_COMMAND
     assert calls[0][1]['timeout']==25 and calls[0][1]['stdin']==subprocess.DEVNULL
     assert not rt.history.list_session_entries()
@@ -182,3 +187,196 @@ def test_separate_brokered_native_two_request_path_original_http_and_replay_no_s
                 cancel_check=lambda:False,native_broker_execution_opt_in=True,
                 max_native_tool_tokens=128,max_final_answer_tokens=128)
         assert server.http_completions==2
+
+
+def test_private_broker_resumes_original_tool_only_after_pre_final_unsent_error_without_reexecution(
+    make_config,tmp_path,monkeypatch,
+):
+    """Distinct model-free recovery: first provider effect+tool NEVER repeated."""
+    from tests.test_native_loopback_agent import _runtime,_all_history
+    from swaag.native_broker_agent import resume_verified_native_broker_final_answer_once
+    with local_native_provider() as (base,server):
+        server.mode='final_overflow'
+        rt=_runtime(make_config,tmp_path,base)
+        permit=NativeBrokerAdmission(owner='owner-20261128-swaag-core',
+            lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',model_alias=server.model_alias,
+            base_url=base,verified_at='synthetic_local_http_only')
+        monkeypatch.setattr('swaag.native_broker_agent.verify_shared_broker_admission',
+                            lambda *args,**kwargs:permit)
+        monkeypatch.setattr('swaag.native_loopback_agent._native_model_root',lambda *args,**kwargs:base)
+        sess=rt.create_or_load_session()
+        with pytest.raises(NativeToolCallProtocolError,match='context cannot fit'):
+            execute_native_brokered_readonly_round_trip_once(
+                rt,session_id=sess.session_id,user_request='Use calculator once for 17+25.',
+                function_name='calculator',lease_id=permit.lease_id,
+                cancel_check=lambda:False,native_broker_execution_opt_in=True,
+                max_native_tool_tokens=128,max_final_answer_tokens=128)
+        assert server.http_completions==1
+        before=_all_history(rt,sess.session_id)
+        assert len([e for e in before if e.event_type=='tool_called'])==1
+        assert len([e for e in before if e.event_type=='tool_result'])==1
+        assert len([e for e in before if e.event_type=='model_request_sent'])==1
+        server.mode='calculator'
+        fresh=AgentRuntime(rt.config)
+        answer=resume_verified_native_broker_final_answer_once(
+            fresh,session_id=sess.session_id,lease_id=permit.lease_id,
+            cancel_check=lambda:False,native_broker_resume_opt_in=True,
+            max_final_answer_tokens=128)
+        assert answer.final_assistant_text=='The registered calculator returned 42.'
+        after=_all_history(fresh,sess.session_id)
+        assert [(e.sequence,e.hash) for e in before]==[(e.sequence,e.hash) for e in after[:len(before)]]
+        assert sum(e.event_type=='model_request_sent' for e in after)==2
+        assert sum(e.event_type=='tool_called' for e in after)==1
+        assert sum(e.event_type=='tool_result' for e in after)==1
+        assert server.http_completions==2
+        with pytest.raises(NativeToolCallProtocolError,match='no prior final POST|original accepted model tool call'):
+            resume_verified_native_broker_final_answer_once(
+                AgentRuntime(rt.config),session_id=sess.session_id,lease_id=permit.lease_id,
+                cancel_check=lambda:False,native_broker_resume_opt_in=True)
+        assert server.http_completions==2
+
+
+def test_brokered_unsafe_final_sent_once_never_resume_no_fake_recovery(
+    make_config,tmp_path,monkeypatch,
+):
+    from tests.test_native_loopback_agent import _runtime, _all_history
+    from swaag.native_broker_agent import resume_verified_native_broker_final_answer_once
+    from swaag.model import ModelStreamProtocolError
+    with local_native_provider() as (base,server):
+        server.mode='final_no_done'
+        rt=_runtime(make_config,tmp_path,base)
+        permit=NativeBrokerAdmission(owner='owner-20261128-swaag-core',
+            lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',model_alias=server.model_alias,
+            base_url=base,verified_at='synthetic_local_http_only')
+        monkeypatch.setattr('swaag.native_broker_agent.verify_shared_broker_admission',
+                            lambda *args,**kwargs:permit)
+        monkeypatch.setattr('swaag.native_loopback_agent._native_model_root',lambda *args,**kwargs:base)
+        sess=rt.create_or_load_session()
+        with pytest.raises(ModelStreamProtocolError):
+            execute_native_brokered_readonly_round_trip_once(
+                rt,session_id=sess.session_id,user_request='Use calculator once for 17+25.',
+                function_name='calculator',lease_id=permit.lease_id,
+                cancel_check=lambda:False,native_broker_execution_opt_in=True,
+                max_native_tool_tokens=128,max_final_answer_tokens=128)
+        assert server.http_completions==2
+        history=_all_history(rt,sess.session_id)
+        assert sum(e.event_type=='model_request_sent' for e in history)==2
+        assert sum(e.event_type=='tool_called' for e in history)==1
+        assert sum(e.event_type=='model_call_failed' for e in history)==1
+        with pytest.raises(NativeToolCallProtocolError,match='no prior final POST|original accepted model tool call'):
+            resume_verified_native_broker_final_answer_once(
+                AgentRuntime(rt.config),session_id=sess.session_id,lease_id=permit.lease_id,
+                cancel_check=lambda:False,native_broker_resume_opt_in=True)
+        assert server.http_completions==2
+
+
+def test_broker_native_final_answer_projection_after_committed_response_never_replays_model_or_tool(
+    make_config,tmp_path,monkeypatch,
+):
+    """Simulate the exact crash after accepted final model_response_received."""
+    from tests.test_native_loopback_agent import _runtime,_all_history
+    from swaag.native_broker_agent import repair_verified_native_broker_final_message_projection_once
+    with local_native_provider() as (base,server):
+        rt=_runtime(make_config,tmp_path,base)
+        permit=NativeBrokerAdmission(owner='owner-20261128-swaag-core',
+            lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',model_alias=server.model_alias,
+            base_url=base,verified_at='synthetic_local_http_only')
+        monkeypatch.setattr('swaag.native_broker_agent.verify_shared_broker_admission',
+                            lambda *args,**kwargs:permit)
+        monkeypatch.setattr('swaag.native_loopback_agent._native_model_root',lambda *args,**kwargs:base)
+        sess=rt.create_or_load_session()
+        original_record=rt.history.record_event
+        def crash_after_final(state,kind,payload,*args,**kwargs):
+            if kind=='message_added' and payload['message']['role']=='assistant':
+                raise OSError('synthetic crash after broker-native original final provider response')
+            return original_record(state,kind,payload,*args,**kwargs)
+        rt.history.record_event=crash_after_final
+        with pytest.raises(OSError,match='synthetic crash'):
+            execute_native_brokered_readonly_round_trip_once(
+                rt,session_id=sess.session_id,user_request='Use calculator once for 17+25.',
+                function_name='calculator',lease_id=permit.lease_id,
+                cancel_check=lambda:False,native_broker_execution_opt_in=True,
+                max_native_tool_tokens=128,max_final_answer_tokens=128)
+        assert server.http_completions==2
+        original=_all_history(rt,sess.session_id)
+        assert original[-1].event_type=='model_response_received'
+        assert original[-1].payload['native_final_stream_done'] is True
+        # The broker projection's real host/model pin is independently tested
+        # in source/lease tests above; here only the local recovery is exercised.
+        fresh=AgentRuntime(rt.config)
+        with pytest.raises(NativeToolCallProtocolError,match='Explicit local broker-native'):
+            repair_verified_native_broker_final_message_projection_once(
+                fresh,session_id=sess.session_id,cancel_check=lambda:False)
+        recovered=repair_verified_native_broker_final_message_projection_once(
+            fresh,session_id=sess.session_id,cancel_check=lambda:False,
+            native_broker_projection_opt_in=True)
+        assert recovered.content=='The registered calculator returned 42.'
+        assert recovered.metadata['source']=='native_broker_verified_final_answer'
+        assert recovered.metadata['projection_recovered_after_original_final_commit'] is True
+        final_events=_all_history(fresh,sess.session_id)
+        assert [e.hash for e in final_events[:len(original)]]==[e.hash for e in original]
+        assert [e.event_type for e in final_events[-2:]]==['message_added','turn_finished']
+        assert final_events[-1].payload['execution_loop']=='native_broker_readonly'
+        assert sum(e.event_type=='tool_called' for e in final_events)==1
+        assert server.http_completions==2
+        with pytest.raises(NativeToolCallProtocolError,match='Latest original source is not'):
+            repair_verified_native_broker_final_message_projection_once(
+                AgentRuntime(rt.config),session_id=sess.session_id,cancel_check=lambda:False,
+                native_broker_projection_opt_in=True)
+        assert server.http_completions==2
+
+
+def test_brokered_native_private_endpoint_is_required_from_process_local_configuration(
+    make_config,tmp_path,monkeypatch,
+):
+    rt=runtime(make_config,tmp_path)
+    def forbidden(*args,**kwargs):
+        pytest.fail('Missing private endpoint must fail before Raspi or model network')
+    monkeypatch.delenv('SWAAG_BROKERED_NATIVE_MODEL_URL',raising=False)
+    monkeypatch.setattr('swaag.native_broker_agent.subprocess.run',forbidden)
+    with pytest.raises(NativeToolCallProtocolError,match='private native model URL'):
+        verify_shared_broker_admission(
+            rt,lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',cancel_check=lambda:False)
+    assert not rt.history.list_session_entries()
+
+
+@pytest.mark.parametrize('endpoint',[
+    'http://public.example:14833','https://10.9.1.7:14833',
+    'http://127.0.0.1:14833','http://10.9.1.7:14833/other',
+    'http://user:token@10.9.1.7:14833',
+    'http://10.9.1.7:14833/?key=fake',
+    'http://10.9.1.7:999999',
+    'http://[fd00::7]:14833',
+])
+def test_brokered_native_never_falls_back_to_public_dns_https_loopback_or_credentials(
+    make_config,tmp_path,monkeypatch,endpoint,
+):
+    rt=runtime(make_config,tmp_path)
+    monkeypatch.setenv('SWAAG_BROKERED_NATIVE_MODEL_URL',endpoint)
+    def forbidden(*args,**kwargs):
+        pytest.fail('Unapproved private endpoint must fail without network')
+    monkeypatch.setattr('swaag.native_broker_agent.subprocess.run',forbidden)
+    with pytest.raises(NativeToolCallProtocolError):
+        verify_shared_broker_admission(
+            rt,lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',cancel_check=lambda:False)
+    assert not rt.history.list_session_entries()
+
+
+def test_strict_brokered_http_transport_refuses_provider_redirect_without_following_it(make_config):
+    from swaag.model import ModelHTTPError, ModelStreamProtocolError
+    with local_native_provider() as (base,server):
+        server.mode='redirect'
+        cfg=make_config(model__base_url=base+'/v1',model__completion_endpoint='/chat/completions',
+                        model__profile_name=server.model_alias)
+        client=LlamaCppClient(cfg)
+        from swaag.tools.builtin import CalculatorTool
+        tool=CalculatorTool()
+        request={'model':server.model_alias,
+                 'messages':[{'role':'system','content':'Use calculator'},
+                             {'role':'user','content':'Compute 17+25'}],
+                 'tools':[{'type':'function','function':{'name':tool.name,
+                           'description':tool.description,'parameters':tool.input_schema}}],
+                 'tool_choice':'required','max_tokens':128,'cache_prompt':False}
+        with pytest.raises((ModelHTTPError,ModelStreamProtocolError)):
+            client.send_completion(request,private_broker_admitted_only=True,require_sse_done=True)
+        assert server.http_completions==1

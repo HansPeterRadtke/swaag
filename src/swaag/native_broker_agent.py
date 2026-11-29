@@ -18,14 +18,15 @@ import requests
 from swaag.native_loopback_agent import (
     NativeBrokerAdmission, NativeReadOnlyRoundTrip,
     _execute_native_readonly_once, _finish_verified_native_tool_result_loopback_once,
-    _native_model_root, _require_native_cancel_authority,
+    _native_model_root, _broker_private_native_root, _require_native_cancel_authority,
+    _resume_verified_native_final_answer_once,
+    _repair_verified_native_final_message_projection_once,
 )
 from swaag.native_tool_protocol import NativeToolCallProtocolError
 from swaag.model import LlamaCppClient
 from swaag.runtime import AgentRuntime
 
 _OWNER = "owner-20261128-swaag-core"
-_BASE = "http://10.8.0.7:14833"
 _MODEL = "qwen3-coder-30b-a3b-instruct-q4-k-m"
 _BROKER_COMMAND = (
     "ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
@@ -71,8 +72,9 @@ def verify_shared_broker_admission(
             not isinstance(lease_id,str) or not lease_id.startswith("rb_") or
             len(lease_id)>96 or any(c not in "0123456789abcdef_" for c in lease_id[3:])):
         raise NativeToolCallProtocolError("Exact owner model lease and first-party client required")
+    private_root=_broker_private_native_root()
     if (runtime.config.model.profile_name!=_MODEL or
-            runtime.config.model.base_url.rstrip("/") not in (_BASE,_BASE+"/v1") or
+            runtime.config.model.base_url.rstrip("/") not in (private_root,private_root+"/v1") or
             runtime.config.model.max_retries!=0 or
             runtime.config.model.api_key_env.strip() or
             runtime.config.model.completion_endpoint!="/chat/completions"):
@@ -100,14 +102,14 @@ def verify_shared_broker_admission(
         raise NativeToolCallProtocolError("Broker lease lacks verified remaining generation headroom")
     _require_native_cancel_authority(cancel_check)
     if require_idle:
-        slots=_read_direct_json(_BASE+"/slots")
+        slots=_read_direct_json(private_root+"/slots")
         if (not isinstance(slots,list) or len(slots)!=1 or
                 not isinstance(slots[0],dict) or
                 type(slots[0].get("is_processing")) is not bool or
                 slots[0]["is_processing"] is not False):
             raise NativeToolCallProtocolError("Shared Qwen inference slot is occupied or unverified; no send")
     admission=NativeBrokerAdmission(
-        owner=_OWNER,lease_id=lease_id,model_alias=_MODEL,base_url=_BASE,
+        owner=_OWNER,lease_id=lease_id,model_alias=_MODEL,base_url=private_root,
         verified_at=datetime.now(timezone.utc).isoformat(),
     )
     _native_model_root(runtime,admission)
@@ -150,4 +152,60 @@ def execute_native_brokered_readonly_round_trip_once(
         runtime,session_id=session_id,tool_conversation=original,
         cancel_check=cancel_check,native_execution_opt_in=True,
         max_final_answer_tokens=max_final_answer_tokens,broker_admission=final,
+    )
+
+
+def resume_verified_native_broker_final_answer_once(
+    runtime: AgentRuntime,
+    *,
+    session_id: str,
+    lease_id: str,
+    cancel_check: Callable[[],bool],
+    native_broker_resume_opt_in: bool = False,
+    max_final_answer_tokens: int = 192,
+) -> NativeReadOnlyRoundTrip:
+    """Newly authorized final ONLY when original tool completed, no final POST.
+
+    Reopen original provider ID, exact hash-linked read-only tool result and
+    current source permissions; NEVER resend first model request or tool.
+    An existing final model_request_sent, however uncertain, blocks resume.
+    """
+    if native_broker_resume_opt_in is not True or not callable(cancel_check):
+        raise NativeToolCallProtocolError("Explicit separate broker native final-resume authority required")
+    current=verify_shared_broker_admission(
+        runtime,lease_id=lease_id,cancel_check=cancel_check,require_idle=True,
+    )
+    return _resume_verified_native_final_answer_once(
+        runtime,session_id=session_id,cancel_check=cancel_check,
+        native_execution_opt_in=True,max_final_answer_tokens=max_final_answer_tokens,
+        broker_admission=current,
+    )
+
+
+def repair_verified_native_broker_final_message_projection_once(
+    runtime: AgentRuntime,
+    *,
+    session_id: str,
+    cancel_check: Callable[[],bool],
+    native_broker_projection_opt_in: bool = False,
+):
+    """Local ONLY: recover an already completed broker-native final answer.
+
+    This never opens a network connection or invokes a tool. It requires an
+    exact existing native provider/tool/final model source chain, current
+    registered permissions, a fresh user opt-in and the pinned private model
+    profile. An expired model lease does not authorize new model effects, but
+    an already accepted final answer may safely be reprojected without one.
+    """
+    if native_broker_projection_opt_in is not True or not callable(cancel_check):
+        raise NativeToolCallProtocolError("Explicit local broker-native final projection authority required")
+    # No inference POST and no provider metadata request; this only verifies
+    # and reprojects already committed source events in the local HistoryStore.
+    synthetic_source_identity=NativeBrokerAdmission(
+        owner=_OWNER,lease_id="rb_local_projection_only_no_model_post",
+        model_alias=_MODEL,base_url=_broker_private_native_root(),verified_at="local_only",
+    )
+    return _repair_verified_native_final_message_projection_once(
+        runtime,session_id=session_id,cancel_check=cancel_check,
+        native_projection_opt_in=True,broker_admission=synthetic_source_identity,
     )

@@ -25,7 +25,8 @@ from swaag.runtime import AgentRuntime
 from swaag.tools.builtin import CalculatorTool
 
 MODEL='qwen3-coder-30b-a3b-instruct-q4-k-m'
-URL='http://10.8.0.7:14833/v1'
+_PRIVATE_ROOT=os.environ.get("SWAAG_BROKERED_NATIVE_MODEL_URL", "").strip().rstrip("/")
+URL=(_PRIVATE_ROOT if _PRIVATE_ROOT.endswith("/v1") else _PRIVATE_ROOT+"/v1") if _PRIVATE_ROOT else ""
 SOURCE_FILES=('src/swaag/native_broker_agent.py','src/swaag/model.py',
               'src/swaag/native_loopback_agent.py','src/swaag/native_pure_dispatch.py')
 TASK=('Use the advertised registered calculator exactly once with expression '
@@ -111,6 +112,10 @@ def prepare(repo: Path,folder: Path) -> dict:
     if (not folder.is_absolute() or folder.exists() or folder.is_symlink()
             or repo==folder or repo in folder.parents):
         raise ValueError('New owner-private evidence directory required outside the source checkout')
+    from swaag.native_loopback_agent import _broker_private_native_root
+    expected=_broker_private_native_root()
+    if URL!=expected+"/v1":
+        raise ValueError("Original broker-native one-use profile requires process-local private endpoint")
     files=source_snapshot(repo)
     revision=git(repo,'rev-parse','HEAD')
     if len(revision)!=40:

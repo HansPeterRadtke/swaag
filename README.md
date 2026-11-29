@@ -89,14 +89,17 @@ native function-call item acceptance and general success rate remain open.
 
 **November 21 real Phonon voice-reply/reconnect acceptance:** `docs/evaluation/real-phonon-voice-staged-reconnect-2026-11-21.md` describes the repeatable source-pinned local no-action script, actual speech synthesis, original input ASR, four-socket replay and accurate production limitations. Run `scripts/demos/verify_real_voice_phonon_reconnect.py` only with explicit live opt-in and after checking broker/model dependencies.
 
-**November 29 strictly broker-admitted native function acceptance:** The
-experimental shared-provider adapter remains default-off and separately
-resource-gated. It preserves the original loopback-only source boundary,
-strict native SSE tool identity, exact context budgets, registered read-only
-tool execution and durable no-replay history. See
-`docs/evaluation/nov29-broker-private-original-native-function-oneuse.md`
-for the one-use real-model protocol and evidence limits; this source alone
-is not a real native provider success claim.
+**November 29 real provider-native tool acceptance:** A separately
+broker-admitted *actual resident Qwen Coder* conversation generated the first
+verified provider-native calculator call, accepted its registered real tool
+result, and produced a genuine matching final `assistant`/`tool` conversation.
+The independent original-source oracle passed all fourteen checks; original
+end-to-end wall time was about ten seconds. This capability is experimental,
+explicitly opted-in and still isolated from the normal JSON-action CLI.
+Current source requires an operator-private process-local model endpoint (no
+published overlay URL). Native interrupted-final recovery is source-tested,
+not yet established against a genuinely interrupted real Qwen request. See
+`docs/evaluation/nov29-broker-private-original-native-function-oneuse.md`.
 
 ## Validation
 

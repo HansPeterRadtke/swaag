@@ -8,7 +8,10 @@ setting a regular model flag.
 
 A new **explicitly opt-in** experimental adapter in
 `src/swaag/native_broker_agent.py` supports exactly the present resident Thor
-Qwen Coder alias on the numeric private endpoint `http://10.8.0.7:14833`.
+Qwen Coder alias on a configured numeric private endpoint. The operator must
+supply the actual private URL in the process-local
+`SWAAG_BROKERED_NATIVE_MODEL_URL` environment setting; no real private
+address is tracked or printed in the public source or this document.
 The one-use source is `scripts/demos/nov29_native_broker_original_oneuse.py`;
 the independent, read-only source/hash/event oracle is
 `scripts/demos/verify_nov29_native_broker_original_oneuse.py`.
@@ -69,8 +72,10 @@ runtime with SQLite >= 3.51.3 and the existing package dependencies. Prepare
 and run as *separate* steps in a freshly named owner-private evidence folder:
 
 ```sh
+SWAAG_BROKERED_NATIVE_MODEL_URL="$EXISTING_PRIVATE_MODEL_ENDPOINT" \
 python -m scripts.demos.nov29_native_broker_original_oneuse \
   --repo "$NEW_CLEAN_SOURCE" --evidence "$NEW_PRIVATE_EVIDENCE" --prepare
+SWAAG_BROKERED_NATIVE_MODEL_URL="$EXISTING_PRIVATE_MODEL_ENDPOINT" \
 SWAAG_NOV29_BROKERED_NATIVE_ONEUSE=1 python -m scripts.demos.nov29_native_broker_original_oneuse \
   --repo "$NEW_CLEAN_SOURCE" --evidence "$NEW_PRIVATE_EVIDENCE" --run \
   --lease-id "$ACTUAL_VERIFIED_OWNER_THOR_BROKER_LEASE"
@@ -105,3 +110,76 @@ leases, single idle-slot requirement, cancellation, no-proxy direct private
 transport, exact roles, source event IDs and no-replay. These tests do not
 contact Qwen or prove a live model's actual native function emission. The
 previous one-use real Qwen attempts remain historically separate.
+
+## Observed real Qwen provider-native function exchange — original retained
+
+The first separately frozen owner-original source revision
+`75a3068f3a9dc6825892809d69e0920c0f74c474` was actually executed once on
+the existing resident Thor Qwen Coder model. Its original private process
+configuration, real model and tool requests, original source file hashes,
+model-provided call ID, strict native assistant/tool-role conversation,
+registered calculator result, journal and independent verdict are retained in
+`/data/var/swaag-benchmarks/owner-20261128-swaag-core/receipt-CALTASK_610127a45385d1c5ed11/real-native-broker-new-original`.
+The actual *original* provider function was `calculator`, with expression
+`17 + 25`. SWAAG executed exactly one registered pure tool, returned **42**,
+and the real Qwen final answer used its **original provider-issued function
+ID** and matching `assistant.tool_calls` and `tool.tool_call_id`. This is not
+merely an ordinary assistant/user serialization or SWAAG JSON-schema action.
+
+The real model returned two completed native-chat responses in **10.037
+seconds end to end**. The model-free native prompt/tokenizer checks reported
+**349** input tokens for the initial function-call request and **141** for the
+follow-up assistant/tool message request; the backend additionally reported
+**27** and **21** generated tokens respectively. These are per-request
+measurements from the original provider, not a generic agent throughput
+benchmark. The accepted second response's model wall time was **2.2634
+seconds**. The immutable source journal holds exactly **12** original events,
+including two model requests, two accepted model responses, one registered
+tool invocation/result, one original user message, one completed assistant
+message and one finished turn.
+
+The independently run original Git/source/model/tool/event-hash verifier
+returned **`verified_first_pass`, fourteen of fourteen checks passed**.
+A separate fresh SWAAG CLI process recovered **one** user/assistant turn and
+**two** ordinary messages from this original journal without contacting the
+model or repeating the tool. The original journal hash was independently
+checked unchanged. No original prior denied probe was replayed. The model
+lease was released only after the owned process exited, and the shared model
+was not restarted or evicted.
+
+These facts establish **one actual original real provider-native function
+round trip** with bounded permitted tool authority and durable history. They
+do not establish all-tool autonomy, consistent reasoning across many tasks,
+voice/Android deployment, arbitrary model interchangeability, or recovery
+from a *real* interrupted provider transaction. Distinct source tests for
+broker-native resumption and local final-message projection after a simulated
+crash must be kept separate from the accepted original real-model outcome.
+
+## Follow-on source-only recovery and endpoint-hygiene correction
+
+After publishing the accepted original source revision, the separate private
+adapter gained two specifically bounded recovery paths. A fresh current
+resource lease and independently verified idle model slot may authorize
+*only the remaining final answer*, but **only if** the original provider tool
+call and result exist in an untouched source chain and **no** prior final
+model POST was recorded. If an uncertain final POST already occurred,
+resumption is permanently rejected; the original tool is never executed
+again. A separate purely local, no-broker-lease-required source projection
+may repair a verified **completed and committed** final model response if an
+interruption happened before the ordinary assistant message/turn receipt was
+saved. Both cases have actual local HTTP/SSE and durable-event source tests,
+but not a newly interrupted real Qwen call.
+
+The first published experimental source revision inadvertently contained the
+private numeric overlay endpoint as a literal in source. It was *not* an
+account credential or bearer token, but storing network topology in public
+source conflicted with the project rules. The corrected current source
+requires the actual numeric private address solely in a process-local
+`SWAAG_BROKERED_NATIVE_MODEL_URL` variable and a private test configuration;
+no default address, hostname inference or automatic fallback is permitted.
+The exact literal is absent from the current source and documentation.
+**Git history still contains the earlier original revision**, which must not
+be rewritten, force-pushed or concealed without separately authorized
+preservation/rotation review. The original source-bound model evidence still
+points to that immutable historical revision; it must not be relabeled as a
+run of the corrected version.

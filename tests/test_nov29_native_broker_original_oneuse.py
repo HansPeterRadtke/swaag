@@ -9,6 +9,14 @@ import pytest
 
 from scripts.demos import nov29_native_broker_original_oneuse as script
 from scripts.demos.verify_nov29_native_broker_original_oneuse import check
+from scripts.demos import verify_nov29_native_broker_original_oneuse as verifier_module
+
+
+@pytest.fixture(autouse=True)
+def _test_private_source_is_not_the_owner_network(monkeypatch):
+    monkeypatch.setenv('SWAAG_BROKERED_NATIVE_MODEL_URL','http://10.9.1.7:14833')
+    monkeypatch.setattr(script,'URL','http://10.9.1.7:14833/v1')
+    monkeypatch.setattr(verifier_module,'URL','http://10.9.1.7:14833/v1')
 
 
 def source_repo(tmp_path: Path) -> Path:
@@ -81,6 +89,7 @@ def test_entire_native_original_simulated_http_execution_and_exact_independent_o
         # the actual broker endpoint identity remains hard-pinned in production.
         monkeypatch.setattr(script,'MODEL',server.model_alias)
         monkeypatch.setattr(script,'URL',base+'/v1')
+        monkeypatch.setattr('swaag.native_loopback_agent._broker_private_native_root',lambda:base)
         monkeypatch.setattr(oracle,'MODEL',server.model_alias)
         monkeypatch.setattr(oracle,'URL',base+'/v1')
         permit=NativeBrokerAdmission(

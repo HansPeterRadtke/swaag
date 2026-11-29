@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from ipaddress import ip_address
 import json
+import os
 import time
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -59,6 +60,33 @@ class NativeBrokerAdmission:
     verified_at: str
 
 
+def _broker_private_native_root() -> str:
+    """Explicit process-local numeric Thor endpoint; NEVER publish overlay IPs.
+
+    A missing source setting is a denial, not a reason to infer the server from
+    another model service, a port scan, a shared cache or a default address.
+    """
+    raw=os.environ.get("SWAAG_BROKERED_NATIVE_MODEL_URL", "").strip()
+    try:
+        parsed=urlsplit(raw)
+        eligible=(parsed.scheme=="http" and not parsed.username and not parsed.password
+                  and not parsed.query and not parsed.fragment
+                  and parsed.path.rstrip("/") in ("", "/v1")
+                  and bool(parsed.hostname) and parsed.port==14833)
+    except ValueError as exc:
+        raise NativeToolCallProtocolError("Private native model URL is malformed") from exc
+    if not eligible:
+        raise NativeToolCallProtocolError("Exact protected private native model URL was not provided")
+    try:
+        target=ip_address(parsed.hostname)
+    except ValueError as exc:
+        raise NativeToolCallProtocolError("Private native model URL requires numeric IP") from exc
+    if (target.version!=4 or not target.is_private or target.is_loopback or target.is_link_local
+            or target.is_unspecified or target.is_multicast):
+        raise NativeToolCallProtocolError("Unrecognized private native model endpoint")
+    return f"http://{parsed.hostname}:{parsed.port}"
+
+
 def _native_model_root(runtime: AgentRuntime, broker: NativeBrokerAdmission | None) -> str:
     if broker is None:
         return _loopback_root(runtime)
@@ -80,9 +108,9 @@ def _native_model_root(runtime: AgentRuntime, broker: NativeBrokerAdmission | No
             or runtime.config.model.completion_endpoint!="/chat/completions"
             or runtime.config.model.max_retries != 0):
         raise NativeToolCallProtocolError("Shared model permission, identity or native transport was not attested")
-    # This source adapter is pinned to the currently configured owner Thor
-    # Qwen Coder service. Other models need a new separately reviewed adapter.
-    if (broker.base_url!="http://10.8.0.7:14833" or
+    # Only the explicit process-local owner model source is admissible; do
+    # not hardcode or publish actual private overlay network addresses.
+    if (broker.base_url!=_broker_private_native_root() or
             broker.model_alias!="qwen3-coder-30b-a3b-instruct-q4-k-m"):
         raise NativeToolCallProtocolError("Unknown shared model source; no fallback")
     return broker.base_url
@@ -770,6 +798,23 @@ def resume_verified_native_loopback_final_answer_once(
     native_execution_opt_in: bool = False,
     max_final_answer_tokens: int = 256,
 ) -> NativeReadOnlyRoundTrip:
+    """Existing strictly LOOPBACK-ONLY resumption; never accepts broker permit."""
+    return _resume_verified_native_final_answer_once(
+        runtime,session_id=session_id,cancel_check=cancel_check,
+        native_execution_opt_in=native_execution_opt_in,
+        max_final_answer_tokens=max_final_answer_tokens,broker_admission=None,
+    )
+
+
+def _resume_verified_native_final_answer_once(
+    runtime: AgentRuntime,
+    *,
+    session_id: str,
+    cancel_check: Callable[[], bool],
+    native_execution_opt_in: bool = False,
+    max_final_answer_tokens: int = 256,
+    broker_admission: NativeBrokerAdmission | None = None,
+) -> NativeReadOnlyRoundTrip:
     """Resume ONLY a verified tool result with NO prior final model request.
 
     This can recover from a pre-final-POST cancellation, temporarily missing
@@ -780,9 +825,9 @@ def resume_verified_native_loopback_final_answer_once(
     """
     if native_execution_opt_in is not True or not callable(cancel_check):
         raise NativeToolCallProtocolError("Fresh explicit resumption authorization required")
-    _loopback_root(runtime)
+    _native_model_root(runtime,broker_admission)
     if runtime.config.model.api_key_env.strip() or type(runtime.client) is not LlamaCppClient:
-        raise NativeToolCallProtocolError("Only a first-party credential-free loopback client is authorized")
+        raise NativeToolCallProtocolError("Only first-party credential-free native transport is authorized")
     _require_native_cancel_authority(cancel_check)
     originals=runtime.history.read_history(session_id)
     if not originals or len(originals)>4096:
@@ -847,6 +892,7 @@ def resume_verified_native_loopback_final_answer_once(
         runtime,session_id=session_id,tool_conversation=conversation,
         cancel_check=cancel_check,native_execution_opt_in=True,
         max_final_answer_tokens=max_final_answer_tokens,
+        broker_admission=broker_admission,
     )
 
 
@@ -856,6 +902,22 @@ def repair_verified_native_final_message_projection_once(
     session_id: str,
     cancel_check: Callable[[], bool],
     native_projection_opt_in: bool = False,
+) -> Message:
+    """Existing public LOOPBACK-ONLY historical projection; no broker permit."""
+    return _repair_verified_native_final_message_projection_once(
+        runtime,session_id=session_id,cancel_check=cancel_check,
+        native_projection_opt_in=native_projection_opt_in,
+        broker_admission=None,
+    )
+
+
+def _repair_verified_native_final_message_projection_once(
+    runtime: AgentRuntime,
+    *,
+    session_id: str,
+    cancel_check: Callable[[], bool],
+    native_projection_opt_in: bool = False,
+    broker_admission: NativeBrokerAdmission | None = None,
 ) -> Message:
     """Recreate a missing assistant message from a COMMITTED final response.
 
@@ -867,8 +929,12 @@ def repair_verified_native_final_message_projection_once(
     """
     if native_projection_opt_in is not True or not callable(cancel_check):
         raise NativeToolCallProtocolError("Explicit native final source projection authority required")
-    _loopback_root(runtime)
+    _native_model_root(runtime,broker_admission)
     _require_native_cancel_authority(cancel_check)
+    original_user_source=("native_loopback_original_user" if broker_admission is None
+                          else "native_broker_original_user")
+    final_message_source=("native_loopback_verified_final_answer" if broker_admission is None
+                          else "native_broker_verified_final_answer")
     with session_execution_lock(runtime.history,session_id,blocking=False) as owned:
         if not owned:
             raise NativeToolCallProtocolError("Native final projection session already owned")
@@ -890,7 +956,7 @@ def repair_verified_native_final_message_projection_once(
             latest.event_type=="message_added" and
             latest.payload.get("message",{}).get("role")=="assistant" and
             latest.payload["message"].get("metadata",{}).get("source")==
-                "native_loopback_verified_final_answer"
+                final_message_source
         )
         completed=originals[-2] if message_already_recorded else latest
         if (completed.event_type!="model_response_received" or
@@ -910,7 +976,7 @@ def repair_verified_native_final_message_projection_once(
                 turn_starts[0].payload.get("turn_index")!=state.turn_count+1 or
                 turn_starts[0].payload.get("user_text")!=original_users[0].payload.get("message",{}).get("content") or
                 original_users[0].payload.get("message",{}).get("metadata",{}).get("source")!=
-                    "native_loopback_original_user"):
+                    original_user_source):
             raise NativeToolCallProtocolError("Missing, repeated or changed original native turn source evidence")
         reqs=[e for e in originals if e.event_type=="model_request_sent"]
         responses=[e for e in originals if e.event_type=="model_response_received"]
@@ -1008,7 +1074,7 @@ def repair_verified_native_final_message_projection_once(
             result=Message(
                 role="assistant",content=completion["text"],created_at=utc_now_iso(),
                 metadata={
-                    "source":"native_loopback_verified_final_answer",
+                    "source":final_message_source,
                     "source_model_response_event_hash":completed.hash,
                     "source_tool_result_event_hash":tool_results[0].hash,
                     "source_original_provider_response_event_hash":accepted.hash,
@@ -1022,7 +1088,8 @@ def repair_verified_native_final_message_projection_once(
             "assistant_text":completion["text"],
             "tool_steps":1,
             "budget_reports":[],
-            "execution_loop":"native_readonly_loopback",
+            "execution_loop":("native_readonly_loopback" if broker_admission is None
+                              else "native_broker_readonly"),
             "native_final_response_event_hash":completed.hash,
             "native_original_tool_result_event_hash":tool_results[0].hash,
             "recovered_final_turn_accounting":True,
