@@ -442,3 +442,55 @@ def test_native_private_broker_verifies_exact_current_exchange_model_lease_befor
             cancel_check=lambda:False,native_broker_execution_opt_in=True)
     assert observed==[_BROKER_COMMAND,_EXCHANGE_COMMAND]
     assert not rt.history.list_session_entries()
+
+
+def test_broker_native_model_stream_cancellation_or_unknown_authority_never_executes_tool_or_resumes(
+    make_config,tmp_path,monkeypatch,
+):
+    """Cancellation *during* the first streamed provider request is not a completed tool.
+
+    Only a different real scenario—cancellation AFTER a completed tool and
+    BEFORE any final POST—may qualify for final-only resume. A partially
+    streamed native function must never be inferred or re-executed.
+    """
+    from tests.test_native_loopback_agent import _runtime,_all_history
+    from swaag.native_broker_agent import resume_verified_native_broker_final_answer_once
+    from swaag.native_recovery_status import inspect_native_final_resume_source
+    from swaag.preemption import ModelCallPreempted
+    with local_native_provider() as (base,server):
+        server.mode='slow_cancel_during_stream'
+        rt=_runtime(make_config,tmp_path,base)
+        permit=NativeBrokerAdmission(
+            owner='owner-20261128-swaag-core',lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            model_alias=server.model_alias,base_url=base,verified_at='synthetic_http_only')
+        monkeypatch.setattr('swaag.native_broker_agent.verify_shared_broker_admission',
+                            lambda *args,**kwargs:permit)
+        monkeypatch.setattr('swaag.native_loopback_agent._native_model_root',
+                            lambda *args,**kwargs:base)
+        session=rt.create_or_load_session()
+        def cancel_during_actual_source_stream():
+            return server.http_completions>=1
+        with pytest.raises(ModelCallPreempted):
+            execute_native_brokered_readonly_round_trip_once(
+                rt,session_id=session.session_id,user_request='Calculate 17+25 with the advertised tool once.',
+                function_name='calculator',lease_id=permit.lease_id,
+                cancel_check=cancel_during_actual_source_stream,
+                native_broker_execution_opt_in=True,
+                max_native_tool_tokens=128,max_final_answer_tokens=128)
+        assert server.http_completions==1
+        history=_all_history(rt,session.session_id)
+        assert sum(e.event_type=='model_request_sent' for e in history)==1
+        assert sum(e.event_type=='model_call_failed' for e in history)==1
+        assert not [e for e in history if e.event_type in (
+            'tool_called','tool_result','model_response_received','model_retry_scheduled','turn_finished')]
+        failure=next(e.payload for e in history if e.event_type=='model_call_failed')
+        assert failure['automatic_retry_suppressed'] is True
+        assert failure['provider_effect_uncertain'] is True
+        readback=inspect_native_final_resume_source(AgentRuntime(rt.config),session.session_id)
+        assert readback['source_eligible'] is False
+        with pytest.raises(NativeToolCallProtocolError,match='original accepted model tool call|no prior final POST'):
+            resume_verified_native_broker_final_answer_once(
+                AgentRuntime(rt.config),session_id=session.session_id,lease_id=permit.lease_id,
+                cancel_check=lambda:False,native_broker_resume_opt_in=True,
+                max_final_answer_tokens=128)
+        assert server.http_completions==1

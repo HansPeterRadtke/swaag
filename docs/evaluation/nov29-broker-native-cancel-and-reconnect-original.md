@@ -235,3 +235,17 @@ source-backed developer capability that leaves the normal SWAAG JSON-action
 agent unchanged. The manager/supervisor has not yet independently reviewed
 this current work receipt; the worker's external-original verifier is distinct
 from that pending organizational acceptance.
+
+## Distinct already-sent and unknown native-stream boundary
+
+An additional first-party local HTTP/SSE source test cancels the first native
+provider function stream **before** a complete original provider tool call
+can be accepted. SWAAG records one source model request and one durable
+`model_call_failed` with `provider_effect_uncertain=true` and
+`automatic_retry_suppressed=true`; it executes **zero** registered tools,
+records no model response and creates no valid final-only recovery source.
+The new read-only `native-resume-status` inspector reports `not_eligible`,
+and a fresh final-only resume attempt is refused without another provider
+request. This failure is a deliberately separate **simulated** HTTP boundary
+check. It is not a claim that an actual ambiguous resident Qwen request was
+recovered; that form of retry remains prohibited.
