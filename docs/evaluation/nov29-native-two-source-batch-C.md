@@ -286,3 +286,59 @@ separate broker/model admission would be necessary for any later final-only
 continuation. It never automatically retries, silently truncates tool
 results, or labels the partial turn successful. Both are local HTTP tests,
 not a claim of successful resident Qwen inference.
+
+## Separate owner-original E: model context and orchestrator control source coverage
+
+A further independently authorized and **new** original uses
+`scripts/demos/nov29_native_batch_two_source_E_once.py` with read-only
+`verify_nov29_native_batch_two_source_E_once.py`. Its first source is
+`tests/test_context_compiler.py`; its second is
+`tests/test_orchestrator_controls.py`. This is a different original user
+request, fixed path pair, immutable Git/blob source, strict original AST
+oracle, one-use schema/session/marker and explicit opt-in from A, B, C and D.
+It requests exactly two provider-native read-only AST functions in **one**
+assistant tool-call response, then a separate strict JSON answer matching
+both original source counts and their first test names. The user message
+does not contain the answers. The existing original source verifier
+rechecks both actual registered file-read events, strict source AST facts,
+provider-issued function IDs, final tool roles, exact token budgets and
+no-retry one-use history. Its source-only local HTTP tests also protect
+against wrong second paths, modified source, and cross-scenario module
+state leakage; passing tests do not establish a real resident Qwen run.
+
+Prepare the new original only from a clean, detached source revision and a
+fresh protected directory, without contacting the model:
+
+```sh
+SWAAG_BROKERED_NATIVE_MODEL_URL="$PRIVATE_OWNER_QWEN_ENDPOINT" \
+python -m scripts.demos.nov29_native_batch_two_source_E_once \
+ --repo "$FROZEN_E_SOURCE" --evidence "$PRIVATE_E_ORIGINAL" --prepare
+```
+
+Only with a fresh independent real owner broker reservation and registered
+project model dependency, checked idle shared Qwen slot immediately before
+each model POST, exact model-free template and token budget verification and
+explicit new one-use authority:
+
+```sh
+SWAAG_BROKERED_NATIVE_MODEL_URL="$PRIVATE_OWNER_QWEN_ENDPOINT" \
+SWAAG_NATIVE_BROKER_DISTINCT_E_ONEUSE=1 \
+python -m scripts.demos.nov29_native_batch_two_source_E_once \
+ --repo "$FROZEN_E_SOURCE" --evidence "$PRIVATE_E_ORIGINAL" \
+ --run --lease-id "$NEW_ACTIVE_OWNER_BROKER_LEASE"
+```
+
+After the own process has exited and its exact resource reservation is
+released, separately validate without sending HTTP or running tools:
+
+```sh
+SWAAG_BROKERED_NATIVE_MODEL_URL="$PRIVATE_OWNER_QWEN_ENDPOINT" \
+python -m scripts.demos.verify_nov29_native_batch_two_source_E_once \
+ --repo "$FROZEN_E_SOURCE" --evidence "$PRIVATE_E_ORIGINAL" \
+ --out "$PRIVATE_E_ORIGINAL/independent-verdict.json"
+```
+
+Never retry any possible provider POST or previously refused original,
+including A/B/C/D. Missing permission, denied resource admission, model
+inference failure, incomplete tool execution and unverified final answer
+remain distinct source states; none is a successful completed real task.

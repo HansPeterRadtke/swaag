@@ -176,6 +176,12 @@ fresh, fixed and source-verified two-tool Qwen task using authority/history
 test files, not the earlier rejected or refused model requests. An original
 resident-model result is accepted only after its separate source oracle passes.
 
+**Fresh context/orchestrator native batch trial:** The same source-backed
+read-only two-tool controller has a separately frozen, one-use original E for
+a pair of context-budget and orchestrator-control regression files. See the
+E section of `docs/evaluation/nov29-native-two-source-batch-C.md`. No earlier
+denied provider request may be replayed or counted as a new real success.
+
 ## Validation
 
 Before starting a SWAAG session, diagnose the **actual selected Python
