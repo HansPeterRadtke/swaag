@@ -100,3 +100,63 @@ def test_cli_rejects_source_directory_as_fake_installation(tmp_path: Path) -> No
         assert report["error"] == "ValueError"
         assert "distinct" in report["reason"].lower()
     assert MODULE.compare_packages(source, source)["passed"] is True
+
+
+def test_offline_override_does_not_qualify_an_installed_runtime(
+    tmp_path: Path, capsys,
+) -> None:
+    repo = tmp_path / "repo"
+    source = repo / "src/swaag"
+    copied = tmp_path / "separate-package-copy"
+    source.mkdir(parents=True)
+    copied.mkdir()
+    (source / "__init__.py").write_text("same\n")
+    (copied / "__init__.py").write_text("same\n")
+    assert MODULE.main(["--repo", str(repo), "--installed", str(copied)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["passed"] is True  # A byte-equality fixture, nothing more.
+    assert report["installed_runtime_preflight_passed"] is False
+    assert report["comparison_mode"] == "offline_disk_comparison_only"
+    assert report["runtime"] is None
+    assert "not evidence" in report["scope"]
+
+
+def test_real_venv_mode_requires_selected_interpreter_and_current_sqlite(
+    tmp_path: Path, monkeypatch, capsys,
+) -> None:
+    repo = tmp_path / "repo"
+    source = repo / "src/swaag"
+    installed = tmp_path / "site-packages/swaag"
+    source.mkdir(parents=True)
+    installed.mkdir(parents=True)
+    (source / "__init__.py").write_text("current source\n")
+    (installed / "__init__.py").write_text("old release\n")
+    selected = tmp_path / "private-venv"
+    selected.mkdir()
+    observed = []
+    def inspect(venv: Path) -> dict:
+        observed.append(venv)
+        return {"root": str(installed), "sqlite": "3.45.1",
+                "fts5": True, "sqlite_compatible": False}
+    monkeypatch.setattr(MODULE, "inspect_venv", inspect)
+    assert MODULE.main(["--repo", str(repo), "--venv", str(selected)]) == 1
+    bad = json.loads(capsys.readouterr().out)
+    assert bad["installed"] == str(installed)
+    assert bad["comparison_mode"] == "actual_venv_site_packages"
+    assert bad["installed_runtime_preflight_passed"] is False
+    (installed / "__init__.py").write_text("current source\n")
+    # Matching disk bytes are insufficient when the real interpreter is old.
+    assert MODULE.main(["--repo", str(repo), "--venv", str(selected)]) == 1
+    old_sqlite = json.loads(capsys.readouterr().out)
+    assert old_sqlite["comparison"]["passed"] is True
+    assert old_sqlite["installed_runtime_preflight_passed"] is False
+    def inspect_qualified(venv: Path) -> dict:
+        observed.append(venv)
+        return {"root": str(installed), "sqlite": "3.53.4",
+                "fts5": True, "sqlite_compatible": True}
+    monkeypatch.setattr(MODULE, "inspect_venv", inspect_qualified)
+    assert MODULE.main(["--repo", str(repo), "--venv", str(selected)]) == 0
+    ok = json.loads(capsys.readouterr().out)
+    assert ok["installed_runtime_preflight_passed"] is True
+    assert ok["comparison_mode"] == "actual_venv_site_packages"
+    assert len(observed) == 3 and all(v == selected.resolve() for v in observed)

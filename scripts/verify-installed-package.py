@@ -123,17 +123,35 @@ def main(argv: list[str] | None = None) -> int:
             raise ValueError("source and installed package roots must be distinct non-overlapping directories")
         comparison = compare_packages(source, installed)
         passed = comparison["passed"] and (runtime is None or runtime["sqlite_compatible"])
+        # Keep the historical file-comparison `passed` result for isolated
+        # offline fixtures, but never let an explicit installed-path override
+        # masquerade as a checked installed Python environment. Only the
+        # default --venv path queries that interpreter, SQLite and FTS5.
+        installed_runtime_preflight_passed = (
+            args.installed is None and runtime is not None and passed
+        )
         report: dict[str, Any] = {
             "passed": passed,
+            "installed_runtime_preflight_passed": installed_runtime_preflight_passed,
+            "comparison_mode": (
+                "actual_venv_site_packages" if args.installed is None
+                else "offline_disk_comparison_only"
+            ),
             "source": str(source),
             "installed": str(installed),
             "comparison": comparison,
             "runtime": runtime,
-            "scope": "Disk package bytes and interpreter SQLite only; live process acceptance not tested",
+            "scope": (
+                "Disk package bytes and actual interpreter SQLite/FTS5 only; "
+                "live process acceptance not tested" if args.installed is None
+                else "Offline disk comparison ONLY; runtime interpreter not inspected, "
+                     "not evidence of installed runtime or live deployment acceptance"
+            ),
         }
     except (FileNotFoundError, RuntimeError, OSError, ValueError, json.JSONDecodeError) as error:
         report = {
             "passed": False,
+            "installed_runtime_preflight_passed": False,
             "error": type(error).__name__,
             "reason": str(error),
             "scope": "Preflight could not complete; do not infer installed source equality",
