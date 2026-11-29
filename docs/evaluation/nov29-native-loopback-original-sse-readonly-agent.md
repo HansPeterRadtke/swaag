@@ -188,3 +188,66 @@ This was not a retry of the earlier specifically denied model probe, which
 remains unsent. The explicit no-send result is a limitation, not a negative
 measurement of the model's native function-generation capability. No
 resident service was stopped, restarted, or evicted.
+
+## November 29 follow-on: durable ordinary conversation projection
+
+The native proof originally retained its complete hash-linked model/tool
+source events, but the ordinary `HistoryStore` conversation view contained
+**zero** user/assistant messages after a successful native round-trip. The
+separate `swaag history replay` command could verify event counts and hashes,
+but a newly created SWAAG runtime could not show the completed native
+exchange as a normal user turn. This was a genuine continuity gap, not a
+provider-model or tokenizer failure.
+
+The explicitly scoped native loopback helper now records the original user
+text as an ordinary `message_added` source event immediately **before**
+the first original model-request event. It still persists the complete
+native original request prior to sending HTTP, and does not rewrite or
+merge the user instruction into a tool result. After a fully verified final
+native assistant response (including `finish_reason=stop` and `[DONE]`), it
+records a second `message_added` event with the final assistant text and
+metadata linking the original provider response, exact tool-result and
+completed final model-response hashes. The assistant content is tagged
+`untrusted_model_output`: it is not promoted to a system instruction or
+local tool-execution authority. The original raw model/tool histories remain
+available, complete and unchanged by ordinary history projection.
+
+There is a narrow two-event crash window: the model response may already
+have been durably accepted while the ordinary final assistant message is
+not yet saved. A new **default-off, local-only**
+`repair_verified_native_final_message_projection_once` helper addresses
+only that case. It takes a fresh explicit projection authorization and
+live cancellation callback, obtains the existing nonblocking session
+execution lock and verifies the entire original event hash chain. It
+requires the **latest** original event to be the sole completed native
+final model response with verified `[DONE]`, exactly two original model
+requests/responses, one actual read-only tool result, and exactly one
+original user message. The saved final request must contain exact
+`system`, `user`, `assistant` and `tool` messages with original provider
+call ID and arguments; their bodies must match the independently
+reconstructed first model/tool event sources. Current tool registry,
+schema, configured permissions and read roots are independently checked
+before the projection is exposed. It then appends only the missing
+assistant message; it performs **zero** model, tool, browser or other
+external effects.
+
+A duplicate projection, a changed user request, revoked scope, an
+interrupted/incomplete final provider result, a missing source event hash,
+an old model response superseded by a newer control message, or a prior
+failed/unverified final model request all cause a no-effect refusal. A
+fresh runtime must **never** interpret an uncertain provider outcome as a
+completed final response, and the original read-only tool cannot execute
+again during projection repair. Source tests simulate a process crash at
+exactly the assistant-message write after a real local two-POST completion
+and independently validate that the finished original session can be
+reconstructed without replay; alternate tests verify revocation and a
+later user instruction prevent stale answer insertion. The repaired
+history exposes one actual user/assistant pair in normal `HistoryStore`
+state and retains the underlying source event hashes.
+
+These tests continue to use the **local fake provider**, not the resident
+Qwen model. This projection recovery is source-backed but not a new claim
+of general cross-worker or production agent resumption. True resident
+native function generation remains unverified after the distinct
+broker-admitted probe observed a busy shared model slot and sent zero
+model requests. The old denied probe has not been retried.

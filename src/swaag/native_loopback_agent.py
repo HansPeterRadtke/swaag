@@ -9,7 +9,7 @@ real-model acceptance. The normal JSON-action agent is never changed.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from ipaddress import ip_address
 import json
@@ -34,6 +34,8 @@ from swaag.native_pure_dispatch import (
 from swaag.session_lock import session_execution_lock
 from swaag.tools.builtin import CalculatorTool, PythonSourceStructureTool
 from swaag.native_tool_protocol import NativeToolCallProtocolError
+from swaag.types import Message
+from swaag.utils import utc_now_iso
 
 if TYPE_CHECKING:
     from swaag.runtime import AgentRuntime
@@ -262,12 +264,29 @@ def execute_native_readonly_loopback_once(
         state=runtime.create_or_load_session(session_id)
         runtime._refresh_state_from_history(state)
         originals=runtime.history.read_history(session_id)
-        if any(e.event_type in {"model_request_sent","model_response_received","tool_called","tool_result","tool_error"} for e in originals):
-            raise NativeToolCallProtocolError("This native session has an original model/tool attempt; never replay")
+        if any(e.event_type in {"model_request_sent","model_response_received",
+                                 "tool_called","tool_result","tool_error","message_added"}
+               for e in originals):
+            raise NativeToolCallProtocolError("This native session has an original message/model/tool attempt; never replay")
         # The model-free original source fingerprint precedes any model
         # transport send and must itself fit exact model context constraints.
         budget=_source_verified_budget(runtime,model_root,request,max_output_tokens=max_output_tokens)
         _require_native_cancel_authority(cancel_check)
+        # The native request's ORIGINAL user message belongs in the normal
+        # durable conversation projection, not just opaque model_request_sent
+        # metadata. Without this, `swaag history replay` sees zero user turns
+        # after a successful native model+tool conversation.
+        runtime.history.record_event(state,"message_added",{
+            "message":asdict(Message(
+                role="user", content=user_request,created_at=utc_now_iso(),
+                metadata={
+                    "source":"native_loopback_original_user",
+                    "native_original_request_sha256":_sha(
+                        json.dumps(request,sort_keys=True,ensure_ascii=True)
+                    ),
+                },
+            )),
+        })
         original_request=runtime.history.record_event(state,"model_request_sent",{
             "call_id":"native_original_"+sha256(json.dumps(request,sort_keys=True).encode()).hexdigest()[:20],
             "kind":"action","prompt_mode":"native_function","attempt":1,
@@ -566,7 +585,25 @@ def _finish_verified_native_tool_result_loopback_once(
             },
             "native_original_result_event_hash":result_event.hash,
             "native_final_request_event_hash":sent.hash,
+            "native_final_stream_done":True,
             "native_original_provider_response_event_hash":tool_conversation.original_provider_response_event_hash,
+        })
+        # The final assistant reply is a normal durable conversation turn,
+        # linked to its original accepted model event. A newly started CLI or
+        # orchestrator can reconstruct it without recontacting the provider.
+        runtime.history.record_event(state,"message_added",{
+            "message":asdict(Message(
+                role="assistant",content=completion.text,created_at=utc_now_iso(),
+                metadata={
+                    "source":"native_loopback_verified_final_answer",
+                    "source_model_response_event_hash":completed.hash,
+                    "source_tool_result_event_hash":result_event.hash,
+                    "source_original_provider_response_event_hash":(
+                        tool_conversation.original_provider_response_event_hash
+                    ),
+                    "source_generated_authority":"untrusted_model_output",
+                },
+            )),
         })
         return NativeReadOnlyRoundTrip(
             tool_conversation=tool_conversation,
@@ -702,3 +739,145 @@ def resume_verified_native_loopback_final_answer_once(
         cancel_check=cancel_check,native_execution_opt_in=True,
         max_final_answer_tokens=max_final_answer_tokens,
     )
+
+
+def repair_verified_native_final_message_projection_once(
+    runtime: AgentRuntime,
+    *,
+    session_id: str,
+    cancel_check: Callable[[], bool],
+    native_projection_opt_in: bool = False,
+) -> Message:
+    """Recreate a missing assistant message from a COMMITTED final response.
+
+    This is purely local, source-linked history recovery for the narrow crash
+    window after final `model_response_received` was persisted but before the
+    ordinary assistant `message_added` projection. It NEVER sends an inference
+    request or re-executes a tool. A newer user message/control or a past
+    projection prevents recovery, even if the original response is valid.
+    """
+    if native_projection_opt_in is not True or not callable(cancel_check):
+        raise NativeToolCallProtocolError("Explicit native final source projection authority required")
+    _loopback_root(runtime)
+    _require_native_cancel_authority(cancel_check)
+    with session_execution_lock(runtime.history,session_id,blocking=False) as owned:
+        if not owned:
+            raise NativeToolCallProtocolError("Native final projection session already owned")
+        state=runtime.create_or_load_session(session_id)
+        runtime._refresh_state_from_history(state)
+        originals=runtime.history.read_history(session_id)
+        if not 6<=len(originals)<=4096:
+            raise NativeToolCallProtocolError("No bounded original native final result available for repair")
+        previous=None
+        sequence=0
+        for event in originals:
+            if event.session_id!=session_id or event.sequence!=sequence+1:
+                raise NativeToolCallProtocolError("Native final projection history sequence or session differs")
+            verify_event_integrity(event,previous)
+            previous=event.hash
+            sequence=event.sequence
+        completed=originals[-1]
+        if (completed.event_type!="model_response_received" or
+                completed.payload.get("prompt_mode")!="native_function_final_answer" or
+                completed.payload.get("native_final_stream_done") is not True):
+            raise NativeToolCallProtocolError("Latest original source is not a verified completed native final response")
+        original_users=[e for e in originals if e.event_type=="message_added"]
+        if (len(original_users)!=1 or
+                original_users[0].payload.get("message",{}).get("role")!="user" or
+                original_users[0].payload["message"].get("metadata",{}).get("source")!=
+                    "native_loopback_original_user"):
+            raise NativeToolCallProtocolError("Missing or changed original native user message; no repair")
+        reqs=[e for e in originals if e.event_type=="model_request_sent"]
+        responses=[e for e in originals if e.event_type=="model_response_received"]
+        tool_results=[e for e in originals if e.event_type=="tool_result"]
+        if (len(reqs)!=2 or len(responses)!=2 or len(tool_results)!=1 or
+                any(e.event_type in ("model_call_failed","tool_error") for e in originals)):
+            raise NativeToolCallProtocolError("Original model/tool history cannot verify a unique native final repair")
+        if (completed.payload.get("native_final_request_event_hash")!=reqs[-1].hash or
+                completed.payload.get("native_original_result_event_hash")!=tool_results[0].hash or
+                reqs[-1].payload.get("native_original_result_event_hash")!=tool_results[0].hash or
+                completed.payload.get("call_id")!=reqs[-1].payload.get("call_id")):
+            raise NativeToolCallProtocolError("Completed native final response is not linked to original model/tool request")
+        first_request=reqs[0].payload.get("request")
+        final_request=reqs[-1].payload.get("request")
+        if (not isinstance(first_request,dict) or not isinstance(final_request,dict) or
+                first_request.get("model")!=runtime.config.model.profile_name or
+                final_request.get("model")!=runtime.config.model.profile_name or
+                not isinstance(first_request.get("messages"),list) or
+                len(first_request["messages"])!=2 or
+                not isinstance(final_request.get("messages"),list) or
+                len(final_request["messages"])!=4 or
+                [m.get("role") for m in final_request["messages"]]!=
+                    ["system","user","assistant","tool"] or
+                final_request["messages"][:2]!=first_request["messages"] or
+                "tools" in final_request or "tool_choice" in final_request or
+                first_request["messages"][1].get("content")!=
+                    original_users[0].payload["message"].get("content")):
+            raise NativeToolCallProtocolError("Original native tool and final model roles are not exact")
+        accepted=responses[0]
+        if accepted.payload.get("native_tool_action_accepted") is not True:
+            raise NativeToolCallProtocolError("Original provider native call not accepted")
+        fragments=accepted.payload.get("provider_native_tool_fragments")
+        if not isinstance(fragments,list) or not 1<=len(fragments)<=4096:
+            raise NativeToolCallProtocolError("Original native fragments missing")
+        parser=NativeToolCallAccumulator(max_calls=1,max_chunks=4096)
+        for item in fragments:
+            if not isinstance(item,dict):
+                raise NativeToolCallProtocolError("Native fragment source malformed")
+            parser.add({"choices":[{"index":0,"delta":{"tool_calls":[item]}}]})
+        calls=parser.finish()
+        if len(calls)!=1 or calls[0].function_name not in _ALLOWED:
+            raise NativeToolCallProtocolError("Original native function identity not qualified")
+        conversation=serialize_verified_native_tool_turn(
+            calls,originals,
+            original_provider_response_event_hash=accepted.hash,
+            permitted_function_names=frozenset({calls[0].function_name}),
+        )
+        if final_request["messages"][2:]!=list(conversation.messages):
+            raise NativeToolCallProtocolError("Native final tool messages do not match original accepted source")
+        original_call=calls[0]
+        c=runtime.config.tools
+        if (original_call.function_name not in c.enabled or c.allow_side_effect_tools
+                or (original_call.function_name=="calculator" and c.allow_stateful_tools)
+                or (original_call.function_name=="python_source_structure"
+                    and (not c.allow_stateful_tools or not c.read_roots))):
+            raise NativeToolCallProtocolError(
+                "Native tool source permission was revoked before historical projection"
+            )
+        registered=runtime.tools.get(original_call.function_name)
+        declared=first_request.get("tools")
+        if (type(registered) is not _ALLOWED[original_call.function_name]
+                or not isinstance(declared,list) or len(declared)!=1
+                or declared[0].get("type")!="function"
+                or not isinstance(declared[0].get("function"),dict)
+                or declared[0]["function"].get("name")!=original_call.function_name
+                or declared[0]["function"].get("parameters")!=registered.input_schema):
+            raise NativeToolCallProtocolError("Original native tool schema differs from current authorized registry")
+        try:
+            runtime.tools.prepare(
+                original_call.function_name,original_call.arguments,
+                runtime.config,state,
+                runtime_capabilities=runtime.tool_runtime_capabilities(session_id),
+                tool_call_id=original_call.provider_call_id,
+            )
+        except Exception as exc:
+            raise NativeToolCallProtocolError("Current native source permission denies projection") from exc
+        completion=completed.payload.get("completion")
+        if (not isinstance(completion,dict) or completion.get("finish_reason")!="stop" or
+                not isinstance(completion.get("text"),str) or
+                not 1<=len(completion["text"])<=8192):
+            raise NativeToolCallProtocolError("Native final original completion is not verified")
+        _require_native_cancel_authority(cancel_check)
+        result=Message(
+            role="assistant",content=completion["text"],created_at=utc_now_iso(),
+            metadata={
+                "source":"native_loopback_verified_final_answer",
+                "source_model_response_event_hash":completed.hash,
+                "source_tool_result_event_hash":tool_results[0].hash,
+                "source_original_provider_response_event_hash":accepted.hash,
+                "source_generated_authority":"untrusted_model_output",
+                "projection_recovered_after_original_final_commit":True,
+            },
+        )
+        runtime.history.record_event(state,"message_added",{"message":asdict(result)})
+        return result

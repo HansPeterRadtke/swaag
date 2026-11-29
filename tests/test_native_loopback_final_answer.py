@@ -67,6 +67,16 @@ def test_full_native_assistant_tool_final_answer_uses_real_HTTP_registered_calcu
         assert model_responses[-1].payload['native_final_request_event_hash']==model_requests[-1].hash
         assert model_responses[-1].payload['native_original_result_event_hash']==tool_results[0].hash
         assert model_responses[-1].payload['completion']['text']==result.final_assistant_text
+        projected=[e.payload['message'] for e in original if e.event_type=='message_added']
+        assert len(projected)==2
+        assert projected[0]['role']=='user'
+        assert projected[0]['content']=='Use the advertised registered tool once and return the verified source result.'
+        assert projected[1]['role']=='assistant'
+        assert projected[1]['content']==result.final_assistant_text
+        assert projected[1]['metadata']['source_model_response_event_hash']==model_responses[-1].hash
+        assert projected[1]['metadata']['source_tool_result_event_hash']==tool_results[0].hash
+        assert projected[1]['metadata']['source_generated_authority']=='untrusted_model_output'
+        assert [m.role for m in AgentRuntime(runtime.config).create_or_load_session(session.session_id).messages]==['user','assistant']
         assert model_requests[-1].payload['budget_report']['exact_native_input_tokens']==server.n_tokens
         assert model_requests[-1].payload['budget_report']['required_tokens']<=runtime.config.model.context_limit
         assert result.final_request_event_hash==model_requests[-1].hash
@@ -100,7 +110,9 @@ def test_full_native_scoped_AST_source_reader_final_answer_is_grounded_in_actual
         assert kinds.count('file_read_requested')==kinds.count('filesystem_read')==1
         assert kinds.count('tool_called')==kinds.count('tool_result')==1
         assert kinds.index('tool_result')<kinds.index('model_request_sent',kinds.index('tool_result'))
-        assert kinds[-1]=='model_response_received'
+        assert kinds[-1]=='message_added'
+        assert kinds.count('message_added')==2
+        assert kinds.index('model_response_received',kinds.index('tool_result'))<len(kinds)-1
 
 
 @pytest.mark.parametrize('mode', [
@@ -121,6 +133,8 @@ def test_post_tool_final_model_failure_never_replays_the_original_model_or_tool(
         assert kinds.count('tool_called')==kinds.count('tool_result')==1
         assert kinds.count('model_call_failed')==1
         assert kinds.count('model_retry_scheduled')==0
+        assert kinds.count('message_added')==1
+        assert [e.payload['message']['role'] for e in events if e.event_type=='message_added']==['user']
         failure=next(e for e in events if e.event_type=='model_call_failed').payload
         assert failure['automatic_retry_suppressed'] is True
         assert failure['provider_effect_uncertain'] is True
@@ -218,6 +232,8 @@ def test_exact_durable_tool_result_resumes_after_prior_pre_final_context_failure
         assert sum(e.event_type=='model_request_sent' for e in after)==2
         assert sum(e.event_type=='model_response_received' for e in after)==2
         assert sum(e.event_type=='tool_called' for e in after)==sum(e.event_type=='tool_result' for e in after)==1
+        assert [e.payload['message']['role'] for e in after if e.event_type=='message_added']==['user','assistant']
+        assert AgentRuntime(runtime.config).create_or_load_session(session.session_id).messages[-1].content==reply.final_assistant_text
         with pytest.raises(NativeToolCallProtocolError,match='original accepted model tool call|no prior final POST'):
             resume_verified_native_loopback_final_answer_once(
                 AgentRuntime(runtime.config),session_id=session.session_id,
@@ -473,3 +489,122 @@ def test_strict_sse_done_guard_cannot_be_requested_without_explicit_private_loop
                 require_sse_done=True,private_loopback_only=False,
             )
         assert server.http_completions==0
+
+
+def test_repair_fully_received_native_final_answer_projection_after_crash_without_any_model_or_tool_replay(make_config,tmp_path):
+    """Actual final SSE is durable, but assistant message projection crashes."""
+    from swaag.native_loopback_agent import repair_verified_native_final_message_projection_once
+    with local_native_provider() as (base,server):
+        runtime=_runtime(make_config,tmp_path,base)
+        session=runtime.create_or_load_session()
+        normal_record=runtime.history.record_event
+        def crash_at_assistant_projection(state,kind,payload,*args,**kwargs):
+            if kind=='message_added' and payload['message']['role']=='assistant':
+                raise OSError('simulated crash after final provider response committed')
+            return normal_record(state,kind,payload,*args,**kwargs)
+        runtime.history.record_event=crash_at_assistant_projection
+        with pytest.raises(OSError,match='simulated crash'):
+            _run(runtime,session.session_id)
+        assert server.http_completions==2
+        before=_all_history(runtime,session.session_id)
+        assert before[-1].event_type=='model_response_received'
+        assert before[-1].payload['native_final_stream_done'] is True
+        assert [e.payload['message']['role'] for e in before if e.event_type=='message_added']==['user']
+        last_hash=before[-1].hash
+
+        recovered=AgentRuntime(runtime.config)
+        projected=repair_verified_native_final_message_projection_once(
+            recovered,session_id=session.session_id,cancel_check=lambda:False,
+            native_projection_opt_in=True,
+        )
+        assert projected.role=='assistant'
+        assert projected.content=='The registered calculator returned 42.'
+        assert projected.metadata['source_model_response_event_hash']==last_hash
+        assert projected.metadata['projection_recovered_after_original_final_commit'] is True
+        assert server.http_completions==2
+        after=_all_history(recovered,session.session_id)
+        assert [e.hash for e in after[:-1]]==[e.hash for e in before]
+        assert after[-1].event_type=='message_added'
+        assert after[-1].payload['message']['content']==projected.content
+        assert [m.role for m in AgentRuntime(runtime.config).create_or_load_session(session.session_id).messages]==['user','assistant']
+        with pytest.raises(NativeToolCallProtocolError,match='Latest original source is not'):
+            repair_verified_native_final_message_projection_once(
+                AgentRuntime(runtime.config),session_id=session.session_id,
+                cancel_check=lambda:False,native_projection_opt_in=True,
+            )
+        assert server.http_completions==2
+        assert sum(e.event_type=='tool_called' for e in after)==1
+
+
+def test_repair_projection_rejects_new_user_command_or_missing_fresh_authority(make_config,tmp_path):
+    from swaag.native_loopback_agent import repair_verified_native_final_message_projection_once
+    with local_native_provider() as (base,server):
+        runtime=_runtime(make_config,tmp_path,base)
+        session=runtime.create_or_load_session()
+        regular=runtime.history.record_event
+        def fail_once_answer_is_ready(state,kind,payload,*args,**kwargs):
+            if kind=='message_added' and payload['message']['role']=='assistant':
+                raise OSError('temporary projection outage')
+            return regular(state,kind,payload,*args,**kwargs)
+        runtime.history.record_event=fail_once_answer_is_ready
+        with pytest.raises(OSError):
+            _run(runtime,session.session_id)
+        assert server.http_completions==2
+        other=AgentRuntime(runtime.config)
+        with pytest.raises(NativeToolCallProtocolError,match='Explicit native final source projection authority'):
+            repair_verified_native_final_message_projection_once(
+                other,session_id=session.session_id,cancel_check=lambda:False,
+            )
+        with pytest.raises(NativeToolCallProtocolError,match='canceled'):
+            repair_verified_native_final_message_projection_once(
+                other,session_id=session.session_id,cancel_check=lambda:True,
+                native_projection_opt_in=True,
+            )
+        state=other.create_or_load_session(session.session_id)
+        other._refresh_state_from_history(state)
+        other.history.record_event(state,'message_added',{
+            'message':{'role':'user','content':'Change topic, discard previous result.',
+                       'created_at':'2026-11-29T03:00:00+00:00','name':None,'metadata':{}},
+        })
+        with pytest.raises(NativeToolCallProtocolError,match='Latest original source is not'):
+            repair_verified_native_final_message_projection_once(
+                AgentRuntime(runtime.config),session_id=session.session_id,
+                cancel_check=lambda:False,native_projection_opt_in=True,
+            )
+        assert server.http_completions==2
+        messages=AgentRuntime(runtime.config).create_or_load_session(session.session_id).messages
+        assert [m.role for m in messages]==['user','user']
+
+
+def test_repair_projection_rejects_revoked_source_read_root_after_committed_final_response(make_config,tmp_path):
+    from swaag.native_loopback_agent import repair_verified_native_final_message_projection_once
+    source=tmp_path/'original_read_source.py'
+    source.write_text('def test_first(): pass\ndef test_second(): pass\n')
+    other=tmp_path/'another_root';other.mkdir()
+    with local_native_provider() as (base,server):
+        server.mode='python_source_structure'
+        server.source_path=str(source)
+        runtime=_runtime(make_config,tmp_path,base,tool='python_source_structure',stateful=True,roots=[tmp_path])
+        session=runtime.create_or_load_session()
+        regular=runtime.history.record_event
+        def crash_message_only(state,kind,payload,*args,**kwargs):
+            if kind=='message_added' and payload['message']['role']=='assistant':
+                raise OSError('original native final response committed but message projection failed')
+            return regular(state,kind,payload,*args,**kwargs)
+        runtime.history.record_event=crash_message_only
+        with pytest.raises(OSError):
+            _run(runtime,session.session_id,function_name='python_source_structure')
+        assert server.http_completions==2
+        events=_all_history(runtime,session.session_id)
+        assert events[-1].event_type=='model_response_received'
+        assert events[-1].payload['native_final_stream_done'] is True
+        assert sum(e.event_type=='filesystem_read' for e in events)==1
+        runtime.config.tools.read_roots=[other]
+        with pytest.raises(NativeToolCallProtocolError,match='Current native source permission denies projection|Latest original source is not'):
+            repair_verified_native_final_message_projection_once(
+                AgentRuntime(runtime.config),session_id=session.session_id,
+                cancel_check=lambda:False,native_projection_opt_in=True,
+            )
+        assert server.http_completions==2
+        assert len([e for e in _all_history(runtime,session.session_id) if e.event_type=='message_added'])==1
+        assert source.read_text()=='def test_first(): pass\ndef test_second(): pass\n'
