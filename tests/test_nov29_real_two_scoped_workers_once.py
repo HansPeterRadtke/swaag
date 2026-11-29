@@ -295,3 +295,102 @@ def test_original_stops_after_terminal_failed_first_worker_without_contacting_se
     assert not (folder/'result-b.json').exists()
     assert (folder/'.original_once_started.json').exists()
     assert summary['never_retry_original'] is True
+
+
+def test_terminal_natural_worker_with_wrong_json_is_not_source_accepted_or_followed_by_second_model(
+    frozen_source: Path, tmp_path: Path, monkeypatch,
+):
+    """A genuinely completed worker can still fail the owner's answer contract."""
+    from dataclasses import replace
+    from scripts.demos import nov29_real_two_scoped_workers_once as scenario
+    folder = tmp_path / 'first_worker_completed_but_source_answer_wrong'
+    manifest = prepare(frozen_source, folder)
+
+    class _WrongFinal(_FixedTwoStageToolClient):
+        def send_completion(self, payload, **kwargs):
+            response = super().send_completion(payload, **kwargs)
+            if self.calls != 2:
+                return response
+            action = json.loads(response.text)
+            action['assistant_message'] = 'Source inspected, but no strict JSON answer.'
+            rewritten = json.dumps(action)
+            return replace(response, text=rewritten, raw_response={'content': rewritten})
+
+    a = manifest['sources']['a']
+    b = manifest['sources']['b']
+    first = _WrongFinal(a['staged_source'], a['test_count'], a['first_test'])
+    second = _FixedTwoStageToolClient(b['staged_source'], b['test_count'], b['first_test'])
+    real_runtime = AgentRuntime
+
+    def private_runtime(config):
+        side = 'a' if str(config.tools.read_roots[0]).endswith('worker-scopes/a') else 'b'
+        return real_runtime(config, model_client=first if side == 'a' else second)
+
+    monkeypatch.setattr(scenario, 'AgentRuntime', private_runtime)
+    from swaag import native_broker_agent as broker
+    monkeypatch.setattr(broker, 'verify_shared_broker_admission', lambda *_a, **_k: None)
+    monkeypatch.setenv(scenario.ONE_USE, '1')
+    assert scenario.run_once(frozen_source, folder, 'rb_local_test_only_no_provider') == 3
+    original = json.loads((folder / 'result.json').read_text())
+    assert set(original['workers']) == {'a'}
+    worker = original['workers']['a']
+    assert worker['status'] == 'completed'  # SWAAG natural completion was genuine.
+    assert worker['source_gate']['accepted'] is False
+    assert worker['source_gate']['reason'] == 'worker_final_not_strict_JSON'
+    assert first.calls == 2 and second.calls == 0
+    assert worker['history_event_counts']['tool_called'] == 1
+    assert worker['history_event_counts']['tool_result'] == 1
+    assert not list((folder / 'sessions/b').rglob('complete_history.jsonl'))
+    assert not (folder / 'result-b.json').exists()
+    assert (folder / '.original_once_started.json').is_file()
+    assert original['never_retry_original'] is True
+
+
+def test_two_source_verified_local_workers_continue_only_after_source_gate_acceptance(
+    frozen_source: Path, tmp_path: Path, monkeypatch,
+):
+    """Two actual local WorkerManager tools and answers pass the same gate."""
+    from scripts.demos import nov29_real_two_scoped_workers_once as scenario
+    from scripts.demos.verify_nov29_real_two_scoped_workers_once import check
+    folder = tmp_path / 'two_original_worker_source_gates_accepted'
+    manifest = prepare(frozen_source, folder)
+    a, b = manifest['sources']['a'], manifest['sources']['b']
+    first = _FixedTwoStageToolClient(a['staged_source'], a['test_count'], a['first_test'])
+    second = _FixedTwoStageToolClient(b['staged_source'], b['test_count'], b['first_test'])
+    real_runtime = AgentRuntime
+
+    def private_runtime(config):
+        side = 'a' if str(config.tools.read_roots[0]).endswith('worker-scopes/a') else 'b'
+        return real_runtime(config, model_client=first if side == 'a' else second)
+
+    monkeypatch.setattr(scenario, 'AgentRuntime', private_runtime)
+    from swaag import native_broker_agent as broker
+    monkeypatch.setattr(broker, 'verify_shared_broker_admission', lambda *_a, **_k: None)
+    monkeypatch.setenv(scenario.ONE_USE, '1')
+    assert scenario.run_once(frozen_source, folder, 'rb_local_test_only_no_provider') == 0
+    original = json.loads((folder / 'result.json').read_text())
+    assert set(original['workers']) == {'a', 'b'}
+    assert all(v['status'] == 'completed' for v in original['workers'].values())
+    assert all(v['source_gate']['accepted'] is True for v in original['workers'].values())
+    assert first.calls == second.calls == 2
+    assert check(frozen_source, folder)['passed'] == 6
+
+
+def test_worker_objective_explains_outer_action_and_nonempty_inner_JSON_without_leaking_source_facts(
+    frozen_source: Path, tmp_path: Path,
+):
+    from scripts.demos.nov29_real_two_scoped_workers_once import _objective
+    folder = tmp_path / 'private_objective_shape_only'
+    manifest = prepare(frozen_source, folder)
+    for side in ('a', 'b'):
+        staged = Path(manifest['sources'][side]['staged_source'])
+        prompt = _objective(folder, side, staged.name)
+        assert str(staged) in prompt
+        assert 'SWAAG structured agent-action' in prompt
+        assert 'assistant_message' in prompt and 'NON-EMPTY string' in prompt
+        assert 'continue_loop=false' in prompt
+        assert '{"count":integer,"first_test":string}' in prompt
+        assert manifest['sources'][side]['first_test'] not in prompt
+        assert str(manifest['sources'][side]['test_count']) not in prompt.split('Target:')[0]
+    assert not (folder / '.original_once_started.json').exists()
+    assert not (folder / 'result.json').exists()

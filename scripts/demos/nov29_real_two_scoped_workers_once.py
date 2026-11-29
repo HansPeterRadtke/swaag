@@ -130,12 +130,17 @@ def _objective(evidence: Path, side: str, basename: str) -> str:
     return (
         'Inspect the exact supplied Python source using the permitted registered '
         'python_source_structure tool, not guessing or opening other files. '
-        f'Target: {file}. Return the final answer as ONLY a JSON object '
-        '{"count":integer,"first_test":string} where count is the number '
-        'of top-level test_* functions actually reported by the source AST '
-        'tool and first_test is the first top-level test_* function name. '
-        'No writes, execution, web or shell commands. Do not infer counts '
-        'from source names or this question; obtain the registered tool result.'
+        f'Target: {file}. Follow the outer SWAAG structured agent-action '
+        'schema in all model responses. When finishing, set the action '
+        'assistant_message field to a NON-EMPTY string containing ONLY '
+        'the JSON object {"count":integer,"first_test":string}. '
+        'Do not leave assistant_message empty in a terminal action; '
+        'set continue_loop=false only when that string contains the source '
+        'facts. The count is the number of top-level test_* functions '
+        'actually reported by the source AST tool, and first_test is the '
+        'first top-level test_* function name. No writes, code execution, '
+        'web or shell commands. Do not infer counts from the filename or '
+        'this question; obtain the actual registered tool result.'
     )
 
 
@@ -234,6 +239,64 @@ def load_config_paths(content: str, evidence: Path, side: str) -> list[str]:
     return [str(path)]
 
 
+
+def _source_gate_before_next_worker(result: dict, events: list, expected: dict) -> dict:
+    """Fail closed on observed task quality BEFORE authorizing another model worker.
+
+    A WorkerManager natural terminal state means the worker has stopped, not
+    that the answer satisfies the user's independent fixed Git source facts.
+    This is a read-only acceptance gate, never a second tool/model execution.
+    """
+    def refuse(reason: str) -> dict:
+        return {'accepted': False, 'reason': reason}
+
+    if result.get('status') != 'completed':
+        return refuse('worker_not_terminal_completed')
+    counts = Counter(e.event_type for e in events)
+    if (counts['model_request_sent'] < 1 or
+            counts['model_request_sent'] != counts['model_response_received'] or
+            counts['model_call_failed'] or counts['tool_error']):
+        return refuse('incomplete_or_uncertain_original_model_or_tool_effect')
+    calls = [e for e in events if e.event_type == 'tool_called']
+    tools = [e for e in events if e.event_type == 'tool_result']
+    if len(calls) != 1 or len(tools) != 1:
+        return refuse('required_single_registered_source_tool_missing')
+    call, returned = calls[0].payload, tools[0].payload
+    expected_path = str(expected['staged_source'])
+    if (call.get('tool_name') != 'python_source_structure' or
+            not isinstance(call.get('tool_input'), dict) or
+            call['tool_input'].get('path') != expected_path or
+            returned.get('tool_name') != 'python_source_structure' or
+            returned.get('call_id') != call.get('call_id')):
+        return refuse('tool_permission_or_call_result_identity_mismatch')
+    output = returned.get('output')
+    if not isinstance(output, dict):
+        return refuse('source_tool_output_not_structured')
+    names = [f.get('name') for f in output.get('top_level_functions', [])
+             if isinstance(f, dict) and str(f.get('name', '')).startswith('test_')]
+    if (output.get('path') != expected_path or
+            output.get('source_sha256') != expected['source_sha256'] or
+            output.get('counts', {}).get('top_level_test_functions') != expected['test_count'] or
+            not names or names[0] != expected['first_test']):
+        return refuse('actual_registered_AST_source_differs_from_Git_oracle')
+    for event in events:
+        if event.event_type in ('file_read_requested', 'filesystem_read') and (
+                event.payload.get('path') != expected_path):
+            return refuse('actual_file_read_outside_exact_worker_source')
+    if counts['file_read_requested'] != 1 or counts['filesystem_read'] != 1:
+        return refuse('actual_file_read_evidence_incomplete')
+    try:
+        answer = json.loads(result.get('result', ''))
+    except (ValueError, TypeError):
+        return refuse('worker_final_not_strict_JSON')
+    if (not isinstance(answer, dict) or set(answer) != {'count', 'first_test'} or
+            type(answer.get('count')) is not int or
+            answer['count'] != expected['test_count'] or
+            answer.get('first_test') != expected['first_test']):
+        return refuse('worker_final_not_exact_independent_source_facts')
+    return {'accepted': True, 'reason': 'actual_source_tool_and_final_match_Git_oracle'}
+
+
 def run_once(repo: Path, evidence: Path, lease: str) -> int:
     if os.environ.get(ONE_USE) != '1':
         raise ValueError('Explicit new original model-driving opt-in absent')
@@ -286,13 +349,18 @@ def run_once(repo: Path, evidence: Path, lease: str) -> int:
             result['history_event_counts']=dict(Counter(e.event_type for e in events))
             result['last_history_hash']=events[-1].hash if events else None
             result['history_event_count']=len(events)
+            result['source_gate'] = _source_gate_before_next_worker(
+                result, events, manifest['sources'][side]
+            )
             _record_new(evidence / ('result-'+side+'.json'),result)
         results[side]=result
         print('ORIGINAL_REAL_WORKER_RESULT',side,{
             'status':result.get('status'),'duration':result['elapsed_seconds'],
             'model_requests':result['history_event_counts'].get('model_request_sent',0),
-            'actual_tool_calls':result['history_event_counts'].get('tool_called',0)},flush=True)
-        if result.get('status')!='completed':
+            'actual_tool_calls':result['history_event_counts'].get('tool_called',0),
+            'source_acceptance':result['source_gate']['accepted'],
+            'source_reason':result['source_gate']['reason']},flush=True)
+        if result.get('status')!='completed' or result['source_gate']['accepted'] is not True:
             # A worker may have reached a *terminal failed* state after an
             # uncertain model POST; a bounded exception is not its only
             # failure form. Preserve the original and do not launch the next
@@ -302,7 +370,10 @@ def run_once(repo: Path, evidence: Path, lease: str) -> int:
     _record_new(evidence / 'result.json',{'schema':FORMAT,'first_original_started':True,
       'run_elapsed_seconds':round(time.monotonic()-started,3), 'workers':results,
       'never_retry_original':True,'model_roles_native_function_items_unverified':True})
-    return 0 if len(results)==2 and all(v['status']=='completed' for v in results.values()) else 3
+    return 0 if len(results)==2 and all(
+        v['status']=='completed' and v['source_gate']['accepted'] is True
+        for v in results.values()
+    ) else 3
 
 
 def main() -> int:

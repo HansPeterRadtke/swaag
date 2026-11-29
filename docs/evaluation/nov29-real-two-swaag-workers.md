@@ -73,3 +73,54 @@ on the source task is one bounded example, not a statistical estimate of
 long-term autonomous worker reliability. An actual provider-native
 function-item check would be a separate trial. No existing E/F original or
 previous unknown provider action may be replayed by this runner.
+
+## Observed genuine Qwen original J and strict acceptance correction
+
+**J was a real, unsuccessful source-frozen two-worker task, not an accepted
+multi-worker result.** Its initial source revision was
+`11bde066e730a160a2f8ad86f05a0f9600a1b4b9`, with one independently
+addressed read-only `WorkerManager` worker assigned to each distinct source.
+The real resident Qwen3-Coder model issued **seven structured-action model
+requests per worker** and executed exactly **one registered AST source-read
+tool per worker**, with correct SHA-verified Git source identities and
+separate canonical history chains. The two worker durations were **130.499**
+and **135.8 seconds**. Each generated **six rejected terminal actions**
+whose terminal `assistant_message` was empty. The controller eventually
+reported natural `completed` for each worker, but neither final text was the
+strict JSON answer required by the original task. The independent source
+verifier rejected the original with `Worker final answer was not strict JSON`.
+The original one-use model/tool effects are consumed and may **never** be
+replayed or retrospectively counted as successful.
+
+J exposed a benchmark-controller acceptance gap, not a proof that the model
+failed to access source: the source tool calls **were real and correctly
+scoped**. The original runner stopped the second worker when the first was
+terminal `failed`, but not when the first was natural `completed` with a
+malformed answer. The corrected driver now performs a **read-only source
+quality gate before starting the next worker**: it requires one actual
+registered AST tool, correct source path and Git hash, actual file-read
+receipts, complete matched model request/responses and a final
+`assistant_message` that parses into exactly the requested JSON object and
+matches the independent original Git fact oracle. Natural `completed` is
+preserved as the worker's actual mechanical status, but it no longer implies
+source-task acceptance. If the gate refuses, no further worker is launched.
+The reason is recorded as a bounded, non-secret code alongside the original
+worker receipt, without editing its source history or replaying its model.
+
+The next distinct original has revised *task instructions* to clarify the
+model's existing nested response protocol. The model must still produce the
+outer SWAAG structured agent action; its terminal `assistant_message`
+**must be a non-empty string containing only the requested JSON object**.
+This change is a testable prompt correction, not an assertion that a new
+original will pass. The source-bound tests exercise both a real local
+`WorkerManager` that completed with a malformed answer (and **must** stop
+before the second provider), and two distinct real local WorkerManager
+sessions with registered AST calls and correct results (both pass the source
+gate). Neither deterministic test is a substitute for a fresh real model
+original with a new broker lease and protected one-use source.
+
+The worker experiment uses SWAAG's **structured agent-action contract and
+registered tool execution**, not a demonstration of arbitrary provider-native
+function IDs or a model independently selecting a parent/child delegation
+plan. Those native serialization capabilities and their limitations are
+reported separately in the previous E/F source-bound demonstrations.
