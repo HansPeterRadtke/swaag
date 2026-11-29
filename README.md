@@ -165,7 +165,9 @@ against each original registered tool result before allowing a final POST.
 Before any two-file batch execution it now checks BOTH requested physical
 files for existence, workspace authority, size and distinct filesystem
 identity, avoiding predictable partial reads; separately verifies the exact
-native token budget before each model POST.
+native token budget before each model POST. Rejected batch preflights now
+leave a durable source-linked denial, distinct from model or execution errors,
+and are explicitly non-replayable in the read-only recovery status.
 For a completed native batch with an as-yet unsent final model request, the
 read-only CLI `swaag history native-batch-resume-status <session>` checks source
 eligibility; it neither admits nor sends any model request.

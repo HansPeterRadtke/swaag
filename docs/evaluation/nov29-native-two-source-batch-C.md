@@ -342,3 +342,28 @@ Never retry any possible provider POST or previously refused original,
 including A/B/C/D. Missing permission, denied resource admission, model
 inference failure, incomplete tool execution and unverified final answer
 remain distinct source states; none is a successful completed real task.
+
+## Durable model-versus-tool preflight refusal classification
+
+A valid original model response may contain exactly two permitted, ordered
+native source functions, yet current source permissions can still refuse a
+file before execution. The controller now records an explicit
+`tool_preflight_denied` event after the accepted provider response and before
+any `tool_called`. Its source links identify the original model request and
+response hashes, while a bounded denial code distinguishes invalid tool
+scope/schema, missing/escaping/oversized files, or two paths pointing to the
+same physical file. It records zero attempted tools and an explicit
+no-automatic-retry flag. It never embeds raw source paths, original model
+arguments, or provider-issued call IDs in the refusal event.
+
+This is **not** misclassified as a failed model request or an executed tool
+error. The durable session's independent failure metrics distinguish the
+preflight refusal, and a fresh runtime's read-only
+`history native-batch-resume-status <session>` reports the bounded denial
+code, the original non-replayability, and that a new independently authorized
+source task would be required. It cannot authorize recovery of an already
+sent original model response or execute either tool. Five local streamed
+first-party function-call cases verify the event's hash links, zero actual
+tool calls, recovered failure metrics, refusal reason and unchanged original
+history after inspection. A separate model request remains necessary for any
+future genuinely new source task, with its own broker/exchange admission.

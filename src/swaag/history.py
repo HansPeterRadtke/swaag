@@ -2287,8 +2287,10 @@ class HistoryStore:
                 metrics.successful_turns += 1
             else:
                 metrics.failed_turns += 1
-        if event.event_type in {"tool_error", "error"}:
-            key = str(payload.get("error_type") or event.event_type)
+        if event.event_type in {"tool_error", "error", "tool_preflight_denied"}:
+            key = ("native_batch_preflight:" + str(payload.get("denial_code", "unknown"))
+                   if event.event_type == "tool_preflight_denied"
+                   else str(payload.get("error_type") or event.event_type))
             metrics.failure_counts[key] = metrics.failure_counts.get(key, 0) + 1
 
 

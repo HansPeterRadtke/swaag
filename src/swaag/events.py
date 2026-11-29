@@ -177,6 +177,7 @@ ALLOWED_EVENT_TYPES = frozenset(
         "tool_called",
         "tool_result",
         "tool_error",
+        "tool_preflight_denied",
         "tool_effect_verified",
         "tool_effect_verification_failed",
         "environment_initialized",
@@ -796,6 +797,12 @@ REQUIRED_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
     "output_unit_generated": frozenset({"unit", "overflowed", "text"}),
     "tool_result": frozenset({"tool_name", "raw_input", "validated_input", "output"}),
     "tool_error": frozenset({"tool_name", "tool_input", "error", "error_type"}),
+    # A native tool batch may be refused after an accepted model response
+    # but BEFORE any actual registered tool invocation. This is not a model
+    # failure, tool execution failure, or permission to replay that response.
+    "tool_preflight_denied": frozenset({"tool_name", "denial_code", "source_model_response_event_hash",
+                                          "source_model_request_event_hash", "native_tool_call_count",
+                                          "registered_tool_attempts", "automatic_retry_suppressed"}),
     "tool_effect_verified": frozenset({"tool_name", "evidence"}),
     "tool_effect_verification_failed": frozenset({"tool_name", "evidence"}),
     "environment_initialized": frozenset({"workspace_root", "cwd", "shell_env_overrides", "shell_unset_vars"}),

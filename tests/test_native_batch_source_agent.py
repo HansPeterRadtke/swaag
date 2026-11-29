@@ -687,6 +687,45 @@ def test_native_batch_preflights_both_existing_permitted_source_files_before_fir
         assert sum(e.event_type=='tool_result' for e in events)==0
         assert sum(e.event_type=='filesystem_read' for e in events)==0
         assert sum(e.event_type=='turn_finished' for e in events)==0
+        denied=[e for e in events if e.event_type=='tool_preflight_denied']
+        assert len(denied)==1
+        refusal=denied[0].payload
+        assert events[-1].hash==denied[0].hash
+        assert refusal['registered_tool_attempts']==0
+        assert refusal['native_tool_call_count']==2
+        assert refusal['automatic_retry_suppressed'] is True
+        assert refusal['source_model_response_event_hash']==next(
+            e.hash for e in events if e.event_type=='model_response_received')
+        assert 'path' not in json.dumps(refusal).lower()
+        if issue in ('same_file_symlink','same_file_hardlink'):
+            assert refusal['denial_code']=='source_same_physical_file_or_changed'
+        else:
+            assert refusal['denial_code']=='source_missing_escaping_or_oversized'
+        restored=runtime.history.rebuild_from_history(session)
+        assert restored.metrics.failure_counts[
+            'native_batch_preflight:'+refusal['denial_code']]==1
+        from swaag.runtime import AgentRuntime
+        from swaag.native_recovery_status import inspect_native_batch_final_resume_source
+        reopened=AgentRuntime(runtime.config)
+        before_hashes=[e.hash for e in reopened.history.read_history(session)]
+        status=inspect_native_batch_final_resume_source(reopened,session)
+        assert status['status']=='not_eligible'
+        assert status['reason']=='native_batch_source_preflight_denied'
+        assert status['denial_code']==refusal['denial_code']
+        assert status['original_model_request_not_replayable'] is True
+        assert status['new_source_task_required'] is True
+        assert status['registered_tool_result_count']==0
+        assert status['model_request_count']==1
+        assert status['performs_model_requests'] is False
+        assert status['executes_tools'] is False
+        assert [e.hash for e in reopened.history.read_history(session)]==before_hashes
+        with pytest.raises(NativeToolCallProtocolError):
+            execute_brokered_native_two_source_batch_once(
+                runtime,session_id=session,
+                user_request=provider.requests[0]['messages'][1]['content'],
+                first_source_path=first,second_source_path=second,
+                lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                cancel_check=lambda:False,explicit_native_batch_opt_in=True)
         assert len(provider.requests)==1
 
 

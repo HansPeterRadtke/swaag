@@ -472,6 +472,24 @@ def execute_verified_native_two_source_batch_once(
                 or user[0].payload['message'].get('metadata',{}).get('source')!='native_broker_original_user'
                 or any(path not in req['messages'][1]['content'] for path in expected_paths)):
             raise NativeToolCallProtocolError('Original batch model catalog/user path authority not verified')
+        # The original response has already been durably accepted by the
+        # controller. If preflight refuses either source, record a separate,
+        # read-only denial without a tool_called or tool_error: the provider
+        # selected tools, but neither was actually executed. Never replay its
+        # already-sent model request. Do not record raw paths/arguments here.
+        def refuse_batch_preflight(code: str, cause: Exception | None = None) -> None:
+            runtime.history.record_event(state, 'tool_preflight_denied', {
+                'tool_name':'python_source_structure',
+                'denial_code':code,
+                'source_model_response_event_hash':received.hash,
+                'source_model_request_event_hash':requests[0].hash,
+                'native_tool_call_count':len(calls),
+                'registered_tool_attempts':0,
+                'automatic_retry_suppressed':True,
+            })
+            raise NativeToolCallProtocolError(
+                'Native source batch preflight denied before any registered tool; no retry'
+            ) from cause
         # Validate BOTH invocations and current tool permissions before
         # starting the first one. A malformed/unpermitted second source must
         # never cause the earlier source to be executed speculatively.
@@ -489,12 +507,12 @@ def execute_verified_native_two_source_batch_once(
                     tool_call_id=call.provider_call_id,
                 )
             except Exception as exc:
-                raise NativeToolCallProtocolError('Original native batch source authority denied') from exc
+                refuse_batch_preflight('registered_tool_scope_or_arguments',exc)
             if (type(actual) is not PythonSourceStructureTool
                     or actual.kind!='stateful'
                     or actual.effective_kind(invocation.validated_input)!='stateful'
                     or declared[0]['function'].get('parameters')!=actual.input_schema):
-                raise NativeToolCallProtocolError('Batch native source tool schema or permission not equal')
+                refuse_batch_preflight('registered_tool_schema_or_kind')
             # Source-schema validation alone does not check whether the path
             # actually exists inside the permitted workspace or meets the
             # registered source tool's two-megabyte limit. Resolve BOTH
@@ -513,9 +531,7 @@ def execute_verified_native_two_source_batch_once(
                     raise ValueError('Source size outside exact registered AST bound')
                 resolved_sources.append(selected)
             except (OSError,RuntimeError,ValueError,TypeError) as exc:
-                raise NativeToolCallProtocolError(
-                    'Native batch source preflight refused a missing, escaping or oversized file'
-                ) from exc
+                refuse_batch_preflight('source_missing_escaping_or_oversized',exc)
             prepared.append((call,actual,context,invocation))
         # Two different user-supplied path strings are not necessarily two
         # different files. Reject resolved symlink aliases and hard links to
@@ -527,9 +543,7 @@ def execute_verified_native_two_source_batch_once(
                     or resolved_sources[0].samefile(resolved_sources[1])):
                 raise ValueError('Two requested source paths resolve to the same file')
         except (OSError,ValueError) as exc:
-            raise NativeToolCallProtocolError(
-                'Native batch requires two existing physically distinct source files'
-            ) from exc
+            refuse_batch_preflight('source_same_physical_file_or_changed',exc)
         for call,tool,context,invocation in prepared:
             _verified_cancelled(cancel_check)
             invoked=runtime.history.record_event(state,'tool_called',{

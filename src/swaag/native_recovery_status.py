@@ -170,6 +170,35 @@ def inspect_native_batch_final_resume_source(runtime,session_id:str)->dict:
         result['model_request_count']=counts['model_request_sent']
         result['model_response_count']=counts['model_response_received']
         result['registered_tool_result_count']=counts['tool_result']
+        # A source-preflight denial is an accepted original provider-native
+        # function selection with ZERO actual registered tool invocations.
+        # Classify the durable refusal separately from a failed model or a
+        # completed tool result, without emitting raw source paths or call
+        # IDs. It is never resumable or replayable under a fresh lease.
+        if (counts['tool_preflight_denied']==1 and
+                events[-1].event_type=='tool_preflight_denied'
+                and counts['model_request_sent']==counts['model_response_received']==1
+                and not counts['tool_called'] and not counts['tool_result']
+                and not counts['model_call_failed'] and not counts['tool_error']):
+            denied=events[-1].payload
+            first_request=next(e for e in events if e.event_type=='model_request_sent')
+            response=next(e for e in events if e.event_type=='model_response_received')
+            if (denied.get('source_model_response_event_hash')==response.hash
+                    and denied.get('source_model_request_event_hash')==first_request.hash
+                    and denied.get('registered_tool_attempts')==0
+                    and denied.get('native_tool_call_count')==2
+                    and denied.get('automatic_retry_suppressed') is True
+                    and denied.get('denial_code') in {
+                        'registered_tool_scope_or_arguments','registered_tool_schema_or_kind',
+                        'source_missing_escaping_or_oversized',
+                        'source_same_physical_file_or_changed'}):
+                result.update({'status':'not_eligible',
+                               'reason':'native_batch_source_preflight_denied',
+                               'denial_code':denied['denial_code'],
+                               'original_model_request_not_replayable':True,
+                               'new_source_task_required':True,
+                               'requires_new_active_broker_and_project_exchange_admission':False})
+                return result
         if (counts['model_request_sent']!=1 or counts['model_response_received']!=1
                 or counts['tool_called']!=2 or counts['tool_result']!=2
                 or counts['model_call_failed'] or counts['tool_error']
