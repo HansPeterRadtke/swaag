@@ -528,3 +528,118 @@ def test_native_batch_readonly_CLI_from_fresh_process_never_sends_model_or_repla
         assert completed['source_eligible'] is False
         assert completed['model_request_count']==2
         assert len(server.requests)==2
+
+
+@pytest.mark.parametrize('tamper_kind',['false_file_text','wrong_permissioned_read_path'])
+def test_rehashed_original_batch_read_event_cannot_authorize_fresh_final_model_post(
+    make_config,tmp_path,monkeypatch,tamper_kind,
+):
+    """Hash-valid local forged event chains cannot forge a real source read.
+
+    The prior original remains unchanged; the fake original source is only
+    supplied in a separate read-only runtime and never submitted to Qwen.
+    """
+    from copy import deepcopy
+    from swaag.events import compute_event_hash,verify_event_integrity
+    from swaag.runtime import AgentRuntime
+    for error,server,rt,sid,first,second in run(
+        make_config,tmp_path,monkeypatch,cancel_after_two=True,
+    ):
+        assert isinstance(error,NativeToolCallProtocolError)
+        pristine=_all_history(rt,sid)
+        assert pristine[-1].event_type=='tool_result' and len(server.requests)==1
+        fake=deepcopy(pristine)
+        reads=[e for e in fake if e.event_type=='filesystem_read']
+        assert len(reads)==2
+        if tamper_kind=='false_file_text':
+            old_text=reads[0].payload['text']
+            assert 'def test_' in old_text
+            reads[0].payload['text']='# forged source read\n'+old_text
+            reads[0].payload['size_chars']=len(reads[0].payload['text'])
+        elif tamper_kind=='wrong_permissioned_read_path':
+            reads[1].payload['path']=first
+        original_to_new={}
+        previous=None
+        def remap_refs(value):
+            if isinstance(value,str):return original_to_new.get(value,value)
+            if isinstance(value,dict):return {k:remap_refs(v) for k,v in value.items()}
+            if isinstance(value,list):return [remap_refs(v) for v in value]
+            return value
+        for event in fake:
+            before=event.hash
+            event.prev_hash=previous
+            event.payload=remap_refs(event.payload)
+            event.metadata=remap_refs(event.metadata)
+            event.hash=compute_event_hash(event)
+            original_to_new[before]=event.hash
+            verify_event_integrity(event,previous)
+            previous=event.hash
+        fresh=AgentRuntime(rt.config)
+        monkeypatch.setattr(fresh.history,'read_history',lambda session:fake)
+        with pytest.raises(NativeToolCallProtocolError,
+                           match='permissioned file-read bytes or order'):
+            resume_brokered_native_two_source_batch_final_only(
+                fresh,session_id=sid,first_source_path=first,
+                second_source_path=second,
+                lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                cancel_check=lambda:False,
+                explicit_native_batch_final_resume_opt_in=True,
+                max_final_tokens=256,
+            )
+        assert len(server.requests)==1
+        assert [e.hash for e in _all_history(rt,sid)]==[e.hash for e in pristine]
+
+
+@pytest.mark.parametrize('source_lie',['fabricated_test_count','fabricated_first_test_name'])
+def test_rehashed_native_batch_tool_AST_facts_cannot_authorize_final_after_original_read(
+    make_config,tmp_path,monkeypatch,source_lie,
+):
+    """Even a perfectly chained local journal must match the read text AST.
+
+    Source bytes are genuine, but the stored registered tool output is
+    deliberately falsified in a COPY of the original history. This has no
+    model/tool effect and never edits or retries the real original.
+    """
+    from copy import deepcopy
+    from swaag.events import compute_event_hash,verify_event_integrity
+    from swaag.runtime import AgentRuntime
+    for error,server,rt,sid,first,second in run(
+        make_config,tmp_path,monkeypatch,cancel_after_two=True,
+    ):
+        assert isinstance(error,NativeToolCallProtocolError)
+        original=_all_history(rt,sid)
+        assert original[-1].event_type=='tool_result' and len(server.requests)==1
+        fake=deepcopy(original)
+        victim=next(e for e in fake if e.event_type=='tool_result')
+        if source_lie=='fabricated_test_count':
+            victim.payload['output']['counts']['top_level_test_functions']+=1
+        else:
+            victim.payload['output']['top_level_functions'][0]['name']='test_fabricated_source_function'
+        mapping={};previous=None
+        def remap(value):
+            if isinstance(value,str):return mapping.get(value,value)
+            if isinstance(value,dict):return {k:remap(v) for k,v in value.items()}
+            if isinstance(value,list):return [remap(v) for v in value]
+            return value
+        for e in fake:
+            original_hash=e.hash
+            e.prev_hash=previous
+            e.payload=remap(e.payload)
+            e.metadata=remap(e.metadata)
+            e.hash=compute_event_hash(e)
+            mapping[original_hash]=e.hash
+            verify_event_integrity(e,previous)
+            previous=e.hash
+        resumed=AgentRuntime(rt.config)
+        monkeypatch.setattr(resumed.history,'read_history',lambda session:fake)
+        with pytest.raises(NativeToolCallProtocolError,
+                           match='AST facts do not match permissioned source text'):
+            resume_brokered_native_two_source_batch_final_only(
+                resumed,session_id=sid,first_source_path=first,
+                second_source_path=second,lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                cancel_check=lambda:False,
+                explicit_native_batch_final_resume_opt_in=True,
+                max_final_tokens=256,
+            )
+        assert len(server.requests)==1
+        assert [e.hash for e in _all_history(rt,sid)]==[e.hash for e in original]

@@ -80,3 +80,25 @@ resident Qwen task success. A real run is a separate acceptance milestone.
 
 The public SWAAG production JSON-action controller and Voice Assistant are
 unchanged. No raw private model source output or user recording is committed.
+
+## November 29 current original D admission result
+
+The prepared original D was frozen at clean source revision
+`4dbb32de49aabffe9587fb126b2f6703cb5f4e5c` under a new private Thor
+receipt. Its independent original Git AST oracle found seven top-level test
+functions in the first source and eight in the second, for a combined
+fifteen. The actual resident Qwen model accepted the model-free native
+function-batch and final-chat prompt templates at 686 and 1,200 tokens,
+respectively. These checks sent **zero** model-generation requests.
+
+A separately granted Raspi owner resource lease and matching shared-model
+consumer claim were registered, but the final direct resident inference
+slot check observed the single slot occupied. The owner-original attempt
+was refused **before any model POST**, one-use start marker, session journal
+or registered tool effect. The unused lease was released, the temporary
+service dependency was cleared and the frozen original was **not retried**.
+The original source, exact model-free checks and private no-send receipt are
+preserved under the current enrolled project receipt. This is a resource
+admission limitation, not an accepted real two-tool task or a model reasoning
+failure. A further authorized, independently distinct task is required for
+real acceptance; the refused original cannot be replayed.

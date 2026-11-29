@@ -10,6 +10,7 @@ closed without replay, account actions, writes, or new model services.
 from __future__ import annotations
 
 from collections import Counter
+import ast
 from collections.abc import Callable
 from dataclasses import asdict,dataclass
 from hashlib import sha256
@@ -108,14 +109,77 @@ def _source_verified_two_batch(runtime,session_id:str,expected_paths:tuple[str,s
         permitted_function_names=frozenset({'python_source_structure'}),
     )
     tool_results=[e for e in originals if e.event_type=='tool_result']
+    invoked=[e for e in originals if e.event_type=='tool_called']
+    requested=[e for e in originals if e.event_type=='file_read_requested']
+    read=[e for e in originals if e.event_type=='filesystem_read']
+    if (len(tool_results)!=2 or len(invoked)!=2 or
+            len(requested)!=2 or len(read)!=2):
+        raise NativeToolCallProtocolError(
+            'Exactly two permissioned original native file read events are required'
+        )
     for i,path in enumerate(expected_paths):
         source=tool_results[i].payload.get('output')
-        if (not isinstance(source,dict) or source.get('path')!=path
-                or not isinstance(source.get('source_sha256'),str)
-                or len(source['source_sha256'])!=64
-                or source.get('counts',{}).get('top_level_test_functions',0)<1
+        source_read=read[i].payload
+        source_request=requested[i].payload
+        content=source_read.get('text')
+        # A recomputed event hash chain is insufficient provenance if its
+        # file-read contents no longer agree with the actual registered tool
+        # result. Reconstruct the read content and its exact temporal chain
+        # BEFORE authorizing any further provider POST in a recovered session.
+        if (not isinstance(content,str) or
+                len(content.encode('utf-8'))>PythonSourceStructureTool.MAX_SOURCE_BYTES
+                or not isinstance(source,dict) or source.get('path')!=path
+                or source_request.get('path')!=path
+                or source_request.get('reason')!='python_source_structure'
+                or source_read.get('path')!=path
+                or not isinstance(source_read.get('relative_path'),str)
+                or source.get('relative_path')!=source_read.get('relative_path')
+                or type(source_read.get('size_chars')) is not int
+                or type(source.get('source_size_chars')) is not int
+                or source_read['size_chars']!=len(content)
+                or source['source_size_chars']!=len(content)
+                or source.get('source_sha256')!=sha256(content.encode('utf-8')).hexdigest()
+                or not isinstance(source.get('counts'),dict)
+                or type(source['counts'].get('top_level_test_functions')) is not int
+                or not 1<=source['counts']['top_level_test_functions']<=PythonSourceStructureTool.MAX_DECLARATIONS
+                or not invoked[i].sequence < requested[i].sequence < read[i].sequence < tool_results[i].sequence
+                or invoked[i].payload.get('provider_call_id')!=calls[i].provider_call_id
+                or tool_results[i].payload.get('provider_call_id')!=calls[i].provider_call_id
+                or tool_results[i].payload.get('provider_tool_called_event_hash')!=invoked[i].hash
                 or conversation.source_references[i]['source_tool_result_hash']!=tool_results[i].hash):
-            raise NativeToolCallProtocolError('Original AST source result path or immutable hash changed')
+            raise NativeToolCallProtocolError(
+                'Original AST source result differs from permissioned file-read bytes or order'
+            )
+        # A locally reconstructed hash chain could also carry a plausible
+        # SHA-matching read and a fabricated AST result. Re-parse the exact
+        # stored permissioned read text before allowing any next model POST;
+        # compare declared functions, classes, line positions and all counts
+        # against the original registered tool output, not model assertions.
+        try:
+            parsed_ast=ast.parse(content,filename=source_read['relative_path'])
+        except (SyntaxError,ValueError,TypeError,MemoryError) as exc:
+            raise NativeToolCallProtocolError(
+                'Original permissioned native AST source could not be verified'
+            ) from exc
+        declared_functions=[
+            {'name':node.name,'line':node.lineno,'async':isinstance(node,ast.AsyncFunctionDef)}
+            for node in parsed_ast.body if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef))
+        ]
+        declared_classes=[
+            {'name':node.name,'line':node.lineno}
+            for node in parsed_ast.body if isinstance(node,ast.ClassDef)
+        ]
+        if (len(declared_functions)+len(declared_classes)>PythonSourceStructureTool.MAX_DECLARATIONS
+                or source.get('top_level_functions')!=declared_functions
+                or source.get('top_level_classes')!=declared_classes
+                or source['counts']!={
+                    'top_level_functions':len(declared_functions),
+                    'top_level_test_functions':sum(f['name'].startswith('test_') for f in declared_functions),
+                    'top_level_classes':len(declared_classes),
+                }):
+            raise NativeToolCallProtocolError(
+                'Original native AST facts do not match permissioned source text'
+            )
     return conversation
 
 

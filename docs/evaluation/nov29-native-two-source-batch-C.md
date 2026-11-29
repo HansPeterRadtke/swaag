@@ -223,3 +223,27 @@ under fresh explicit simulated model authority, then re-open the CLI and
 verify it rejects the already-sent final. They also test tampered and unknown
 provider source. These are local bounded tests, not evidence of a successful
 resident-Qwen batch run or actual recovery from an uncertain POST.
+
+## Stronger core recovery from recorded permissioned source reads
+
+The core source verifier now independently reconstructs each of the two
+original `file_read_requested` and `filesystem_read` pairs when the session
+is resumed or a final response is about to be sent. It requires the precise
+path, source read reason, corresponding registered provider call ID, event
+order, bounded source length, exact UTF-eight text digest, and reported
+character count to match each recorded tool result. It then **reparses the
+recorded source text as Python AST** and compares every original top-level
+function and class name, declaration line, asynchronous-function flag and
+all reported counts against the registered tool output. It does not run the
+source or acquire permission to write a file.
+
+The source-only negative tests deliberately altered either the recorded
+file-read contents or the reported AST declaration count/name in a *copy*
+of a valid local journal. They reconstructed the whole event hash chain and
+updated dependent event references, rather than simply causing a trivial
+hash mismatch. The core controller still refused an unsent final model
+request. In each case the original actual journal and fake provider request
+count were unchanged. This strengthens native tool-result authenticity in
+its bounded recorded read scope; a user with arbitrary access to rewrite
+both the original source files and all trusted local records still requires
+separate Git-based original verification for provenance.

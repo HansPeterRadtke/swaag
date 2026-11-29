@@ -159,6 +159,9 @@ controller preserves both original provider IDs and verifies the two real
 read results before a final answer; it never replays a denied old request.
 Independent original Git/tool/JSON and actual permissioned file-read text
 verification remains necessary before any claim of real Qwen batch acceptance.
+On native batch recovery, SWAAG also reparses the two bounded original
+permissioned file-read texts and cross-checks AST counts and declarations
+against each original registered tool result before allowing a final POST.
 For a completed native batch with an as-yet unsent final model request, the
 read-only CLI `swaag history native-batch-resume-status <session>` checks source
 eligibility; it neither admits nor sends any model request.
