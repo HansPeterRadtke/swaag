@@ -22,6 +22,21 @@ actions. The real-model controller remains the existing JSON-schema action
 path; provider-native `assistant.tool_calls` are **not** demonstrated by this
 challenge. Actual live Qwen-native function-calling is a separate gap.
 
+Host portability correction: the original November 28 runner read the broker
+through `/data/bin/resource-broker status`, which works on a host with the
+appropriate wrapper but is unimplemented on Thor. A selected call on Thor
+failed before `.one_use_started.json` was written or any model HTTP send. That
+failed original preflight is retained in the private receipt and is not a
+model failure. The runner now supports an **explicit, preselected**
+`SWAAG_CORE_BROKER_STATUS_SOURCE=raspi-ssh` which calls the existing trusted
+`ssh` alias `raspi` in batch mode with strict known-host checking and obtains
+the authoritative live `resource-broker status` over the authenticated
+control plane. Its default remains `local`; it never automatically falls back
+from a failed command, timeout, invalid broker JSON, denied lease, mismatched
+owner or expiry. A second attempt must start with separately frozen source
+and evidence, not overwrite the failed preflight. Source tests cover these
+fail-closed cases. This transport improvement does **not** grant a lease.
+
 Only a fresh run, admitted by a current Raspi Thor resource lease and exact
 model identity, can qualify. The one-use process marks its evidence path
 consumed before any model send; a possible send must never be retried or
@@ -36,6 +51,7 @@ configured Python environment, process-local numeric private
 ```sh
 python -m scripts.demos.nov29_native_reliability_oneuse \
   --repo "$CHECKOUT" --evidence "$NEW_PRIVATE_PATH" --prepare
+SWAAG_CORE_BROKER_STATUS_SOURCE=raspi-ssh \
 SWAAG_NOV29_NATIVE_RELIABILITY_NEW_ONCE=1 \
   python -m scripts.demos.nov29_native_reliability_oneuse \
     --repo "$CHECKOUT" --evidence "$NEW_PRIVATE_PATH" --run \

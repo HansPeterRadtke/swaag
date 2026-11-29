@@ -224,7 +224,20 @@ def broker_admitted(lease_id: str) -> dict:
     # under concurrent workloads; this is a read-only verification deadline,
     # NOT permission to reuse stale data or skip the live lease/expiry checks.
     # If the thirty-second read still fails, no one-use marker/model send occurs.
-    data = subprocess.check_output(["/data/bin/resource-broker", "status"], timeout=30, text=True)
+    # The broker control plane is authoritative only on Raspi. On a host
+    # without the installed local read wrapper, the operator must select the
+    # ALREADY AUTHORIZED Raspi SSH read explicitly, BEFORE the one-use run.
+    # Never fall back after an error, denial or timeout from the selected
+    # source: in every case the model request must remain unsent.
+    source = os.environ.get("SWAAG_CORE_BROKER_STATUS_SOURCE", "local")
+    if source == "local":
+        command = ["/data/bin/resource-broker", "status"]
+    elif source == "raspi-ssh":
+        command = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+                   "-o", "ConnectTimeout=6", "raspi", "/data/bin/resource-broker", "status"]
+    else:
+        raise ValueError("Unknown broker status source; no model request authorized")
+    data = subprocess.check_output(command, timeout=30, text=True)
     status = json.loads(data)
     records = status.get("machines", {}).get("thor", {}).get("requests", [])
     for item in records:
