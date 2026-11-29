@@ -101,6 +101,13 @@ published overlay URL). Native interrupted-final recovery is source-tested,
 not yet established against a genuinely interrupted real Qwen request. See
 `docs/evaluation/nov29-broker-private-original-native-function-oneuse.md`.
 
+**Separate provider-native scoped AST source proof:**
+`docs/evaluation/nov29-broker-native-ast-source-acceptance.md` defines a fresh
+one-use registered Python source-inspection challenge with an independent
+original Git-source and provider-tool-ID oracle. It is separate from the
+verified native calculator round trip; mere source/tests are not a live model
+result.
+
 ## Validation
 
 Before starting a SWAAG session, diagnose the **actual selected Python
