@@ -106,3 +106,18 @@ execution. The exact shared model state differed between runs, and the AST
 tool changed both the source context shape and the model instructions.
 Preserve both original outcomes separately and quantify broader reliability
 with additional distinct, authorized, independently source-backed tasks.
+
+## Independent process reconnect, history and corruption refusal
+
+After the successful process exited, a fresh, independent **SWAAG CLI**
+`history replay` invocation (with its full original session identifier)
+reconstructed one turn with ten ordinary/source-linked message entries from
+the original **404** immutable source events, without contacting Qwen or
+re-executing any tool. All event hash links were independently verified.
+A separately modified original `tool_result` payload copy was deliberately
+injected into the in-memory event verifier; it rejected the mutation. The
+original persisted journal SHA-256 was byte-identical before and after the
+fresh CLI read and corruption check. Private source-backed summary:
+`accepted-ast-recovery-and-tamper-audit.json` in the exact owner receipt.
+This supports retained history and tamper detection for this accepted run;
+it does not prove automatic safe resumption of an uncertain live model POST.
