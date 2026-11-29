@@ -31,7 +31,7 @@ def _no_duplicate_json_keys(pairs):
     return d
 
 
-def check(repo:Path,folder:Path)->dict:
+def check(repo:Path,folder:Path,*,allow_distinct_final_resume_lease:bool=False)->dict:
     if (not repo.is_absolute() or not repo.is_dir() or repo.is_symlink()
             or not folder.is_absolute() or not folder.is_dir() or folder.is_symlink()):
         raise ValueError('Original source and history roots must be real absolute paths')
@@ -71,7 +71,8 @@ def check(repo:Path,folder:Path)->dict:
             or marker.get('model_alias')!=MODEL
             or marker.get('new_original_oneuse_before_provider_POST') is not True
             or not isinstance(marker.get('lease_id'),str) or not marker['lease_id'].startswith('rb_')
-            or marker.get('lease_id')!=result.get('lease_id')
+            or (marker.get('lease_id')!=result.get('lease_id')
+                and allow_distinct_final_resume_lease is not True)
             or result.get('source_revision')!=m['source_revision']):
         raise ValueError('Original one-use batch model/lease/manifest identity invalid')
     histories=list((folder/'sessions').glob('*/complete_history.jsonl'))

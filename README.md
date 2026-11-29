@@ -191,6 +191,14 @@ native role/tool IDs and final JSON, independent 14/14 original checks,
 18.085-second task duration and the precise limits of this single success.
 It does not authorize replay of the completed original.
 
+**Controlled native two-tool cancellation and recovery:**
+`docs/evaluation/nov29-native-batch-F-cross-process-cancellation.md` defines
+a separately source-pinned, one-use native batch F task. Its first process
+must stop after two real read-only source tools, and a new authorized process
+can send only the never-sent final answer. The original source, broker leases,
+provider IDs and immutable journal are independently verified; local fake
+provider tests do not prove real Qwen reconnection.
+
 ## Validation
 
 Before starting a SWAAG session, diagnose the **actual selected Python
