@@ -191,6 +191,13 @@ native role/tool IDs and final JSON, independent 14/14 original checks,
 18.085-second task duration and the precise limits of this single success.
 It does not authorize replay of the completed original.
 
+**Durable worker recovery after an uncertain model request:**
+`docs/evaluation/nov29-worker-original-inference-no-replay.md` documents a
+reproduced fail-closed worker resume correction. An unresolved original model
+POST cannot be implicitly replayed by worker resume, control dispatch, or a
+queued supervisor re-entry; a source-verified *before-send* refusal remains
+eligible for a separately authorized retry.
+
 **Controlled native two-tool cancellation and recovery:**
 `docs/evaluation/nov29-native-batch-F-cross-process-cancellation.md` defines
 a separately source-pinned, one-use native batch F task. Its first process

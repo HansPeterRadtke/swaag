@@ -712,6 +712,54 @@ class WorkerManager:
         self._submit(worker_id)
         return queued
 
+    def _require_resumable_model_history(self, session_id: str) -> None:
+        """Never re-enter a worker after an unresolved original inference POST.
+
+        A `model_request_sent` record is written BEFORE transport dispatch;
+        absent a verified response or an explicit *pre-send* failure, the
+        backend may have processed it. An explicit uncertain/sent failure
+        remains non-replayable even if a later caller retries another action.
+        This is independent of an expiring broker lease or worker status.
+        """
+        outstanding: set[str] = set()
+        uncertain: set[str] = set()
+        missing_id = False
+        for event in self.runtime.history.iter_history(session_id):
+            if event.event_type not in {
+                "model_request_sent", "model_response_received", "model_call_failed"
+            }:
+                continue
+            payload = event.payload
+            call_id = payload.get("call_id")
+            if not isinstance(call_id, str) or not call_id:
+                missing_id = True
+                continue
+            if event.event_type == "model_request_sent":
+                outstanding.add(call_id)
+            elif event.event_type == "model_response_received":
+                outstanding.discard(call_id)
+            elif event.event_type == "model_call_failed":
+                definitive_pre_send = (
+                    payload.get("model_http_request_sent") is False
+                    and payload.get("provider_effect_uncertain") is not True
+                    and payload.get("automatic_retry_suppressed") is not True
+                )
+                if definitive_pre_send:
+                    outstanding.discard(call_id)
+                elif (
+                    payload.get("model_http_request_sent") is True
+                    or payload.get("model_http_request_sent") == "unknown"
+                    or payload.get("provider_effect_uncertain") is True
+                    or payload.get("automatic_retry_suppressed") is True
+                ):
+                    uncertain.add(call_id)
+        if outstanding or uncertain or missing_id:
+            raise ValueError(
+                "Worker has an unverified or uncertain original model request; "
+                "no automatic retry or resume is permitted without independent "
+                "provider-effect reconciliation"
+            )
+
     def resume(self, worker_id: str, *, message: str | None = None) -> WorkerRecord:
         with self._control_transition_lock:
             current = self.store.get(worker_id)
@@ -719,6 +767,7 @@ class WorkerManager:
                 raise ValueError(f"Worker {worker_id} is archived")
             if current.status not in WORKER_RESUMABLE_STATES:
                 raise ValueError(f"Worker {worker_id} cannot resume from {current.status}")
+            self._require_resumable_model_history(current.session_id)
             pending_tool = self.runtime.delegated_tools.pending_call(
                 current.session_id
             )
@@ -752,6 +801,10 @@ class WorkerManager:
                 raise ValueError(f"Worker {worker_id} is archived")
             if current.status == "cancellation_requested":
                 raise ValueError(f"Worker {worker_id} is being canceled")
+            if current.status in WORKER_RESUMABLE_STATES:
+                # Refuse before enqueueing a control that could otherwise
+                # auto-start a failed worker with a sent/uncertain model POST.
+                self._require_resumable_model_history(current.session_id)
             pending_tool = self.runtime.delegated_tools.pending_call(
                 current.session_id
             )
@@ -1085,6 +1138,7 @@ class WorkerManager:
                     },
                 )
             elif current.status in WORKER_RESUMABLE_STATES:
+                self._require_resumable_model_history(current.session_id)
                 queued = self.store.transition(
                     current.worker_id,
                     "queued",
@@ -1400,6 +1454,16 @@ class WorkerManager:
             )
             return
         if queued.status != "queued":
+            return
+        try:
+            # All worker starts are checked, including queued states revived
+            # by a supervisor or another process rather than `resume()`.
+            self._require_resumable_model_history(queued.session_id)
+        except ValueError as exc:
+            self.store.transition(
+                worker_id, "failed", expected={"queued"},
+                error=str(exc), event_type="worker_original_model_replay_blocked",
+            )
             return
         working = self.store.transition(
             worker_id,
