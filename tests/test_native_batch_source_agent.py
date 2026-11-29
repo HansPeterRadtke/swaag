@@ -131,11 +131,21 @@ def files(tmp_path):
     return str(first),str(second)
 
 
-def run(make_config,tmp_path,monkeypatch,mode='good',cancel_after_two=False):
+def run(make_config,tmp_path,monkeypatch,mode='good',cancel_after_two=False,
+        deny_second_during_tool=False,revoke_permissions_before_provider=False):
     first,second=files(tmp_path)
     with local_native_batch_provider() as (base,server):
         server.first=first;server.second=second;server.mode=mode
         rt=_runtime(make_config,tmp_path,base,tool='python_source_structure',stateful=True,roots=[tmp_path])
+        if revoke_permissions_before_provider:
+            rt.config.tools.allow_side_effect_tools=True
+        if deny_second_during_tool:
+            actual=rt.tools.execute_prepared
+            def deny_only_second_original_tool(tool,context,invocation):
+                if invocation.validated_input.get('path')==second:
+                    raise OSError('Controlled source-read error after first real tool')
+                return actual(tool,context,invocation)
+            monkeypatch.setattr(rt.tools,'execute_prepared',deny_only_second_original_tool)
         permit=NativeBrokerAdmission(owner='owner-20261128-swaag-core',
             lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
             model_alias=server.model_alias,base_url=base,verified_at='private_local_test_only')
@@ -253,4 +263,268 @@ def test_native_batch_uncertain_final_provider_stream_never_retries(make_config,
                 first_source_path=first,second_source_path=second,
                 lease_id='rb_cccccccccccccccccccccccccccccccc',
                 cancel_check=lambda:False,explicit_native_batch_final_resume_opt_in=True)
+        assert len(server.requests)==2
+
+
+def test_second_registered_native_batch_tool_failure_retains_first_result_and_does_not_run_final(
+    make_config,tmp_path,monkeypatch,
+):
+    for result,server,rt,sid,first,second in run(
+        make_config,tmp_path,monkeypatch,deny_second_during_tool=True,
+    ):
+        assert isinstance(result,NativeToolCallProtocolError)
+        assert len(server.requests)==1
+        rows=_all_history(rt,sid)
+        assert sum(e.event_type=='model_request_sent' for e in rows)==1
+        assert sum(e.event_type=='model_response_received' for e in rows)==1
+        assert sum(e.event_type=='tool_called' for e in rows)==2
+        assert sum(e.event_type=='tool_result' for e in rows)==1
+        assert sum(e.event_type=='tool_error' for e in rows)==1
+        assert rows[-1].event_type=='tool_error'
+        assert sum(e.event_type=='turn_finished' for e in rows)==0
+        with pytest.raises(NativeToolCallProtocolError):
+            execute_brokered_native_two_source_batch_once(
+                rt,session_id=sid,user_request=server.requests[0]['messages'][1]['content'],
+                first_source_path=first,second_source_path=second,
+                lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                cancel_check=lambda:False,explicit_native_batch_opt_in=True)
+        assert len(server.requests)==1
+
+
+def test_batch_source_authority_revoked_before_model_post_never_executes_model_or_tool(
+    make_config,tmp_path,monkeypatch,
+):
+    for result,server,rt,sid,first,second in run(
+        make_config,tmp_path,monkeypatch,revoke_permissions_before_provider=True,
+    ):
+        assert isinstance(result,NativeToolCallProtocolError)
+        assert len(server.requests)==0
+        assert sum(e.event_type=='model_request_sent' for e in _all_history(rt,sid))==0
+        assert sum(e.event_type=='tool_called' for e in _all_history(rt,sid))==0
+
+
+def test_native_batch_complete_two_tool_source_rejects_tampered_event_before_final_resume(
+    make_config,tmp_path,monkeypatch,
+):
+    from copy import deepcopy
+    from swaag.runtime import AgentRuntime
+    for result,server,rt,sid,first,second in run(
+        make_config,tmp_path,monkeypatch,cancel_after_two=True,
+    ):
+        assert isinstance(result,NativeToolCallProtocolError)
+        original=_all_history(rt,sid)
+        assert len(server.requests)==1 and original[-1].event_type=='tool_result'
+        new_runtime=AgentRuntime(rt.config)
+        wrong=deepcopy(original)
+        wrong[-1].payload['output']['counts']['top_level_test_functions']=999
+        monkeypatch.setattr(new_runtime.history,'read_history',lambda session:wrong)
+        with pytest.raises(Exception,match='hash|Hash'):
+            resume_brokered_native_two_source_batch_final_only(
+                new_runtime,session_id=sid,first_source_path=first,
+                second_source_path=second,
+                lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                cancel_check=lambda:False,
+                explicit_native_batch_final_resume_opt_in=True)
+        assert len(server.requests)==1
+        assert _all_history(rt,sid)[-1].payload['output']['counts']['top_level_test_functions']==2
+
+
+def test_native_batch_completed_source_revoked_tool_authority_denies_final_resume(
+    make_config,tmp_path,monkeypatch,
+):
+    from swaag.runtime import AgentRuntime
+    for result,server,rt,sid,first,second in run(
+        make_config,tmp_path,monkeypatch,cancel_after_two=True,
+    ):
+        assert isinstance(result,NativeToolCallProtocolError)
+        assert len(server.requests)==1
+        cfg=rt.config
+        cfg.tools.allow_side_effect_tools=True
+        with pytest.raises(NativeToolCallProtocolError,match='permission|scope|registered'):
+            resume_brokered_native_two_source_batch_final_only(
+                AgentRuntime(cfg),session_id=sid,first_source_path=first,
+                second_source_path=second,
+                lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                cancel_check=lambda:False,
+                explicit_native_batch_final_resume_opt_in=True)
+        assert len(server.requests)==1
+
+
+def test_prior_default_one_source_adapter_rejects_two_valid_model_native_calls_but_records_precise_failure_evidence(
+    make_config,tmp_path,monkeypatch,
+):
+    from swaag.native_loopback_agent import execute_native_readonly_loopback_once
+    first,second=files(tmp_path)
+    with local_native_batch_provider() as (base,server):
+        server.first=first;server.second=second
+        runtime=_runtime(make_config,tmp_path,base,
+            tool='python_source_structure',stateful=True,roots=[tmp_path])
+        sess=runtime.create_or_load_session()
+        with pytest.raises(NativeToolCallProtocolError,match='unadvertised/multiple'):
+            execute_native_readonly_loopback_once(
+                runtime,session_id=sess.session_id,
+                user_request=f'Read first {first}, second {second}',
+                function_name='python_source_structure',native_execution_opt_in=True,
+                cancel_check=lambda:False,max_output_tokens=256)
+        assert len(server.requests)==1
+        events=_all_history(runtime,sess.session_id)
+        assert sum(e.event_type=='model_request_sent' for e in events)==1
+        assert sum(e.event_type=='model_call_failed' for e in events)==1
+        assert sum(e.event_type=='tool_called' for e in events)==0
+        assert sum(e.event_type=='tool_result' for e in events)==0
+        failure=next(e.payload for e in events if e.event_type=='model_call_failed')
+        assert failure['provider_native_completed_function_count']==2
+        assert failure['provider_native_function_names']==[
+            'python_source_structure','python_source_structure']
+        assert failure['provider_native_finish_reason']=='tool_calls'
+        assert failure['provider_native_sse_done_received'] is True
+        assert failure['provider_native_prompt_tokens_reported']==server.n_tokens
+        assert failure['provider_native_completion_tokens_reported']==58
+        assert failure['provider_native_transport_elapsed_seconds']>=0
+        assert failure['model_http_request_sent'] is True
+        assert failure['automatic_retry_suppressed'] is True
+        assert failure['provider_effect_uncertain'] is True
+        with pytest.raises(NativeToolCallProtocolError,match='never replay'):
+            execute_native_readonly_loopback_once(
+                runtime,session_id=sess.session_id,
+                user_request=f'Read first {first}, second {second}',
+                function_name='python_source_structure',native_execution_opt_in=True,
+                cancel_check=lambda:False,max_output_tokens=256)
+        assert len(server.requests)==1
+
+
+def test_native_batch_resume_status_is_local_read_only_before_and_after_final(
+    make_config,tmp_path,monkeypatch,
+):
+    from swaag.native_recovery_status import inspect_native_batch_final_resume_source
+    from swaag.runtime import AgentRuntime
+    from swaag.cli import _parse_history_args
+    assert _parse_history_args(['native-batch-resume-status','native_batch_session'])==(
+        'native-batch-resume-status','native_batch_session','')
+    for error,server,rt,sid,first,second in run(
+        make_config,tmp_path,monkeypatch,cancel_after_two=True,
+    ):
+        assert isinstance(error,NativeToolCallProtocolError)
+        assert len(server.requests)==1
+        source=next((rt.config.sessions.root/sid).glob('complete_history.jsonl'))
+        original=source.read_bytes()
+        report=inspect_native_batch_final_resume_source(AgentRuntime(rt.config),sid)
+        assert report['source_eligible'] is True,report
+        assert report['status']=='source_eligible_requires_fresh_admission'
+        assert report['model_request_count']==1
+        assert report['registered_tool_result_count']==2
+        assert len(report['prior_result_hashes'])==2
+        assert report['performs_model_requests'] is False
+        assert report['executes_tools'] is False
+        assert source.read_bytes()==original
+        assert len(server.requests)==1
+        answer=resume_brokered_native_two_source_batch_final_only(
+            AgentRuntime(rt.config),session_id=sid,
+            first_source_path=first,second_source_path=second,
+            lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            cancel_check=lambda:False,explicit_native_batch_final_resume_opt_in=True,
+            max_final_tokens=256,
+        )
+        assert answer.real_model_requests==2
+        assert len(server.requests)==2
+        completed=inspect_native_batch_final_resume_source(AgentRuntime(rt.config),sid)
+        assert completed['source_eligible'] is False
+        assert completed['model_request_count']==2
+        assert completed['status']=='not_eligible'
+        assert len(server.requests)==2
+
+
+def test_native_batch_status_denies_corrupted_or_unknown_provider_function_name_without_tool_effect(
+    make_config,tmp_path,monkeypatch,
+):
+    from copy import deepcopy
+    from swaag.native_recovery_status import inspect_native_batch_final_resume_source
+    from swaag.runtime import AgentRuntime
+    for err,server,rt,sid,first,second in run(
+        make_config,tmp_path,monkeypatch,cancel_after_two=True,
+    ):
+        assert isinstance(err,NativeToolCallProtocolError)
+        original=_all_history(rt,sid)
+        altered=deepcopy(original)
+        accepted=next(e for e in altered if e.event_type=='model_response_received')
+        accepted.payload['provider_native_tool_fragments'][0]['function']['name']='dangerous_unregistered'
+        fresh=AgentRuntime(rt.config)
+        monkeypatch.setattr(fresh.history,'read_history',lambda session:altered)
+        report=inspect_native_batch_final_resume_source(fresh,sid)
+        assert report['source_eligible'] is False
+        assert report['status']=='not_eligible'
+        assert len(server.requests)==1
+        assert _all_history(rt,sid)[-1].event_type=='tool_result'
+
+
+def test_native_batch_readonly_CLI_from_fresh_process_never_sends_model_or_replays_tool(
+    make_config,tmp_path,monkeypatch,
+):
+    """Actual CLI process reopens exact original hash-linked batch result."""
+    import subprocess,sys,hashlib
+    from swaag.runtime import AgentRuntime
+    first,second=files(tmp_path)
+    with local_native_batch_provider() as (base,server):
+        server.first=first;server.second=second
+        rt=_runtime(make_config,tmp_path,base,
+            tool='python_source_structure',stateful=True,roots=[tmp_path])
+        permit=NativeBrokerAdmission(owner='owner-20261128-swaag-core',
+            lease_id='rb_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            model_alias=server.model_alias,base_url=base,
+            verified_at='fixture_only')
+        monkeypatch.setattr('swaag.native_batch_source_agent.verify_shared_broker_admission',
+                            lambda *a,**k:permit)
+        monkeypatch.setattr('swaag.native_loopback_agent._native_model_root',lambda *a,**k:base)
+        monkeypatch.setattr('swaag.native_batch_source_agent._native_model_root',lambda *a,**k:base)
+        state=rt.create_or_load_session()
+        user=f'Inspect {first} and {second}; use both real sources.'
+        def cancel_when_read_results_completed():
+            return sum(e.event_type=='tool_result' for e in rt.history.read_history(state.session_id))>=2
+        with pytest.raises(NativeToolCallProtocolError):
+            execute_brokered_native_two_source_batch_once(
+                rt,session_id=state.session_id,user_request=user,
+                first_source_path=first,second_source_path=second,
+                lease_id=permit.lease_id,cancel_check=cancel_when_read_results_completed,
+                explicit_native_batch_opt_in=True,max_tool_tokens=256,max_final_tokens=256)
+        assert len(server.requests)==1
+        journal=next((rt.config.sessions.root/state.session_id).glob('complete_history.jsonl'))
+        before=hashlib.sha256(journal.read_bytes()).hexdigest()
+        config=tmp_path/'cli_source_only.toml'
+        config.write_text(
+            f'[model]\nbase_url = {json.dumps(base+"/v1")}\n'
+            f'completion_endpoint = "/chat/completions"\n'
+            f'profile_name = {json.dumps(server.model_alias)}\n'
+            f'provider_name = "llama.cpp"\ncache_enabled = false\nmax_retries = 0\n'
+            f'[sessions]\nroot = {json.dumps(str(rt.config.sessions.root))}\n'
+            f'[agent_data]\nroot = {json.dumps(str(tmp_path/"cli-state"))}\n'
+            f'[tools]\nenabled = ["python_source_structure"]\n'
+            f'read_roots = [{json.dumps(str(tmp_path))}]\n'
+            f'allow_stateful_tools = true\nallow_side_effect_tools = false\n'
+            f'[logging]\nfile_path = {json.dumps(str(tmp_path/"cli-only-operations.jsonl"))}\n'
+        )
+        proc=subprocess.run([sys.executable,'-m','swaag','--config',str(config),
+                             'history','native-batch-resume-status',state.session_id],
+                            capture_output=True,text=True,timeout=18)
+        assert proc.returncode==0,proc.stderr
+        state_report=json.loads(proc.stdout)
+        assert state_report['source_eligible'] is True
+        assert state_report['model_request_count']==1
+        assert state_report['registered_tool_result_count']==2
+        assert state_report['modifies_original_history'] is False
+        assert len(server.requests)==1
+        assert hashlib.sha256(journal.read_bytes()).hexdigest()==before
+        result=resume_brokered_native_two_source_batch_final_only(
+            AgentRuntime(rt.config),session_id=state.session_id,
+            first_source_path=first,second_source_path=second,
+            lease_id='rb_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+            cancel_check=lambda:False,explicit_native_batch_final_resume_opt_in=True,
+            max_final_tokens=256)
+        assert result.real_model_requests==2 and len(server.requests)==2
+        proc=subprocess.run([sys.executable,'-m','swaag','--config',str(config),
+                             'history','native-batch-resume-status',state.session_id],
+                            capture_output=True,text=True,timeout=18)
+        assert proc.returncode==3,proc.stderr
+        completed=json.loads(proc.stdout)
+        assert completed['source_eligible'] is False
+        assert completed['model_request_count']==2
         assert len(server.requests)==2

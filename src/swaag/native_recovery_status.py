@@ -135,3 +135,74 @@ def inspect_native_final_resume_source(runtime, session_id: str) -> dict:
         report['status']='not_eligible'
         report['reason']=type(exc).__name__+': '+str(exc)[:180]
     return report
+
+
+def inspect_native_batch_final_resume_source(runtime,session_id:str)->dict:
+    """Read-only state of EXACTLY TWO completed source tools, no final POST.
+
+    Returns source eligibility only. It does not reserve model resources,
+    assert new owner authorization, send HTTP, rerun a source tool, or change
+    the durable original journal. The actual final-only entrypoint must still
+    verify the fresh Raspi broker/exchange lease, cancellation and idle slot.
+    """
+    result={'session_id':session_id,'source_eligible':False,
+            'status':'not_verified','reason':'unexamined',
+            'native_mode':'two_completed_AST_tools_one_provider_response',
+            'model_request_count':0,'model_response_count':0,
+            'registered_tool_result_count':0,'prior_result_hashes':[],
+            'last_source_event_hash':None,'performs_model_requests':False,
+            'executes_tools':False,'modifies_original_history':False,
+            'requires_new_active_broker_and_project_exchange_admission':True}
+    try:
+        from swaag.native_batch_source_agent import _source_verified_two_batch
+        if not isinstance(session_id,str) or not 1<=len(session_id)<=160:
+            raise NativeToolCallProtocolError('Original session identity malformed')
+        events=runtime.history.read_history(session_id)
+        if not events or len(events)>4096:
+            raise NativeToolCallProtocolError('No bounded original source event chain')
+        preceding=None
+        for i,event in enumerate(events):
+            if event.session_id!=session_id or event.sequence!=i+1:
+                raise NativeToolCallProtocolError('Original batch session sequence invalid')
+            verify_event_integrity(event,preceding);preceding=event.hash
+        result['last_source_event_hash']=events[-1].hash
+        counts=Counter(e.event_type for e in events)
+        result['model_request_count']=counts['model_request_sent']
+        result['model_response_count']=counts['model_response_received']
+        result['registered_tool_result_count']=counts['tool_result']
+        if (counts['model_request_sent']!=1 or counts['model_response_received']!=1
+                or counts['tool_called']!=2 or counts['tool_result']!=2
+                or counts['model_call_failed'] or counts['tool_error']
+                or counts['turn_finished'] or events[-1].event_type!='tool_result'):
+            raise NativeToolCallProtocolError('Original model/tool sequence is incomplete or final request was sent')
+        response=next(e for e in events if e.event_type=='model_response_received')
+        fragments=response.payload.get('provider_native_tool_fragments')
+        if not isinstance(fragments,list) or not 1<=len(fragments)<=4096:
+            raise NativeToolCallProtocolError('Original native batch tool fragments missing')
+        parser=NativeToolCallAccumulator(max_calls=2,max_chunks=4096)
+        for fragment in fragments:
+            if not isinstance(fragment,dict):
+                raise NativeToolCallProtocolError('Original source provider fragment malformed')
+            parser.add({'choices':[{'index':0,'delta':{'tool_calls':[fragment]}}]})
+        calls=parser.finish()
+        if (len(calls)!=2 or any(c.function_name!='python_source_structure' for c in calls)
+                or len({c.provider_call_id for c in calls})!=2):
+            raise NativeToolCallProtocolError('Two original distinct registered source tools required')
+        ordered_paths=tuple(call.arguments.get('path') for call in calls)
+        if not all(isinstance(path,str) and path for path in ordered_paths):
+            raise NativeToolCallProtocolError('Original source path arguments are malformed')
+        source=_source_verified_two_batch(runtime,session_id,ordered_paths)
+        if (len(source.source_references)!=2 or
+                not all(source.source_references[i]['provider_call_id']==calls[i].provider_call_id
+                        for i in range(2))):
+            raise NativeToolCallProtocolError('Original model-issued identities or source results changed')
+        result.update({'source_eligible':True,'status':'source_eligible_requires_fresh_admission',
+                       'reason':'two_completed_source_tool_results_with_no_final_provider_request',
+                       'prior_result_hashes':[r['source_tool_result_hash'] for r in source.source_references],
+                       'original_provider_call_id_sha256':[
+                           hashlib.sha256(call.provider_call_id.encode()).hexdigest() for call in calls]})
+    except Exception as exc:
+        # Never send raw tool IDs, private model endpoints or original user
+        # file paths to a casual terminal/owner status message.
+        result.update({'status':'not_eligible','reason':type(exc).__name__})
+    return result

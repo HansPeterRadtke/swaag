@@ -495,6 +495,39 @@ def _execute_native_readonly_once(
                     provider_transport_error.detail if provider_transport_error is not None
                     else getattr(exc,"detail",None)
                 ),
+                # Structured private failure evidence is not authority to
+                # execute anything. It lets the owner distinguish a genuinely
+                # wrong function from a correct multi-function provider reply
+                # rejected by the old one-tool controller, without displaying
+                # raw user paths, tool arguments or provider call IDs.
+                "provider_native_completed_function_count":(
+                    len(provider_transport_error.calls)
+                    if provider_transport_error is not None else 0
+                ),
+                "provider_native_function_names":(
+                    [c.function_name for c in provider_transport_error.calls]
+                    if provider_transport_error is not None else []
+                ),
+                "provider_native_finish_reason":(
+                    provider_transport_error.native_finish_reason
+                    if provider_transport_error is not None else None
+                ),
+                "provider_native_sse_done_received":(
+                    provider_transport_error.native_stream_done_received
+                    if provider_transport_error is not None else False
+                ),
+                "provider_native_prompt_tokens_reported":(
+                    provider_transport_error.native_prompt_tokens_reported
+                    if provider_transport_error is not None else None
+                ),
+                "provider_native_completion_tokens_reported":(
+                    provider_transport_error.native_completion_tokens_reported
+                    if provider_transport_error is not None else None
+                ),
+                "provider_native_transport_elapsed_seconds":(
+                    provider_transport_error.native_transport_elapsed_seconds
+                    if provider_transport_error is not None else None
+                ),
                 "provider_native_tool_fragments":(
                     list(provider_transport_error.original_native_fragments)
                     if provider_transport_error is not None else []

@@ -129,3 +129,68 @@ def test_batch_original_C_wrong_second_source_call_rejected_without_tool_executi
         with pytest.raises(ValueError,match='never replay'):
             challenge.verify_preflight(repo,folder)
         assert len(provider.requests)==1
+
+
+def test_independent_C_verifier_rejects_false_filesystem_text_even_when_history_chain_rehashed(
+    tmp_path,monkeypatch,
+):
+    """Source-verifier must not trust reported tool source_hash alone.
+
+    Rebuild a deliberately tampered *local fixture* hash chain with matching
+    dependent event references, while leaving original Git blobs and tool
+    result assertions untouched. Independent read events must reject the lie.
+    This never modifies any real owner Qwen original or sends a model request.
+    """
+    from copy import deepcopy
+    from swaag.events import compute_event_hash,verify_event_integrity
+    from swaag.types import HistoryEvent
+    repo=frozen_repo(tmp_path)
+    with local_native_batch_provider() as (base,provider):
+        provider.first=str(repo/challenge.FIRST)
+        provider.second=str(repo/challenge.SECOND)
+        permit=_model_fake_runtime(monkeypatch,base,provider)
+        folder=tmp_path/'fake-tamper-evidence';challenge.prepare(repo,folder)
+        monkeypatch.setenv(challenge.OPT_IN,'1')
+        assert challenge.run_once(repo,folder,permit.lease_id)==0
+        clean=verifier.check(repo,folder)
+        assert clean['status']=='verified_first_pass'
+        journal=next((folder/'sessions').glob('*/complete_history.jsonl'))
+        events=[HistoryEvent(**json.loads(line)) for line in journal.read_text().splitlines() if line.strip()]
+        changed=deepcopy(events)
+        victim=next(e for e in changed if e.event_type=='filesystem_read')
+        assert 'def test_' in victim.payload['text']
+        victim.payload['text']='# Deliberately different source read.\n'+victim.payload['text']
+        victim.payload['size_chars']=len(victim.payload['text'])
+        sha_mapping={}
+        previous=None
+        def replace_original_hash_refs(obj):
+            if isinstance(obj,str):return sha_mapping.get(obj,obj)
+            if isinstance(obj,list):return [replace_original_hash_refs(v) for v in obj]
+            if isinstance(obj,dict):
+                return {k:replace_original_hash_refs(v) for k,v in obj.items()}
+            return obj
+        for e in changed:
+            old=e.hash
+            e.prev_hash=previous
+            e.payload=replace_original_hash_refs(e.payload)
+            e.metadata=replace_original_hash_refs(e.metadata)
+            e.hash=compute_event_hash(e)
+            sha_mapping[old]=e.hash
+            verify_event_integrity(e,previous)
+            previous=e.hash
+        journal.write_text(''.join(json.dumps(e.__dict__ if hasattr(e,'__dict__') else {
+            'id':e.id,'sequence':e.sequence,'session_id':e.session_id,
+            'timestamp':e.timestamp,'type':e.type,'version':e.version,
+            'payload':e.payload,'metadata':e.metadata,'prev_hash':e.prev_hash,
+            'hash':e.hash},sort_keys=True)+'\n' for e in changed))
+        result_path=folder/'result.json'
+        result=json.loads(result_path.read_text())
+        result['source_last_event_hash']=changed[-1].hash
+        result_path.write_text(json.dumps(result)+'\n')
+        negative=verifier.check(repo,folder)
+        assert negative['status']=='failed_or_unverified'
+        assert negative['checks']['original_event_chain_hashes_and_single_source_session_verified']
+        assert negative['checks']['first_registered_real_AST_file_result_matches_original_Git']
+        assert negative['checks']['second_registered_real_AST_file_result_matches_original_Git']
+        assert negative['checks']['two_real_permissioned_file_read_source_event_pairs_no_unauthorized_tool'] is False
+        assert len(provider.requests)==2

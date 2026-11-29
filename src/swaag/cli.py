@@ -59,7 +59,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     history_parser = subparsers.add_parser("history", help="Inspect session history.")
     history_parser.add_argument("history_args", nargs="+",
-        help="One of: <session>, show <session>, replay <session>, diff <session>, native-resume-status <session>, detail <session> <query>.")
+        help="One of: <session>, show <session>, replay <session>, diff <session>, native-resume-status <session>, native-batch-resume-status <session>, detail <session> <query>.")
     history_parser.add_argument("--tail", type=int, default=0, help="Only print the last N events in show mode.")
     history_parser.add_argument("--event-type", action="append", default=[], help="Filter show output to these event types.")
     history_parser.add_argument("--topic", default="", help="Topic hint for detail mode.")
@@ -308,7 +308,7 @@ def _parse_history_args(values: list[str]) -> tuple[str, str, str]:
     """Return (mode, session_ref, extra) where extra is the detail query if mode=='detail'."""
     if not values:
         raise SystemExit("history requires a session id or subcommand")
-    if values[0] in {"show", "replay", "diff", "native-resume-status"}:
+    if values[0] in {"show", "replay", "diff", "native-resume-status", "native-batch-resume-status"}:
         if len(values) != 2:
             raise SystemExit(f"history {values[0]} requires exactly one session id")
         return values[0], values[1], ""
@@ -338,6 +338,12 @@ def _run_history(
     if mode == "native-resume-status":
         from swaag.native_recovery_status import inspect_native_final_resume_source
         result=inspect_native_final_resume_source(runtime,session_id)
+        print(stable_json_dumps(result,indent=2))
+        return 0 if result['source_eligible'] else 3
+
+    if mode == "native-batch-resume-status":
+        from swaag.native_recovery_status import inspect_native_batch_final_resume_source
+        result=inspect_native_batch_final_resume_source(runtime,session_id)
         print(stable_json_dumps(result,indent=2))
         return 0 if result['source_eligible'] else 3
 

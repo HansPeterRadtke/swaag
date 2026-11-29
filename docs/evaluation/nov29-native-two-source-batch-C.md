@@ -142,3 +142,84 @@ separate and has not been retried. A fresh, separately broker-admitted model
 original C with an independently accepted verdict is necessary before making
 a claim of real batch source inspection capability. No voice/Android code,
 external account, website, live trade or owner background service is changed.
+
+## Actual first C model admission and revised failure evidence, November 29
+
+The new original C was independently prepared in a clean, detached Thor Git
+checkout at source revision `fb262cb3b6b6a0a3dd505013dbe1b25724bff7ee`
+with a separate protected owner receipt. Its original Git source-derived AST
+oracle contains **five** top-level test functions for the first source and
+**ten** for the second, combined **fifteen**. Those counts and names were
+not embedded in the original user request as answers. The installed isolated
+Thor runtime met the project Python and SQLite minimums. The actual resident
+Qwen model's **model-free** native chat renderer and tokenizer accepted both
+`system/user` function-call and `system/user/assistant/tool/tool` final
+message forms at **658** and **1,269** input tokens respectively, with no
+inference POST and no tool effect.
+
+A new owner model resource-broker lease and matching Raspi project-exchange
+model dependency were registered before a proposed model request. The final
+direct `/slots` check then observed the shared **single** inference slot
+occupied by another user. The task was **refused before any original model
+POST**, with no one-use-started marker, no session journal, no registered tool
+execution, and no later final message. Its unused resource-broker lease was
+released; its project model dependency was removed, and the original was
+**not retried**. The precise private no-send evidence is retained under this
+receipt at `C-original-busy-slot-no-model-post-verified.json`. This is an
+external shared-model resource admission limitation, not a model reasoning
+failure or a verified real two-tool run. The prior B failed original remains
+preserved and separate.
+
+The source-only adapter now also preserves bounded diagnostic metadata for a
+rejected native provider response: completed native call count, names, stream
+finish/DONE status, and available original prompt/output token and provider
+timing observations. It does not expose original provider IDs, raw arguments
+or private paths in ordinary owner-facing reports, elevate any tool authority,
+or permit a retry. This differentiates a correct provider batch rejected by an
+old one-call controller from a genuinely wrong, incomplete or unauthorized
+function selection without repeating the original provider effect.
+
+## Independent original source-read fidelity and diagnostic CLI
+
+The independent original Git verifier now validates each **actual permissioned
+file-read event**, not merely a tool's reported source hash and AST counts.
+It matches both ordered `file_read_requested` events to the two requested
+absolute paths and explicit `python_source_structure` reason, then matches
+the following `filesystem_read` original path, source-relative path, exact
+text SHA-256 and character count to the **original frozen Git bytes**. Each
+read event must occur after its corresponding `tool_called` and before the
+corresponding `tool_result`. A source test deliberately altered a fake
+provider's `filesystem_read.text`, then recomputed a hash-valid event chain
+and updated all dependent source references while keeping plausible tool
+results. The independent oracle **still rejected** it. No real owner model
+journal was modified to perform this negative check.
+
+For a narrow crash window where exactly **two real read-only source results
+are already committed** from one accepted provider batch, but the final model
+POST was never sent, SWAAG now offers an additional read-only diagnostic:
+
+```sh
+python -m swaag --config "$ORIGINAL_PRIVATE_CONFIG" \
+  history native-batch-resume-status "$ORIGINAL_BATCH_SESSION"
+```
+
+The CLI independently verifies the original hash-linked session, provider
+fragments and two distinct call IDs, registered tool schemas and current
+read-only source permission, exact two result hashes and the absence of a
+previous final `model_request_sent`. If all the source checks pass, it reports
+`source_eligible_requires_fresh_admission`, which **does not authorize any
+model request**. An already-sent final request, incomplete original provider
+stream, tool failure, invalid input, revoked permission, malformed or tampered
+history instead returns `not_eligible`. It never sends HTTP, executes tools,
+rewrites history or outputs private source paths or raw provider call IDs.
+The actual final-only recovery entrypoint still separately requires an explicit
+new user authorization, currently active Raspi broker and matching project
+model registration, confirmed idle Qwen slot and cancellation authority.
+
+Local first-party HTTP regression tests run the CLI from a **separate fresh
+operating-system process** after the first two completed tool results, verify
+positive eligibility without contacting the fake model, complete the final
+under fresh explicit simulated model authority, then re-open the CLI and
+verify it rejects the already-sent final. They also test tampered and unknown
+provider source. These are local bounded tests, not evidence of a successful
+resident-Qwen batch run or actual recovery from an uncertain POST.

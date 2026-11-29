@@ -157,8 +157,11 @@ explicitly broker-gated path for the actual Qwen behavior of generating two
 registered read-only source function calls in one original response. The
 controller preserves both original provider IDs and verifies the two real
 read results before a final answer; it never replays a denied old request.
-Independent original Git/tool/JSON verification remains necessary before any
-claim of real Qwen batch acceptance.
+Independent original Git/tool/JSON and actual permissioned file-read text
+verification remains necessary before any claim of real Qwen batch acceptance.
+For a completed native batch with an as-yet unsent final model request, the
+read-only CLI `swaag history native-batch-resume-status <session>` checks source
+eligibility; it neither admits nor sends any model request.
 
 ## Validation
 

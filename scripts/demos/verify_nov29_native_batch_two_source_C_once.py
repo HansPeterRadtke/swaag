@@ -112,6 +112,29 @@ def check(repo:Path,folder:Path)->dict:
     source_identities=(len(native_calls)==2 and native_calls[0].provider_call_id!=native_calls[1].provider_call_id
                        and tuple(c.function_name for c in native_calls)==('python_source_structure','python_source_structure')
                        and tuple(c.arguments.get('path') for c in native_calls)==(str(repo/FIRST),str(repo/SECOND)))
+    # Independently verify original permissioned FILE READ events, not merely
+    # the tool's reported source hash/count. The original raw text must be
+    # byte-equal to the exact pinned Git blob and precede the linked result.
+    original_read_requests=[e for e in rows if e.event_type=='file_read_requested']
+    original_reads=[e for e in rows if e.event_type=='filesystem_read']
+    read_fidelity=[]
+    for idx,name in enumerate(FILES):
+        valid=(idx<len(original_read_requests) and idx<len(original_reads)
+               and idx<len(invoked) and idx<len(tools))
+        if valid:
+            asked=original_read_requests[idx]
+            actual=original_reads[idx]
+            read=actual.payload
+            text=read.get('text')
+            valid=(asked.payload.get('path')==str(repo/name)
+                   and asked.payload.get('reason')=='python_source_structure'
+                   and read.get('path')==str(repo/name)
+                   and read.get('relative_path')==name
+                   and isinstance(text,str)
+                   and read.get('size_chars')==len(text)
+                   and sha(text.encode('utf-8'))==oracle[name]['source_sha256']
+                   and invoked[idx].sequence < asked.sequence < actual.sequence < tools[idx].sequence)
+        read_fidelity.append(valid)
     output_facts=[]
     for idx,name in enumerate(FILES):
         o=oracle[name]
@@ -190,6 +213,7 @@ def check(repo:Path,folder:Path)->dict:
       'second_registered_real_AST_file_result_matches_original_Git':output_facts[1],
       'two_real_permissioned_file_read_source_event_pairs_no_unauthorized_tool':
            counts['file_read_requested']==counts['filesystem_read']==2
+           and all(read_fidelity)
            and counts['tool_called']==counts['tool_result']==2
            and counts['tool_error']==counts['model_call_failed']==counts['model_retry_scheduled']==0,
       'real_native_final_stream_complete_and_source_accurate_strict_JSON':finished and final_accurate,
