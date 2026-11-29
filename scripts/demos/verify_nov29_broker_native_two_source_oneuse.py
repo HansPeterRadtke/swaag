@@ -11,7 +11,6 @@ import ast
 from collections import Counter
 import json
 from pathlib import Path
-import re
 import subprocess
 
 from swaag.events import verify_event_integrity
@@ -35,10 +34,6 @@ def _source_calls(response) -> tuple:
     calls=source.finish()
     if len(calls)!=1:return ()
     return calls
-
-
-def _word_number(text: str,number: int) -> bool:
-    return bool(re.search(r'(?<!\d)'+str(number)+r'(?!\d)',text))
 
 
 def check(repo: Path,folder: Path) -> dict:
@@ -163,10 +158,25 @@ def check(repo: Path,folder: Path) -> dict:
                              and x['tools'][0]['function']['parameters']==PythonSourceStructureTool.input_schema
                              for x in first_requests[:2])
                      and 'tools' not in final and 'tool_choice' not in final)
-    final_accuracy=(isinstance(final_answer,str) and
-                    all(_word_number(final_answer,oracle[name]['test_count'])
-                        and oracle[name]['first_test'] in final_answer for name in TWO_SOURCES)
-                    and _word_number(final_answer,m['expected_combined_count']))
+    def unique_json_fields(pairs):
+        result={}
+        for k,v in pairs:
+            if k in result:raise ValueError('Duplicate final JSON key')
+            result[k]=v
+        return result
+    try:
+        final_data=json.loads(final_answer,object_pairs_hook=unique_json_fields,
+                              parse_constant=lambda _: (_ for _ in ()).throw(ValueError('Nonfinite')))
+    except (ValueError,TypeError,UnicodeError,RecursionError):
+        final_data=None
+    expected_answer={'first':{
+        'count':oracle[FIRST]['test_count'],'first_test':oracle[FIRST]['first_test']},
+        'second':{
+        'count':oracle[SECOND]['test_count'],'first_test':oracle[SECOND]['first_test']},
+        'combined_count':m['expected_combined_count']}
+    final_accuracy=(type(final_data) is dict and final_data==expected_answer
+                    and all(type(final_data[k]['count']) is int for k in ('first','second'))
+                    and type(final_data['combined_count']) is int)
     budgets=all(isinstance(r.payload.get('budget_report'),dict)
                 and type(r.payload['budget_report'].get('exact_native_input_tokens')) is int
                 and r.payload['budget_report']['exact_native_input_tokens']>0

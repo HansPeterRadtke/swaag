@@ -201,11 +201,16 @@ model-free preflight evidence remain protected for independent review.
 The two-source controller now checks the final text **before recording a
 successful finished turn**. It derives the two exact top-level test declaration
 counts and first test names from the two already saved registered AST tool
-results and verifies that the model's final answer contains both counts, both
-first names and the sum. It records a source-linked `completion_evaluated`
-event with the model-response hash, both original tool-result hashes, the
-individual and combined source counts and a bounded explanation. This is a
-simple numeric/string acceptance rule, not a second language-model call.
+results. The final model answer must be a **strict JSON object**, with exact
+`first`, `second` and `combined_count` keys; `first` and `second` each require
+exactly the keys `count` and `first_test`. Values are compared to their
+**corresponding original source files**, rather than looking for arbitrary
+numbers or function names anywhere in free-form prose. Duplicate keys,
+nonfinite numbers, extra fields, swapped source assignments, missing facts or
+wrong count types are rejected. The successful or failed evaluation is
+persisted as a source-linked `completion_evaluated` event referencing the
+original final-model response and both tool-result hashes. This is ordinary
+bounded JSON/string/numeric validation, not a second language-model call.
 
 A provider may return a syntactically valid, terminal `stop` response that
 omits one or more required source facts. In that case the original model
@@ -220,8 +225,10 @@ numbers alongside other contradictions is still outside this deterministic
 presence check; it is not a general semantic correctness guarantee.
 
 Local HTTP source tests include a completed provider answer that omits the
-required test function names. The original result, two actual registered tool
-receipts and `complete=false` evaluation remain durable, while no successful
-turn is claimed. This is a measurable controller-quality improvement only;
+required facts, another that swaps both files' results, and others with
+unadvertised, duplicated or nonfinite JSON fields. The original final response,
+two actual registered tool receipts and `complete=false` evaluation remain
+durable, while no successful turn is claimed or replayed. This is a measurable
+controller-quality improvement only;
 it does not turn the earlier blocked real Qwen two-source original into a
 successful live task.

@@ -104,9 +104,23 @@ def local_two_native_tool_provider():
                 a=first['counts']['top_level_test_functions'];b=second['counts']['top_level_test_functions']
                 a_name=next(x['name'] for x in first['top_level_functions'] if x['name'].startswith('test_'))
                 b_name=next(x['name'] for x in second['top_level_functions'] if x['name'].startswith('test_'))
-                answer=f'First {a} tests, {a_name}. Second {b} tests, {b_name}. Combined {a+b}.'
+                answer=json.dumps({'first':{'count':a,'first_test':a_name},
+                                   'second':{'count':b,'first_test':b_name},
+                                   'combined_count':a+b},separators=(',',':'))
                 if state.mode=='unsupported_final_content':
                     answer='Both source files inspected successfully.'
+                elif state.mode=='swapped_source_facts':
+                    answer=json.dumps({'first':{'count':b,'first_test':b_name},
+                                       'second':{'count':a,'first_test':a_name},
+                                       'combined_count':a+b},separators=(',',':'))
+                elif state.mode=='extra_final_field':
+                    answer=json.dumps({'first':{'count':a,'first_test':a_name},
+                                       'second':{'count':b,'first_test':b_name},
+                                       'combined_count':a+b,'unverified':'model invented'},separators=(',',':'))
+                elif state.mode=='duplicate_final_field':
+                    answer=answer[:-1]+',"combined_count":'+str(a+b)+'}'
+                elif state.mode=='nonfinite_final_field':
+                    answer=answer.replace('"combined_count":'+str(a+b), '"combined_count":NaN')
                 parts=[
                     {'choices':[{'index':0,'delta':{'content':answer[:len(answer)//2]},'finish_reason':None}]},
                     {'choices':[{'index':0,'delta':{'content':answer[len(answer)//2:]},'finish_reason':'stop'}]},
@@ -181,7 +195,7 @@ def test_two_real_local_http_native_ast_tools_one_durable_session_with_three_rol
         assert evaluation[0].payload['source_combined_test_count']==4
         assert [m['role'] for m in server.sent[-1]['messages']]==[
             'system','user','assistant','tool','assistant','tool']
-        assert 'Combined 4' in result.final_assistant_text
+        assert json.loads(result.final_assistant_text)['combined_count']==4
         assert 'test_alpha' in result.final_assistant_text
         assert 'test_gamma' in result.final_assistant_text
         assert all(x.payload['budget_report']['exact_native_input_tokens']==100
@@ -322,7 +336,7 @@ def test_two_native_tool_session_resumes_after_first_completed_tool_without_repe
         assert sum(e.event_type=='tool_called' for e in completed)==2
         assert sum(e.event_type=='tool_result' for e in completed)==2
         assert sum(e.event_type=='turn_finished' for e in completed)==1
-        assert 'Combined 4' in result.final_assistant_text
+        assert json.loads(result.final_assistant_text)['combined_count']==4
         with pytest.raises(NativeToolCallProtocolError):
             resume_brokered_two_native_source_inspections_after_first_once(
                 AgentRuntime(rt.config),session_id=sid,
@@ -399,7 +413,7 @@ def test_second_completed_native_tool_allows_fresh_final_only_without_repeating_
             cancel_check=lambda:False,explicit_two_source_final_resume_opt_in=True,
             max_final_tokens=128)
         assert len(server.sent)==3
-        assert 'Combined 4' in answer.final_assistant_text
+        assert json.loads(answer.final_assistant_text)['combined_count']==4
         completed=_all_history(fresh,state.session_id)
         assert [e.hash for e in completed[:len(original)]]==[e.hash for e in original]
         assert sum(e.event_type=='tool_called' for e in completed)==2
@@ -479,3 +493,44 @@ def test_native_two_step_uncertain_sent_final_is_never_eligible_for_final_only_r
                 cancel_check=lambda:False,explicit_two_source_final_resume_opt_in=True,
                 max_final_tokens=128)
         assert len(server.sent)==3
+
+
+def test_final_structured_native_answer_cannot_swap_first_and_second_source_facts(
+    make_config,tmp_path,monkeypatch,
+):
+    for result,server,rt,sid,first,second in run_local(
+        make_config,tmp_path,monkeypatch,'swapped_source_facts',
+    ):
+        assert isinstance(result,NativeToolCallProtocolError)
+        assert len(server.sent)==3
+        rows=_all_history(rt,sid)
+        assert sum(e.event_type=='model_request_sent' for e in rows)==3
+        assert sum(e.event_type=='model_response_received' for e in rows)==3
+        assert sum(e.event_type=='tool_result' for e in rows)==2
+        evaluated=[e for e in rows if e.event_type=='completion_evaluated']
+        assert len(evaluated)==1
+        assert evaluated[0].payload['complete'] is False
+        assert evaluated[0].payload['structured_final_json_shape_valid'] is True
+        assert evaluated[0].payload['model_has_first_source_name_and_count'] is False
+        assert evaluated[0].payload['model_has_second_source_name_and_count'] is False
+        assert sum(e.event_type=='turn_finished' for e in rows)==0
+        assert sum(e.event_type=='model_retry_scheduled' for e in rows)==0
+
+
+@pytest.mark.parametrize('mode',['extra_final_field','duplicate_final_field','nonfinite_final_field'])
+def test_native_final_rejects_unadvertised_duplicated_or_nonfinite_json_fields_without_retry(
+    make_config,tmp_path,monkeypatch,mode,
+):
+    for result,server,rt,sid,first,second in run_local(
+        make_config,tmp_path,monkeypatch,mode,
+    ):
+        assert isinstance(result,NativeToolCallProtocolError)
+        assert len(server.sent)==3
+        rows=_all_history(rt,sid)
+        assert sum(e.event_type=='model_request_sent' for e in rows)==3
+        assert sum(e.event_type=='tool_result' for e in rows)==2
+        ev=[e for e in rows if e.event_type=='completion_evaluated']
+        assert len(ev)==1 and ev[0].payload['complete'] is False
+        assert ev[0].payload['structured_final_json_shape_valid'] is False
+        assert sum(e.event_type=='turn_finished' for e in rows)==0
+        assert sum(e.event_type=='model_retry_scheduled' for e in rows)==0

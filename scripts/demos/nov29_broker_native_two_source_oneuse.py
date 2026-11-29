@@ -52,7 +52,10 @@ def original_user_request(repo: Path) -> str:
         'SECOND inspect '+str(repo/SECOND)+'. '
         'Only after BOTH real tool results, give the exact top-level test_ '
         'function declaration count and first such function name for EACH file, '
-        'then their COMBINED count. Do not estimate any count, execute source, '
+        'then their COMBINED count. The final answer must be ONLY strict JSON '
+        'with fields first:{count,first_test}, second:{count,first_test}, '
+        'combined_count, each matched to the corresponding file. '
+        'Do not estimate any count, execute source, '
         'skip the second tool, or read a different path. These two source reads '
         'are a bounded, non-writing developer native-function test.'
     )

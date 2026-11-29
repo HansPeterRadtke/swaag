@@ -13,7 +13,6 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
-import re
 import time
 
 from swaag.events import verify_event_integrity
@@ -257,11 +256,11 @@ def _native_second_read(runtime,session_id: str, *,first: NativeToolConversation
 def _verified_two_source_final_facts(first: NativeToolConversation,
                                      second: NativeToolConversation,
                                      model_text: str) -> dict:
-    """Bounded numeric/string acceptance, never a second semantic model call.
+    """Exact structured result, tied to the correct original AST source.
 
-    Only actual original registered AST tool messages supply the count/name
-    facts. The separate original Git verifier is still required to prove the
-    tool results genuinely match the frozen user's real source files.
+    The native model may complete its stream yet omit, swap or contradict the
+    original tool facts. A fully formed `stop` is not a successful task. No
+    second model/evaluator call and no replay of that sent provider request.
     """
     readings=[]
     for conversation in (first,second):
@@ -281,17 +280,41 @@ def _verified_two_source_final_facts(first: NativeToolConversation,
                and isinstance(f.get('name'),str) and f['name'].startswith('test_')]
         if len(names)!=value or not names:
             raise NativeToolCallProtocolError('Native AST source test count differs from original declarations')
-        readings.append({'test_count':value,'first_test':names[0]})
-    combined=readings[0]['test_count']+readings[1]['test_count']
+        readings.append({'count':value,'first_test':names[0]})
+    combined=readings[0]['count']+readings[1]['count']
     if not isinstance(model_text,str) or len(model_text)>8192:
         raise NativeToolCallProtocolError('Final model content cannot be source-verified')
-    checks=[bool(re.search(r'(?<!\d)'+str(n['test_count'])+r'(?!\d)',model_text)) and
-            n['first_test'] in model_text for n in readings]
-    checks.append(bool(re.search(r'(?<!\d)'+str(combined)+r'(?!\d)',model_text)))
-    return {'complete':all(checks),'first_source_test_count':readings[0]['test_count'],
-            'second_source_test_count':readings[1]['test_count'],
-            'combined_count':combined,'first_name_present':checks[0],
-            'second_name_present':checks[1],'combined_count_present':checks[2]}
+    def reject_duplicate_json_keys(pairs):
+        result={}
+        for name,value in pairs:
+            if name in result:
+                raise ValueError('Duplicate native final JSON field')
+            result[name]=value
+        return result
+    def reject_nonfinite(_):
+        raise ValueError('Nonfinite number in native final source answer')
+    try:
+        answer=json.loads(model_text,object_pairs_hook=reject_duplicate_json_keys,
+                          parse_constant=reject_nonfinite)
+    except (ValueError,TypeError,UnicodeError,RecursionError):
+        answer=None
+    shape=(isinstance(answer,dict) and set(answer)=={'first','second','combined_count'}
+           and isinstance(answer.get('first'),dict) and
+           set(answer['first'])=={'count','first_test'}
+           and isinstance(answer.get('second'),dict) and
+           set(answer['second'])=={'count','first_test'}
+           and type(answer.get('combined_count')) is int)
+    first_correct=bool(shape and type(answer['first']['count']) is int
+                       and answer['first']==readings[0])
+    second_correct=bool(shape and type(answer['second']['count']) is int
+                        and answer['second']==readings[1])
+    combined_correct=bool(shape and answer['combined_count']==combined)
+    return {'complete':bool(shape and first_correct and second_correct and combined_correct),
+            'structured_final_json_shape_valid':bool(shape),
+            'first_source_test_count':readings[0]['count'],
+            'second_source_test_count':readings[1]['count'],
+            'combined_count':combined,'first_name_present':first_correct,
+            'second_name_present':second_correct,'combined_count_present':combined_correct}
 
 
 def _native_final_two_sources(runtime,session_id: str, *, first: NativeToolConversation,
@@ -337,8 +360,12 @@ def _native_final_two_sources(runtime,session_id: str, *, first: NativeToolConve
             {'role':'system','content':(
                 'Both permitted real Python AST source readers completed. Answer '
                 'the original user request using ONLY their genuine tool results. '
-                'Give exact top-level test function counts, first test name of '
-                'each source file and their combined count. Do not invent files.')},
+                'Return ONLY strict JSON with exact keys: '
+                '{"first":{"count":integer,"first_test":string},'
+                '"second":{"count":integer,"first_test":string},'
+                '"combined_count":integer}. No Markdown, extra fields or prose. '
+                'The first and second entries MUST match their corresponding '
+                'original source files. Do not invent facts.')},
             {'role':'user','content':user_text},*first.messages,*second.messages,
         ]
         if [m['role'] for m in messages]!=['system','user','assistant','tool','assistant','tool']:
@@ -403,6 +430,7 @@ def _native_final_two_sources(runtime,session_id: str, *, first: NativeToolConve
             'model_has_first_source_name_and_count':evaluation['first_name_present'],
             'model_has_second_source_name_and_count':evaluation['second_name_present'],
             'model_has_combined_count':evaluation['combined_count_present'],
+            'structured_final_json_shape_valid':evaluation['structured_final_json_shape_valid'],
             'reason':('registered_native_source_facts_present' if evaluation['complete']
                       else 'final_answer_does_not_contain_exact_registered_source_facts'),
             'remaining_work':([] if evaluation['complete'] else
