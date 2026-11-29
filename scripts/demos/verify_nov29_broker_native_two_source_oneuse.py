@@ -106,6 +106,7 @@ def check(repo: Path,folder: Path) -> dict:
     output=[e for e in rows if e.event_type=='tool_result']
     users=[e for e in rows if e.event_type=='message_added' and e.payload.get('message',{}).get('role')=='user']
     assistants=[e for e in rows if e.event_type=='message_added' and e.payload.get('message',{}).get('role')=='assistant']
+    deterministic_evaluations=[e for e in rows if e.event_type=='completion_evaluated']
     native_calls=[]
     for r in responses[:2]:
         try:native_calls.append(_source_calls(r))
@@ -191,6 +192,12 @@ def check(repo: Path,folder: Path) -> dict:
             len(responses)==3 and responses[-1].payload.get('native_final_stream_done') is True
             and actual_response[-1].get('finish_reason')=='stop' and final_accuracy,
       'only_one_durable_original_user_and_verified_assistant_turn':len(users)==len(assistants)==1
+            and len(deterministic_evaluations)==1
+            and deterministic_evaluations[0].payload.get('complete') is True
+            and deterministic_evaluations[0].payload.get('source_model_response_event_hash')==responses[-1].hash
+            and deterministic_evaluations[0].payload.get('source_tool_result_hashes')==[x.hash for x in output]
+            and deterministic_evaluations[0].payload.get('source_combined_test_count')==m['expected_combined_count']
+            and deterministic_evaluations[0].payload.get('no_automatic_model_retry') is True
             and users[0].payload.get('message',{}).get('content')==expected_user
             and users[0].payload['message'].get('metadata',{}).get('source')=='native_broker_original_user'
             and assistants[0].payload.get('message',{}).get('content')==final_answer

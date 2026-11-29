@@ -148,8 +148,17 @@ def test_complete_native_tool_transcript_with_unsupported_final_is_rejected_by_i
         monkeypatch.setattr('swaag.native_multi_source_agent.verify_shared_broker_admission',lambda *a,**k:permit)
         folder=tmp_path/'insufficient_content_original';challenge.prepare(repo,folder)
         monkeypatch.setenv(challenge.OPTIN,'1')
-        assert challenge.run_once(repo,folder,permit.lease_id)==0
+        assert challenge.run_once(repo,folder,permit.lease_id)==3
         assert len(server.sent)==3
+        receipt=json.loads((folder/'result.json').read_text())
+        assert receipt['status']=='failed_or_unverified'
+        assert receipt['history_event_counts']['completion_evaluated']==1
+        assert receipt['history_event_counts'].get('turn_finished',0)==0
+        source=next((folder/'sessions').glob('*/complete_history.jsonl'))
+        rows=[json.loads(x) for x in source.read_text().splitlines() if x.strip()]
+        evaluated=[x for x in rows if x['type']=='completion_evaluated']
+        assert len(evaluated)==1 and evaluated[0]['payload']['complete'] is False
+        assert evaluated[0]['payload']['no_automatic_model_retry'] is True
         verdict=verifier.check(repo,folder)
         assert verdict['status']=='failed_or_unverified'
         assert verdict['model_request_count']==3 and verdict['actual_registered_tool_calls']==2

@@ -139,6 +139,9 @@ boundary remains strict. See
 `docs/evaluation/nov29-native-broker-sequential-source-two-step.md` for the
 one-use exact-source real Qwen challenge, independent verifier and limitations;
 passing local HTTP tests alone does not prove the real model's two-step output.
+The source-only controller also records a deterministic final-answer evaluator:
+missing original tool-derived source counts or first test names prevent a
+successful turn and never trigger a replay of a previously sent model request.
 
 ## Validation
 

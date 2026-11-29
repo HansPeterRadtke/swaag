@@ -13,6 +13,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
+import re
 import time
 
 from swaag.events import verify_event_integrity
@@ -253,6 +254,46 @@ def _native_second_read(runtime,session_id: str, *,first: NativeToolConversation
     )
 
 
+def _verified_two_source_final_facts(first: NativeToolConversation,
+                                     second: NativeToolConversation,
+                                     model_text: str) -> dict:
+    """Bounded numeric/string acceptance, never a second semantic model call.
+
+    Only actual original registered AST tool messages supply the count/name
+    facts. The separate original Git verifier is still required to prove the
+    tool results genuinely match the frozen user's real source files.
+    """
+    readings=[]
+    for conversation in (first,second):
+        if len(conversation.messages)!=2 or conversation.messages[1].get('role')!='tool':
+            raise NativeToolCallProtocolError('Original native AST tool role evidence missing')
+        try:
+            original=json.loads(conversation.messages[1]['content'])
+        except (ValueError,TypeError,UnicodeError) as exc:
+            raise NativeToolCallProtocolError('Original native tool result is not valid JSON') from exc
+        counts=original.get('counts',{}) if isinstance(original,dict) else {}
+        value=counts.get('top_level_test_functions') if isinstance(counts,dict) else None
+        functions=original.get('top_level_functions') if isinstance(original,dict) else None
+        if (type(value) is not int or not 1<=value<=4096 or
+                not isinstance(functions,list) or len(functions)>4096):
+            raise NativeToolCallProtocolError('Original registered AST result has no bounded test count')
+        names=[f.get('name') for f in functions if isinstance(f,dict)
+               and isinstance(f.get('name'),str) and f['name'].startswith('test_')]
+        if len(names)!=value or not names:
+            raise NativeToolCallProtocolError('Native AST source test count differs from original declarations')
+        readings.append({'test_count':value,'first_test':names[0]})
+    combined=readings[0]['test_count']+readings[1]['test_count']
+    if not isinstance(model_text,str) or len(model_text)>8192:
+        raise NativeToolCallProtocolError('Final model content cannot be source-verified')
+    checks=[bool(re.search(r'(?<!\d)'+str(n['test_count'])+r'(?!\d)',model_text)) and
+            n['first_test'] in model_text for n in readings]
+    checks.append(bool(re.search(r'(?<!\d)'+str(combined)+r'(?!\d)',model_text)))
+    return {'complete':all(checks),'first_source_test_count':readings[0]['test_count'],
+            'second_source_test_count':readings[1]['test_count'],
+            'combined_count':combined,'first_name_present':checks[0],
+            'second_name_present':checks[1],'combined_count_present':checks[2]}
+
+
 def _native_final_two_sources(runtime,session_id: str, *, first: NativeToolConversation,
                               second: NativeToolConversation, lease_id: str,
                               cancel_check: Callable[[],bool],max_output_tokens: int) -> NativeTwoSourceResult:
@@ -350,6 +391,29 @@ def _native_final_two_sources(runtime,session_id: str, *, first: NativeToolConve
             'native_final_request_event_hash':sent.hash,
             'source_tool_result_hashes':[first_hash,second_hash],
         })
+        evaluation=_verified_two_source_final_facts(first,second,completion.text)
+        runtime.history.record_event(state,'completion_evaluated',{
+            'complete':evaluation['complete'],
+            'source_model_response_event_hash':accepted.hash,
+            'source_tool_result_hashes':[first_hash,second_hash],
+            'exact_two_native_registered_read_results':True,
+            'source_test_count_values':[
+                evaluation['first_source_test_count'],evaluation['second_source_test_count']],
+            'source_combined_test_count':evaluation['combined_count'],
+            'model_has_first_source_name_and_count':evaluation['first_name_present'],
+            'model_has_second_source_name_and_count':evaluation['second_name_present'],
+            'model_has_combined_count':evaluation['combined_count_present'],
+            'reason':('registered_native_source_facts_present' if evaluation['complete']
+                      else 'final_answer_does_not_contain_exact_registered_source_facts'),
+            'remaining_work':([] if evaluation['complete'] else
+                              ['Obtain a new, separately authorized original model result; '
+                               'do not retry the already sent native final request.']),
+            'no_automatic_model_retry':True,
+        })
+        if not evaluation['complete']:
+            raise NativeToolCallProtocolError(
+                'Native two-source final model response omitted required real tool facts; no retry'
+            )
         runtime.history.record_event(state,'message_added',{'message':asdict(Message(
             role='assistant',content=completion.text,created_at=utc_now_iso(),
             metadata={'source':'native_broker_verified_two_source_final_answer',

@@ -195,3 +195,33 @@ was deregistered. Other model users, their models and prior immutable SWAAG
 originals were not interrupted. **No retry of this denied original was
 performed in this authorized turn.** The prepared private original and
 model-free preflight evidence remain protected for independent review.
+
+## Deterministic completion acceptance after the real final model response
+
+The two-source controller now checks the final text **before recording a
+successful finished turn**. It derives the two exact top-level test declaration
+counts and first test names from the two already saved registered AST tool
+results and verifies that the model's final answer contains both counts, both
+first names and the sum. It records a source-linked `completion_evaluated`
+event with the model-response hash, both original tool-result hashes, the
+individual and combined source counts and a bounded explanation. This is a
+simple numeric/string acceptance rule, not a second language-model call.
+
+A provider may return a syntactically valid, terminal `stop` response that
+omits one or more required source facts. In that case the original model
+response is preserved and the evaluator records **`complete=false`**, but
+SWAAG does **not** create a successful assistant-message projection or a
+`turn_finished` receipt. It raises an explicit source-grounded error and
+suppresses any automatic retry of the already-sent provider request. The
+independent original-Git verifier separately requires the evaluator's exact
+source links and successful verdict in addition to independently confirming
+the actual Git-source AST facts. A model answer that merely mentions the right
+numbers alongside other contradictions is still outside this deterministic
+presence check; it is not a general semantic correctness guarantee.
+
+Local HTTP source tests include a completed provider answer that omits the
+required test function names. The original result, two actual registered tool
+receipts and `complete=false` evaluation remain durable, while no successful
+turn is claimed. This is a measurable controller-quality improvement only;
+it does not turn the earlier blocked real Qwen two-source original into a
+successful live task.

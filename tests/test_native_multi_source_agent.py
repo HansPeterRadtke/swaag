@@ -176,6 +176,9 @@ def test_two_real_local_http_native_ast_tools_one_durable_session_with_three_rol
         assert sum(x.event_type=='tool_result' for x in rows)==2
         assert sum(x.event_type=='turn_started' for x in rows)==1
         assert sum(x.event_type=='turn_finished' for x in rows)==1
+        evaluation=[x for x in rows if x.event_type=='completion_evaluated']
+        assert len(evaluation)==1 and evaluation[0].payload['complete'] is True
+        assert evaluation[0].payload['source_combined_test_count']==4
         assert [m['role'] for m in server.sent[-1]['messages']]==[
             'system','user','assistant','tool','assistant','tool']
         assert 'Combined 4' in result.final_assistant_text
