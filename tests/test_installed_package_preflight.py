@@ -78,3 +78,25 @@ def test_missing_root_is_failure_not_success(tmp_path: Path) -> None:
         "--repo", str(tmp_path / "absent"), "--installed", str(tmp_path / "also-absent"),
     ])
     assert result == 1
+
+
+def test_cli_rejects_source_directory_as_fake_installation(tmp_path: Path) -> None:
+    """A comparison against the source itself is never deployment evidence."""
+    repo = tmp_path / "repo"
+    source = repo / "src/swaag"
+    source.mkdir(parents=True)
+    (source / "__init__.py").write_text("current source\n")
+    for installed in (source, repo / "src", source / "nested"):
+        if installed == source / "nested":
+            installed.mkdir()
+        response = subprocess.run(
+            [sys.executable, str(SCRIPT), "--repo", str(repo),
+             "--installed", str(installed)],
+            text=True, capture_output=True, check=False,
+        )
+        assert response.returncode == 1
+        report = json.loads(response.stdout)
+        assert report["passed"] is False
+        assert report["error"] == "ValueError"
+        assert "distinct" in report["reason"].lower()
+    assert MODULE.compare_packages(source, source)["passed"] is True

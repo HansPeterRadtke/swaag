@@ -222,7 +222,17 @@ Before declaring a deployed runtime current, run the read-only, host-independent
 
     python3 scripts/verify-installed-package.py --repo /data/src/github/swaag --venv /data/var/swaag/venv
 
-This compares on-disk source and installed package contents, and rejects stale installations. It does not validate code already loaded by a running service; see docs/installed-package-preflight-2026-10-22.md for interpretation and safe release conditions.
+This compares on-disk source and **actual installed site-packages**, and
+rejects stale installations. Never pass `--installed` pointing at the source
+tree, its parent, or a child: the preflight explicitly refuses those false
+source-to-self comparisons. An explicit `--installed` override is for
+isolated/offline file-comparison tests only; it **skips actual runtime SQLite
+qualification** and must not be called deployment acceptance. The proper
+release gate specifies the target `--venv` without an installed-root override,
+then independently tests imports and the CLI with that interpreter in an
+isolated working directory. It does not validate code already loaded by a
+running service; see docs/installed-package-preflight-2026-10-22.md for
+interpretation and safe release conditions.
 
 The authoritative deterministic regression command is:
 

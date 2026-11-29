@@ -114,6 +114,13 @@ def main(argv: list[str] | None = None) -> int:
         source = args.repo.resolve() / "src/swaag"
         runtime = None if args.installed is not None else inspect_venv(args.venv.resolve())
         installed = args.installed.resolve() if args.installed is not None else Path(runtime["root"])
+        # A staging override was previously able to pass by comparing the
+        # checkout to itself. This says nothing about installed site-packages
+        # and must never be accepted as a deployment/release preflight.
+        # Resolve symlinks first and reject nested/parent directories as well
+        # so a renamed source alias cannot fabricate installation evidence.
+        if source == installed or source in installed.parents or installed in source.parents:
+            raise ValueError("source and installed package roots must be distinct non-overlapping directories")
         comparison = compare_packages(source, installed)
         passed = comparison["passed"] and (runtime is None or runtime["sqlite_compatible"])
         report: dict[str, Any] = {
