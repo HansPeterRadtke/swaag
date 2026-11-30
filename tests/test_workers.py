@@ -107,6 +107,19 @@ class _ObjectiveClient(_WorkerClient):
         return self.result(payload, _action(answer))
 
 
+class _InvalidTerminalClient(_WorkerClient):
+    """Deterministic real agent controller path, not a remote model fake pass."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def send_completion(self, payload: dict[str, Any], **_kwargs) -> CompletionResult:
+        self.calls += 1
+        # Valid outer action JSON, invalid *terminal* assistant message.
+        # The bounded controller must end with a truthful incomplete outcome.
+        return self.result(payload, _action(""))
+
+
 class _CancellableClient(_WorkerClient):
     def __init__(self) -> None:
         self.started = threading.Event()
@@ -822,3 +835,117 @@ def test_invalid_inference_weight_cannot_create_or_change_worker(tmp_path, value
     assert store.get(worker.worker_id) == worker
     with store._connect() as connection:
         assert connection.execute("SELECT COUNT(*) FROM workers").fetchone()[0] == 1
+
+
+def test_worker_records_bounded_validation_exhaustion_as_failed_not_completed(make_config):
+    """A readable fallback after rejected model actions is not a successful task."""
+    from swaag.runtime import AgentRuntime
+
+    client = _InvalidTerminalClient()
+    runtime = AgentRuntime(
+        make_config(
+            model__context_limit=32_000, model__max_retries=0,
+            runtime__max_turn_actions=3, runtime__max_validation_recovery_cycles=1,
+            runtime__completion_evaluation_enabled=False,
+        ),
+        model_client=client,
+    )
+    manager = WorkerManager(runtime, max_workers=1)
+    worker = manager.create("Use the exact source facts; do not invent a final answer")
+    try:
+        manager.start(worker.worker_id)
+        final = manager.wait(worker.worker_id, timeout_seconds=15)
+        assert final.status == "failed"
+        assert final.error == "Incomplete bounded agent turn: validation_recovery_exhausted"
+        assert "validation-recovery limit" in (final.result or "")
+        assert 2 <= client.calls <= 12
+        worker_events = manager.events(worker.worker_id)
+        failures = [e for e in worker_events if e.event_type == "worker_failed"]
+        assert len(failures) == 1
+        assert failures[0].payload["termination_reason"] == "validation_recovery_exhausted"
+        assert failures[0].payload["result_not_verified_complete"] is True
+        assert not any(e.event_type == "worker_completed" for e in worker_events)
+        history = runtime.history.read_history(worker.session_id)
+        completed_turn = [e for e in history if e.event_type == "turn_finished"]
+        assert len(completed_turn) == 1
+        assert completed_turn[0].payload["status"] == "failed"
+        assert completed_turn[0].payload["termination_reason"] == "validation_recovery_exhausted"
+        rebuilt = runtime.history.rebuild_from_history(worker.session_id, write_projections=False)
+        assert rebuilt.metrics.successful_turns == 0
+        assert rebuilt.metrics.failed_turns == 1
+        assert any(e.event_type == "agent_action_rejected" for e in history)
+        assert not any(e.event_type in ("tool_called", "tool_result") for e in history)
+        assert len([e for e in history if e.event_type == "model_request_sent"]) == client.calls
+        assert len([e for e in history if e.event_type == "model_response_received"]) == client.calls
+    finally:
+        manager.shutdown(wait=True)
+
+    # The durable status and reason must survive manager recreation, not be
+    # inferred from the assistant's wording in a later process.
+    second = WorkerManager(runtime, max_workers=1)
+    try:
+        saved = second.store.get(worker.worker_id)
+        assert saved.status == "failed"
+        assert saved.error == "Incomplete bounded agent turn: validation_recovery_exhausted"
+        assert len([e for e in second.events(worker.worker_id)
+                    if e.event_type == "worker_failed"]) == 1
+    finally:
+        second.shutdown(wait=True)
+
+
+def test_worker_success_still_has_no_incomplete_termination_reason(make_config):
+    from swaag.runtime import AgentRuntime
+
+    client = _ObjectiveClient()
+    runtime = AgentRuntime(make_config(model__context_limit=32_000), model_client=client)
+    manager = WorkerManager(runtime, max_workers=1)
+    worker = manager.create("alpha objective")
+    try:
+        manager.start(worker.worker_id)
+        finished = manager.wait(worker.worker_id, timeout_seconds=12)
+        assert finished.status == "completed"
+        assert finished.result == "alpha complete"
+        assert finished.error is None
+        assert not any(e.event_type == "worker_failed" for e in manager.events(worker.worker_id))
+        rebuilt = runtime.history.rebuild_from_history(worker.session_id, write_projections=False)
+        assert rebuilt.metrics.successful_turns == 1
+        assert rebuilt.metrics.failed_turns == 0
+        finished_event = next(e for e in runtime.history.read_history(worker.session_id)
+                              if e.event_type == "turn_finished")
+        assert set(finished_event.payload) == {
+            "turn_index", "assistant_text", "tool_steps", "budget_reports"
+        }
+    finally:
+        manager.shutdown(wait=True)
+
+
+def test_plain_agent_bounded_validation_stop_reports_explicit_incomplete_outcome(make_config):
+    """The core runtime exposes a failure reason even outside WorkerManager."""
+    from swaag.runtime import AgentRuntime
+
+    client = _InvalidTerminalClient()
+    runtime = AgentRuntime(
+        make_config(
+            model__context_limit=32_000, model__max_retries=0,
+            runtime__max_validation_recovery_cycles=1,
+            runtime__max_turn_actions=3,
+        ),
+        model_client=client,
+    )
+    state = runtime.create_or_load_session()
+    result = runtime.run_turn_in_session(state, "Inspect original facts; no invented result")
+    assert result.termination_reason == "validation_recovery_exhausted"
+    assert "validation-recovery limit" in result.assistant_text
+    assert len(result.tool_results) == 0
+    assert client.calls >= 2
+    rows = runtime.history.read_history(state.session_id)
+    assert len([e for e in rows if e.event_type == "turn_finished"]) == 1
+    assert not any(e.event_type in ("tool_called", "tool_result") for e in rows)
+    # A readable fallback is not a verified success even when measured from
+    # the canonical session journal, without consulting a live worker object.
+    rebuilt = runtime.history.rebuild_from_history(state.session_id, write_projections=False)
+    assert rebuilt.metrics.successful_turns == 0
+    assert rebuilt.metrics.failed_turns == 1
+    finished = next(e for e in rows if e.event_type == "turn_finished")
+    assert finished.payload["status"] == "failed"
+    assert finished.payload["termination_reason"] == "validation_recovery_exhausted"

@@ -1549,6 +1549,37 @@ class WorkerManager:
                 if continued is not None:
                     working = continued
                     continue
+                if result.termination_reason is not None:
+                    # An explicitly incomplete bounded model/controller turn
+                    # emitted a normal assistant fallback for the user, but it
+                    # is NOT a successful completed worker. Persist this as a
+                    # failed worker with a stable reason so a fresh manager
+                    # cannot mistake the original source outcome for success.
+                    # Serialize against late owner controls exactly as for
+                    # terminal completion, without replaying any model call.
+                    with self._control_transition_lock:
+                        continued = self._continue_for_pending_controls(
+                            worker_id, working,
+                            phase="bounded_turn_failure_commit",
+                            provisional_result=result.assistant_text,
+                        )
+                        if continued is None:
+                            self._sync_history_events(working)
+                            self.store.transition(
+                                worker_id,
+                                "failed",
+                                expected={"working"},
+                                result=result.assistant_text,
+                                error=f"Incomplete bounded agent turn: {result.termination_reason}",
+                                event_type="worker_failed",
+                                event_payload={
+                                    "termination_reason": result.termination_reason,
+                                    "result_not_verified_complete": True,
+                                },
+                            )
+                            return
+                    working = continued
+                    continue
                 question_state = self.runtime.history.rebuild_from_history(
                     working.session_id, write_projections=False
                 )

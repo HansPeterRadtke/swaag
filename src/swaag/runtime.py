@@ -223,6 +223,10 @@ class TurnResult:
     assistant_text: str
     tool_results: list[ToolExecutionResult]
     budget_reports: list[BudgetReport]
+    # A bounded, explicitly incomplete model/controller stop is not successful
+    # task completion just because an assistant message was durably recorded.
+    # Leave None for ordinary terminal answers and owner-control transitions.
+    termination_reason: str | None = None
 
 
 @dataclass(slots=True)
@@ -955,6 +959,7 @@ class AgentRuntime:
                     "without a verified completion. The requested work is not complete; "
                     "review the preceding tool errors and retry with a narrower, authorized task.",
                     tool_results, budget_reports,
+                    termination_reason="action_budget_exhausted",
                 )
             blocking_edits = apply_revision_controls(self, state)
             if blocking_edits:
@@ -1270,6 +1275,7 @@ class AgentRuntime:
                         "I stopped because the model repeated the same invalid action beyond the configured validation-recovery limit.",
                         tool_results,
                         budget_reports,
+                        termination_reason="validation_recovery_exhausted",
                     )
                 recovery_feedback += (
                     f" This same validation failure has now occurred in {failure_count} mechanical cycle(s). "
@@ -1332,6 +1338,7 @@ class AgentRuntime:
                         "incomplete; inspect the previous tool error or choose a "
                         "different, authorized operation before retrying.",
                         tool_results, budget_reports,
+                        termination_reason="repeated_tool_discovery_exhausted",
                     )
                 recovery_feedback = (
                     "These tools are already loaded. Do not request load_tools "
@@ -1641,6 +1648,7 @@ class AgentRuntime:
                                 "If access is authorized, select the correct project workspace "
                                 "with --root before retrying.",
                                 tool_results, budget_reports,
+                                termination_reason="requested_path_outside_workspace",
                             )
                         signature = stable_json_dumps({
                             "tool": failed_tool_name,
@@ -1658,6 +1666,7 @@ class AgentRuntime:
                                 "Please correct the access or input before retrying; "
                                 "I will not search another directory as a substitute.",
                                 tool_results, budget_reports,
+                                termination_reason="identical_tool_failure_exhausted",
                             )
                 if (not early_tool_acknowledged and not initial_reply_already_delivered
                         and not interrupted_by_control and all_tool_receipts_succeeded
@@ -1841,6 +1850,7 @@ class AgentRuntime:
                         + "Check the recorded tool evidence and correct the underlying blocker "
                         "before starting another attempt.",
                         tool_results, budget_reports,
+                        termination_reason="completion_rejections_exhausted",
                     )
                 recovery_feedback = (
                     "An independent model reviewer rejected the candidate completion. "
@@ -11367,27 +11377,33 @@ class AgentRuntime:
         assistant_text: str,
         tool_results: list[ToolExecutionResult],
         budget_reports: list[BudgetReport],
+        *,
+        termination_reason: str | None = None,
     ) -> TurnResult:
         text = assistant_text
         self._record_message(
             state,
             Message(role="assistant", content=text, created_at=utc_now_iso()),
         )
-        self.history.record_event(
-            state,
-            "turn_finished",
-            {
-                "turn_index": state.turn_count + 1,
-                "assistant_text": text,
-                "tool_steps": len(tool_results),
-                "budget_reports": [asdict(item) for item in budget_reports],
-            },
-        )
+        # The original journal fields remain readable by older consumers.
+        # A bounded stop adds the status already understood by history metrics
+        # and its exact controller reason; ordinary historical/successful
+        # turns keep their existing payload shape and completed default.
+        payload = {
+            "turn_index": state.turn_count + 1,
+            "assistant_text": text,
+            "tool_steps": len(tool_results),
+            "budget_reports": [asdict(item) for item in budget_reports],
+        }
+        if termination_reason is not None:
+            payload.update(status="failed", termination_reason=termination_reason)
+        self.history.record_event(state, "turn_finished", payload)
         return TurnResult(
             session_id=state.session_id,
             assistant_text=text,
             tool_results=tool_results,
             budget_reports=budget_reports,
+            termination_reason=termination_reason,
         )
 
     def _record_message(self, state: SessionState, message: Message) -> None:

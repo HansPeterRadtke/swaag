@@ -124,3 +124,50 @@ registered tool execution**, not a demonstration of arbitrary provider-native
 function IDs or a model independently selecting a parent/child delegation
 plan. Those native serialization capabilities and their limitations are
 reported separately in the previous E/F source-bound demonstrations.
+
+## Core runtime finding: bounded failure must not be worker success
+
+The original J failure revealed a **second, independent core-agent defect**.
+Once a model repeatedly violates the outer `agent_action` terminal schema,
+`AgentRuntime` deliberately stops after its bounded validation-recovery limit
+and writes a truthful assistant message explaining that the original task
+was **not** completed. Previously that fallback used the same ordinary
+`TurnResult` shape as a successful answer. `WorkerManager` therefore stored
+`completed` even when the result said it had stopped without verified
+completion. In J, that was the exact sequence for both original real Qwen
+workers: each made seven model requests, used one genuine permitted AST source
+tool, had six rejected terminal actions and ended with the explicit bounded
+fallback instead of the required strict source JSON.
+
+The corrected core runtime now attaches an optional machine-readable
+`termination_reason` to `TurnResult` for **six explicitly fail-closed stop
+paths**: exhausted action budget, repeated invalid agent-action output,
+repeated tool discovery, denied exact requested filesystem path, identical
+failed tool invocations and exhausted completion-verification rejection.
+It leaves the original assistant message and required append-only
+`turn_finished` fields unchanged. For a new bounded stop, the event also
+records `status=failed` and the exact `termination_reason`. Rebuilding the
+canonical journal now counts that outcome as a failed turn instead of a
+successful one; normal success and old event payloads retain their prior
+shape and interpretation. Historical original events are never rewritten.
+The worker manager checks that reason before accepting terminal success. Under its existing owner-control
+transition lock, it persists a `worker_failed` record with the bounded reason
+and the actual assistant fallback text, or reconciles a newly delivered owner
+control. A natural successful answer still reaches `completed`; the
+mechanical status and the independently verified user-task answer are
+separate facts.
+
+The source-level acceptance tests run the actual local `AgentRuntime` model
+validation and `WorkerManager` lifecycle through a deterministic first-party
+test client that repeatedly returns an invalid terminal answer. They verify
+that the runtime reports `validation_recovery_exhausted`, the worker ends
+`failed` rather than `completed`, the failure reason survives a new worker
+manager instance and the real history contains one original `turn_finished`
+without duplicate models or tools. A separate normal worker remains
+completed and untagged. This is **controller regression evidence**, not
+proof of a new accepted live Qwen task. The next distinct source-frozen
+original is necessary to evaluate actual model behavior after the correction.
+
+Historical J cannot be restarted or overwritten to relabel its failure.
+Prior clean source revisions and owner-approved original trial manifests
+remain immutable for supervisor evaluation.
