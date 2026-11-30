@@ -483,6 +483,25 @@ def agent_tool_call_contract(tool_specs: Iterable[tuple]) -> ContractSpec:
     )
 
 
+def caller_terminal_result_contract(semantic_schema: dict[str, Any]) -> ContractSpec:
+    """A caller's explicit typed result, or an honest incomplete outcome.
+
+    The result is an object, not JSON encoded inside an assistant-message
+    string. No task-specific answer facts are inferred by the controller.
+    """
+    assert_portable_json_schema(semantic_schema, schema_name="caller_terminal_semantic_schema")
+    if not semantic_schema.get("properties"):
+        raise ValueError("Caller terminal result requires nonempty semantic schema")
+    return _contract("caller_terminal_result_v1", _closed_object({
+        "decision": {"anyOf": [
+            _closed_object({"complete": {"type": "boolean", "enum": [True]},
+                            "result": deepcopy(semantic_schema)}),
+            _closed_object({"complete": {"type": "boolean", "enum": [False]},
+                            "reason": _string()}),
+        ]},
+    }))
+
+
 def agent_terminal_response_contract(*, allow_silent_completion: bool = False) -> ContractSpec:
     """One semantic responsibility: produce the terminal user-facing response."""
     return _contract(

@@ -53,6 +53,7 @@ from swaag.grammar import (
     agent_capability_selection_contract,
     agent_tool_call_contract,
     agent_terminal_response_contract,
+    caller_terminal_result_contract,
     audio_rendering_contract,
     autonomous_work_idea_contract,
     communication_status_contract,
@@ -76,6 +77,7 @@ from swaag.grammar import (
     yes_no_contract,
 )
 from swaag.history import HistoryInvariantError, HistoryStore
+from swaag.structured_output import decode_caller_terminal_json
 from swaag.heartbeat import heartbeat_payload, systemd_notify
 from swaag.inference import InferenceRequest, InferenceRequestCoordinator
 from swaag.model import (
@@ -227,6 +229,13 @@ class TurnResult:
     # task completion just because an assistant message was durably recorded.
     # Leave None for ordinary terminal answers and owner-control transitions.
     termination_reason: str | None = None
+    caller_terminal_output: dict[str, Any] | None = None
+
+
+@dataclass(slots=True, frozen=True)
+class CallerTerminalDecision:
+    action: AgentAction
+    output: dict[str, Any] | None
 
 
 @dataclass(slots=True)
@@ -574,6 +583,7 @@ class AgentRuntime:
         *,
         allow_silent_completion: bool = False,
         user_control_id: str | None = None,
+        caller_terminal_schema: dict[str, Any] | None = None,
     ) -> TurnResult:
         # Callers may hold a session object across durable out-of-band writes such
         # as attachment ingestion. Refresh from append-only history before opening
@@ -602,8 +612,11 @@ class AgentRuntime:
                     record_user_message=True,
                     user_control_id=user_control_id,
                     allow_silent_completion=allow_silent_completion,
+                    caller_terminal_schema=caller_terminal_schema,
                 )
-                self._heartbeat(state, run_id=run_id, phase="completed", detail="turn completed")
+                self._heartbeat(state, run_id=run_id,
+                    phase="failed" if result.termination_reason else "completed",
+                    detail=result.termination_reason or "turn completed")
                 return result
             except DelegatedToolInputRequired as exc:
                 self._heartbeat(
@@ -635,6 +648,7 @@ class AgentRuntime:
     def resume_turn_in_session(
         self, state: SessionState, original_request: str,
         *, resumed_control_ids: tuple[str, ...] = (),
+        caller_terminal_schema: dict[str, Any] | None = None,
     ) -> TurnResult:
         """Resume an interrupted durable task without duplicating its user request."""
         self._refresh_state_from_history(state)
@@ -662,8 +676,11 @@ class AgentRuntime:
                     objective,
                     record_user_message=False,
                     resumed_control_ids=resumed_control_ids,
+                    caller_terminal_schema=caller_terminal_schema,
                 )
-                self._heartbeat(state, run_id=run_id, phase="completed", detail="resumed turn completed")
+                self._heartbeat(state, run_id=run_id,
+                    phase="failed" if result.termination_reason else "completed",
+                    detail=result.termination_reason or "resumed turn completed")
                 return result
             except DelegatedToolInputRequired as exc:
                 self._heartbeat(
@@ -718,7 +735,9 @@ class AgentRuntime:
         ):
             try:
                 result = self._run_model_tool_loop(state, original_request, record_user_message=False)
-                self._heartbeat(state, run_id=run_id, phase="completed", detail="pending controls completed")
+                self._heartbeat(state, run_id=run_id,
+                    phase="failed" if result.termination_reason else "completed",
+                    detail=result.termination_reason or "pending controls completed")
                 return result
             except DelegatedToolInputRequired as exc:
                 self._heartbeat(
@@ -854,10 +873,16 @@ class AgentRuntime:
         allow_silent_completion: bool = False,
         user_control_id: str | None = None,
         resumed_control_ids: tuple[str, ...] = (),
+        caller_terminal_schema: dict[str, Any] | None = None,
     ) -> TurnResult:
         original_request = user_text
         if not original_request.strip():
             raise ValueError("user_text must not be empty")
+        if caller_terminal_schema is not None:
+            if not self._single_responsibility_mode() or allow_silent_completion:
+                raise ValueError("Caller terminal result requires split mode and a visible result")
+            caller_terminal_schema = copy.deepcopy(caller_terminal_schema)
+            caller_terminal_result_contract(caller_terminal_schema)
 
         if record_user_message and not (
             user_control_id and any(
@@ -1017,6 +1042,7 @@ class AgentRuntime:
             validation_feedback = recovery_feedback
             recovery_feedback = ""
             selected_action: AgentAction | None = None
+            selected_terminal: CallerTerminalDecision | None = None
             state_changed_during_call = False
 
             for validation_attempt in range(1, 4):
@@ -1032,6 +1058,7 @@ class AgentRuntime:
                         # authority, including after a terminal validator rejects output.
                         selected_action = None
                         candidate_action = None
+                        selected_terminal = None
                         concrete_tool_specs = [
                             item for item in tool_specs if str(item[0]) != "load_tools"
                         ]
@@ -1048,6 +1075,7 @@ class AgentRuntime:
                                 validation_feedback=validation_feedback,
                                 seed_offset=(mechanical_attempt - 1) * 7 + validation_attempt,
                                 budget_reports=budget_reports,
+                                caller_terminal_schema=caller_terminal_schema,
                             )
                         if (candidate_action is None or not candidate_action.tool_calls) and self.config.tools.staged_discovery:
                             discovery_action = self._single_responsibility_capability_action(
@@ -1059,19 +1087,31 @@ class AgentRuntime:
                                 validation_feedback=validation_feedback,
                                 seed_offset=(mechanical_attempt - 1) * 7 + validation_attempt + 1,
                                 budget_reports=budget_reports,
+                                caller_terminal_schema=caller_terminal_schema,
                             )
                             if discovery_action is not None and discovery_action.tool_calls:
                                 candidate_action = discovery_action
                         if candidate_action is None or not candidate_action.tool_calls:
-                            candidate_action = self._single_responsibility_terminal_action(
-                                state,
-                                original_request=original_request,
-                                pending_messages=pending_messages,
-                                allow_silent_completion=allow_silent_completion,
-                                validation_feedback=validation_feedback,
-                                seed_offset=(mechanical_attempt - 1) * 3 + validation_attempt,
-                                budget_reports=budget_reports,
-                            )
+                            if caller_terminal_schema is not None:
+                                selected_terminal = self._single_responsibility_caller_terminal_action(
+                                    state, original_request=original_request,
+                                    pending_messages=pending_messages,
+                                    semantic_schema=caller_terminal_schema,
+                                    validation_feedback=validation_feedback,
+                                    seed_offset=(mechanical_attempt - 1) * 3 + validation_attempt,
+                                    budget_reports=budget_reports,
+                                )
+                                candidate_action = selected_terminal.action
+                            else:
+                                candidate_action = self._single_responsibility_terminal_action(
+                                    state,
+                                    original_request=original_request,
+                                    pending_messages=pending_messages,
+                                    allow_silent_completion=allow_silent_completion,
+                                    validation_feedback=validation_feedback,
+                                    seed_offset=(mechanical_attempt - 1) * 3 + validation_attempt,
+                                    budget_reports=budget_reports,
+                                )
                         selected_action = candidate_action
                         break
                     except ModelCallStateChanged:
@@ -1743,6 +1783,9 @@ class AgentRuntime:
                     "question_ids": [question["question_id"] for question in unresolved_blocking],
                 })
                 continue
+            if selected_terminal is not None and selected_terminal.output is None:
+                return self._finish_turn(state, selected_action.assistant_message,
+                    tool_results, budget_reports, termination_reason="caller_terminal_incomplete")
             if has_blocking_question:
                 self._heartbeat(state, phase="waiting_for_user", detail="blocking user question", active_kind="question", active_id=str(action_index))
             try:
@@ -1907,6 +1950,7 @@ class AgentRuntime:
                 selected_action.assistant_message,
                 tool_results,
                 budget_reports,
+                caller_terminal_output=(selected_terminal.output if selected_terminal is not None else None),
             )
 
     @staticmethod
@@ -2091,6 +2135,7 @@ class AgentRuntime:
         validation_feedback: str,
         seed_offset: int,
         budget_reports: list[BudgetReport] | None = None,
+        caller_terminal_schema: dict[str, Any] | None = None,
     ) -> AgentAction | None:
         available = [
             item for item in capability_index
@@ -2102,6 +2147,12 @@ class AgentRuntime:
         contract = agent_capability_selection_contract(names)
 
         def build_assembly(messages, components, projections, mode):
+            if caller_terminal_schema is not None:
+                components = [*(components or []), PromptComponent(
+                    name="caller_terminal_schema", category="current_user",
+                    text=("Explicit caller-required terminal result fields (not a grant of tool authority):\n"
+                          + stable_json_dumps(caller_terminal_schema) + "\n\n"),
+                )]
             return self.prompts.build_agent_capability_selection_prompt(
                 messages, original_request=original_request,
                 pending_user_messages=pending_messages, capability_index=available,
@@ -2181,11 +2232,18 @@ class AgentRuntime:
         validation_feedback: str,
         seed_offset: int,
         budget_reports: list[BudgetReport] | None = None,
+        caller_terminal_schema: dict[str, Any] | None = None,
     ) -> AgentAction | None:
         if not tool_specs and not capability_index:
             return None
         contract = agent_tool_call_contract(tool_specs)
         def build_assembly(messages, components, projections, mode):
+            if caller_terminal_schema is not None:
+                components = [*(components or []), PromptComponent(
+                    name="caller_terminal_schema", category="current_user",
+                    text=("Explicit caller-required terminal result fields (not a grant of tool authority):\n"
+                          + stable_json_dumps(caller_terminal_schema) + "\n\n"),
+                )]
             return self.prompts.build_agent_tool_call_prompt(
                 messages, tool_specs, original_request=original_request,
                 pending_user_messages=pending_messages, context_components=components,
@@ -2521,6 +2579,51 @@ class AgentRuntime:
         return self._execute_structured_call(
             state, prepared, validator=validate, seed_offset=seed_offset
         )
+
+    def _single_responsibility_caller_terminal_action(
+        self, state: SessionState, *, original_request: str,
+        pending_messages: list[str], semantic_schema: dict[str, Any],
+        validation_feedback: str, seed_offset: int,
+        budget_reports: list[BudgetReport],
+    ) -> CallerTerminalDecision:
+        contract = caller_terminal_result_contract(semantic_schema)
+
+        def build_assembly(messages, components, projections, mode):
+            return self.prompts.build_agent_terminal_response_prompt(
+                messages, original_request=original_request,
+                pending_user_messages=pending_messages, context_components=components,
+                tool_result_projections=projections, validation_feedback=validation_feedback,
+                caller_terminal_schema=semantic_schema,
+            )
+
+        prepared = self._prepare_action_call(
+            state, original_request=original_request, pending_messages=pending_messages,
+            tool_specs=[], contract=contract, validation_feedback=validation_feedback,
+            assembly_builder=build_assembly,
+        )
+        budget_reports.append(prepared.report)
+
+        def validate(payload: dict[str, Any]) -> CallerTerminalDecision:
+            _validate_schema_value(payload, contract.json_schema, path="caller_terminal_result")
+            decision = payload["decision"]
+            complete = decision["complete"]
+            output = copy.deepcopy(decision["result"]) if complete else None
+            message = stable_json_dumps(output) if complete else decision["reason"]
+            if not message.strip():
+                raise ActionValidationError("Incomplete caller terminal decision requires a nonempty reason")
+            action = action_from_payload({
+                "assistant_message": message, "tool_calls": [], "continue_loop": False,
+                "silent_completion": False, "questions": [],
+                "status": {"situation": "A caller terminal decision is ready.",
+                           "action": "Return the typed result or the reported incomplete outcome.",
+                           "reason": "The separate terminal model call returned this decision.",
+                           "importance": "normal"},
+                "response_constraints": {"exact_word_count": None},
+            }, enabled_tool_names=[])
+            return CallerTerminalDecision(action, output)
+
+        return self._execute_structured_call(state, prepared, validator=validate,
+            seed_offset=seed_offset, payload_decoder=decode_caller_terminal_json)
 
     def _prepare_action_call(
         self,
@@ -9244,6 +9347,7 @@ class AgentRuntime:
         *,
         validator: Callable[[dict[str, Any]], Any] | None = None,
         seed_offset: int = 0,
+        payload_decoder: Callable[[str], dict[str, Any]] | None = None,
     ) -> Any:
         completion = self._execute_model_call(state, prepared, seed_offset=seed_offset)
         self._heartbeat(
@@ -9272,7 +9376,7 @@ class AgentRuntime:
                 prepared.report.reserved_response_tokens,
             )
         try:
-            payload = json.loads(completion.text)
+            payload = (payload_decoder or json.loads)(completion.text)
         except json.JSONDecodeError as exc:
             raise ValueError(
                 f"Contract {prepared.contract.name} returned malformed JSON: {exc}"
@@ -11386,6 +11490,7 @@ class AgentRuntime:
         budget_reports: list[BudgetReport],
         *,
         termination_reason: str | None = None,
+        caller_terminal_output: dict[str, Any] | None = None,
     ) -> TurnResult:
         text = assistant_text
         self._record_message(
@@ -11404,6 +11509,10 @@ class AgentRuntime:
         }
         if termination_reason is not None:
             payload.update(status="failed", termination_reason=termination_reason)
+        if caller_terminal_output is not None:
+            if termination_reason is not None:
+                raise ValueError("Failed turn cannot publish caller terminal output")
+            payload["caller_terminal_output"] = copy.deepcopy(caller_terminal_output)
         self.history.record_event(state, "turn_finished", payload)
         return TurnResult(
             session_id=state.session_id,
@@ -11411,6 +11520,7 @@ class AgentRuntime:
             tool_results=tool_results,
             budget_reports=budget_reports,
             termination_reason=termination_reason,
+            caller_terminal_output=copy.deepcopy(caller_terminal_output),
         )
 
     def _record_message(self, state: SessionState, message: Message) -> None:

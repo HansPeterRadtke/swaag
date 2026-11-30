@@ -368,3 +368,224 @@ def test_worker_message_rebuilds_preempted_caller_structured_output(make_config)
         if event.event_type == "worker_control_continuation_started"
     )
     assert continuation.payload["phase"] == "caller_structured_output"
+
+
+class _TypedTerminalClient(_StructuredOutputClient):
+    """Local deterministic controller fixture, not live inference evidence."""
+    def __init__(self, replies, *, path=None):
+        super().__init__()
+        self.replies = list(replies)
+        self.path = path
+        self.selected_tool = False
+        self.terminal_calls = 0
+
+    def send_completion(self, payload, **kwargs):
+        self.requests.append(payload)
+        if payload['contract'] == 'agent_tool_call':
+            calls = []
+            if self.path is not None and not self.selected_tool:
+                self.selected_tool = True
+                calls = [{'tool_name':'python_source_structure','arguments':{'path':str(self.path)}}]
+            text = json.dumps({'tool_calls':calls})
+        else:
+            assert payload['contract'] == 'caller_terminal_result_v1'
+            self.terminal_calls += 1
+            assert self.replies, 'Unexpected terminal retry'
+            value = self.replies.pop(0)
+            text = value if isinstance(value,str) else json.dumps(value)
+        return CompletionResult(text=text,raw_request=payload,raw_response={'content':text},
+                                prompt_tokens=None,completion_tokens=None,finish_reason='stop')
+
+
+def _typed_config(make_config, **kwargs):
+    return make_config(model__max_semantic_responsibilities_per_call=1,
+                       model__context_limit=32000, model__max_retries=0,
+                       tools__enabled=['python_source_structure'],
+                       runtime__max_turn_actions=3, runtime__max_validation_recovery_cycles=1,
+                       **kwargs)
+
+
+def _typed_schema():
+    return _closed({'count':{'type':'integer'}, 'first_test':{'type':'string'}})
+
+
+def test_typed_terminal_explicit_schema_returns_actual_model_fields_without_second_output_call(make_config,tmp_path):
+    source=tmp_path/'source.py'; source.write_text('def test_exact_fact():\n    pass\n')
+    expected={'count':1,'first_test':'test_exact_fact'}
+    client=_TypedTerminalClient([{'decision':{'complete':True,'result':expected}}],path=source)
+    runtime=AgentRuntime(_typed_config(make_config),model_client=client)
+    mgr=WorkerManager(runtime,max_workers=1)
+    api=TaskApi(mgr)
+    schema=_closed({**_typed_schema()['properties'],'worker':{'type':'string'}})
+    try:
+        item=api.execute('create',{'objective':'Inspect the authorized source and return the exact test facts.',
+            'output_schema':schema,'mechanical_fields':{'worker':'worker_id'},'terminal_output':True,'start':True})
+        wid=item['worker']['worker_id']; record=mgr.wait(wid,timeout_seconds=20)
+        assert record.status=='completed',record.error
+        assert json.loads(record.result)==expected
+        assert mgr.structured_output(wid)=={**expected,'worker':wid}
+        assert [x['contract'] for x in client.requests]==['agent_tool_call','agent_tool_call','caller_terminal_result_v1']
+        assert 'test_exact_fact' in client.requests[-1]['prompt']  # Real tool result, not expected answer in objective.
+        assert 'not as an escaped JSON string' in client.requests[-1]['prompt']
+        assert all('Explicit caller-required terminal result fields' in x['prompt'] for x in client.requests[:2])
+        result_schema=client.requests[-1]['json_schema']['properties']['decision']['anyOf'][0]['properties']['result']
+        assert result_schema==_typed_schema()
+        rows=runtime.history.read_history(record.session_id)
+        assert sum(e.event_type=='tool_called' for e in rows)==sum(e.event_type=='tool_result' for e in rows)==1
+        finish=next(e for e in rows if e.event_type=='turn_finished')
+        assert finish.payload['caller_terminal_output']==expected
+        assert finish.payload['budget_reports']==[e.payload['budget_report'] for e in rows if e.event_type=='model_request_sent']
+        assert not any(e.event_type=='caller_structured_output_created' for e in rows)
+        assert mgr.events(wid)[0].payload['caller_output_spec']['terminal_output'] is True
+    finally:mgr.shutdown(wait=True)
+    fresh=WorkerManager(runtime,max_workers=1)
+    try:
+        assert fresh.inspect(wid)['caller_output_spec']['terminal_output'] is True
+        assert fresh.structured_output(wid)=={**expected,'worker':wid}
+    finally:fresh.shutdown(wait=True)
+
+
+def test_typed_terminal_incomplete_branch_is_failed_without_semantic_output(make_config):
+    client=_TypedTerminalClient([{'decision':{'complete':False,'reason':'Required source is unavailable.'}}])
+    runtime=AgentRuntime(_typed_config(make_config),model_client=client)
+    mgr=WorkerManager(runtime,max_workers=1)
+    try:
+        w=mgr.create('Inspect an unavailable source.',output_schema=_typed_schema(),terminal_output=True)
+        mgr.start(w.worker_id); r=mgr.wait(w.worker_id,timeout_seconds=20)
+        assert r.status=='failed' and 'caller_terminal_incomplete' in r.error
+        assert r.result=='Required source is unavailable.' and mgr.structured_output(w.worker_id) is None
+        assert [x['contract'] for x in client.requests]==['agent_tool_call','caller_terminal_result_v1']
+        rows=runtime.history.read_history(w.session_id);f=next(x for x in rows if x.event_type=='turn_finished')
+        assert f.payload['status']=='failed' and 'caller_terminal_output' not in f.payload
+        assert not any(x.event_type=='worker_completed' for x in mgr.events(w.worker_id))
+        rebuilt=runtime.history.rebuild_from_history(w.session_id,write_projections=False)
+        assert rebuilt.metrics.failed_turns==1 and rebuilt.metrics.successful_turns==0
+    finally:mgr.shutdown(wait=True)
+
+
+@pytest.mark.parametrize('bad',[
+    {'decision':{'complete':True,'result':{'count':True,'first_test':'x'}}},
+    {'decision':{'complete':True,'result':{'count':1,'first_test':'x'},'reason':'also incomplete'}},
+    {'decision':{'complete':False,'reason':'  '}},
+    '{"decision":{"complete":true,"result":{"count":1,"count":2,"first_test":"x"}}}',
+    '{"decision":{"complete":true,"result":{"count":NaN,"first_test":"x"}}}',
+])
+def test_typed_terminal_invalid_candidate_rejected_then_real_valid_result(make_config,bad):
+    expected={'count':1,'first_test':'x'}
+    client=_TypedTerminalClient([bad,{'decision':{'complete':True,'result':expected}}])
+    runtime=AgentRuntime(_typed_config(make_config),model_client=client)
+    mgr=WorkerManager(runtime,max_workers=1)
+    try:
+        w=mgr.create('Return the typed result.',output_schema=_typed_schema(),terminal_output=True)
+        mgr.start(w.worker_id);r=mgr.wait(w.worker_id,timeout_seconds=20)
+        assert r.status=='completed',r.error
+        assert client.terminal_calls==2 and mgr.structured_output(w.worker_id)==expected
+        rows=runtime.history.read_history(w.session_id)
+        assert sum(e.event_type=='agent_action_rejected' for e in rows)==1
+        assert sum(e.event_type=='turn_finished' for e in rows)==1
+        assert not any(e.event_type=='tool_called' for e in rows)
+    finally:mgr.shutdown(wait=True)
+
+
+def test_typed_terminal_caller_authority_is_explicit_and_legacy_payload_unchanged(make_config):
+    assert 'terminal_output' not in prepare_caller_output_spec(_typed_schema()).payload()
+    for kw in ({'terminal_output':True},{'output_schema':_typed_schema(),'terminal_output':'true'}):
+        runtime=AgentRuntime(_typed_config(make_config),model_client=_TypedTerminalClient([]))
+        mgr=WorkerManager(runtime,max_workers=1)
+        try:
+            with pytest.raises(ValueError,match='terminal_output'):mgr.create('A task.',**kw)
+        finally:mgr.shutdown(wait=True)
+    runtime=AgentRuntime(make_config(model__max_semantic_responsibilities_per_call=6),model_client=_TypedTerminalClient([]))
+    mgr=WorkerManager(runtime,max_workers=1)
+    try:
+        with pytest.raises(ValueError,match='split-responsibility'):mgr.create('A task.',output_schema=_typed_schema(),terminal_output=True)
+    finally:mgr.shutdown(wait=True)
+
+
+def test_typed_terminal_resume_requires_same_explicit_split_mode(make_config):
+    cfg=_typed_config(make_config);client=_TypedTerminalClient([]);runtime=AgentRuntime(cfg,model_client=client)
+    mgr=WorkerManager(runtime,max_workers=1)
+    w=mgr.create('A task.',output_schema=_typed_schema(),terminal_output=True)
+    mgr.shutdown(wait=True)
+    cfg.model.max_semantic_responsibilities_per_call=6
+    other=WorkerManager(runtime,max_workers=1)
+    try:
+        other.start(w.worker_id);r=other.wait(w.worker_id,timeout_seconds=10)
+        assert r.status=='failed' and 'Durable terminal_output requires split' in r.error
+        assert not client.requests
+    finally:other.shutdown(wait=True)
+
+
+def test_typed_terminal_failed_revision_does_not_expose_previous_structured_result(make_config):
+    expected={'count':1,'first_test':'old'}
+    client=_TypedTerminalClient([{'decision':{'complete':True,'result':expected}},
+                                {'decision':{'complete':False,'reason':'New source unavailable.'}}])
+    runtime=AgentRuntime(_typed_config(make_config),model_client=client)
+    mgr=WorkerManager(runtime,max_workers=1)
+    try:
+        w=mgr.create('Return typed facts.',output_schema=_typed_schema(),terminal_output=True)
+        mgr.start(w.worker_id);assert mgr.wait(w.worker_id,timeout_seconds=20).status=='completed'
+        assert mgr.structured_output(w.worker_id)==expected
+        mgr.resume(w.worker_id,message='Use the newly specified source instead.')
+        r=mgr.wait(w.worker_id,timeout_seconds=20)
+        assert r.status=='failed' and 'caller_terminal_incomplete' in r.error
+        assert mgr.structured_output(w.worker_id) is None
+        events=mgr.events(w.worker_id)
+        previous=[e for e in events if e.event_type=='worker_completed']
+        assert len(previous)==1 and previous[0].payload['structured_output']==expected
+        assert 'Use the newly specified source instead.' in client.requests[-1]['prompt']
+    finally:mgr.shutdown(wait=True)
+
+
+class _BlockingTypedTerminalClient(_TypedTerminalClient):
+    def __init__(self, *, redirect=False):
+        super().__init__([{'decision':{'complete':True,'result':{'count':2,'first_test':'revised'}}}])
+        self.started=threading.Event();self.first=True;self.redirect=redirect
+
+    def send_completion(self,payload,*,cancel_check=None,**kwargs):
+        if payload['contract']=='caller_terminal_result_v1' and self.first:
+            self.first=False;self.requests.append(payload);self.started.set()
+            deadline=time.monotonic()+10
+            while time.monotonic()<deadline:
+                if cancel_check is not None and cancel_check():
+                    raise ModelCallPreempted('typed terminal control observed')
+                time.sleep(.005)
+            raise AssertionError('Missing typed terminal cancellation/preemption')
+        if payload['contract']=='caller_terminal_result_v1' and self.redirect:
+            assert 'new exact typed direction' in payload['prompt']
+        return super().send_completion(payload,cancel_check=cancel_check,**kwargs)
+
+
+def test_typed_terminal_cancellation_cannot_publish_a_result(make_config):
+    client=_BlockingTypedTerminalClient()
+    runtime=AgentRuntime(_typed_config(make_config),model_client=client)
+    mgr=WorkerManager(runtime,max_workers=1)
+    try:
+        w=mgr.create('Return typed facts.',output_schema=_typed_schema(),terminal_output=True)
+        mgr.start(w.worker_id);assert client.started.wait(10)
+        mgr.cancel(w.worker_id,reason='Stop typed result now');r=mgr.wait(w.worker_id,timeout_seconds=20)
+        assert r.status=='canceled' and mgr.structured_output(w.worker_id) is None
+        assert not any(e.event_type=='worker_completed' for e in mgr.events(w.worker_id))
+        assert client.terminal_calls==0
+    finally:mgr.shutdown(wait=True)
+
+
+def test_typed_terminal_preempted_by_new_control_preserves_schema(make_config):
+    client=_BlockingTypedTerminalClient(redirect=True)
+    runtime=AgentRuntime(_typed_config(make_config),model_client=client)
+    mgr=WorkerManager(runtime,max_workers=1)
+    try:
+        w=mgr.create('Return typed facts.',output_schema=_typed_schema(),terminal_output=True)
+        mgr.start(w.worker_id)
+        assert client.started.wait(10)
+        mgr.message(w.worker_id,'new exact typed direction')
+        result=mgr.wait(w.worker_id,timeout_seconds=20)
+        assert result.status=='completed',result.error
+        assert mgr.structured_output(w.worker_id)=={'count':2,'first_test':'revised'}
+        requests=[x for x in client.requests if x['contract']=='caller_terminal_result_v1']
+        assert len(requests)==2
+        assert requests[0]['json_schema']==requests[1]['json_schema']
+        assert 'new exact typed direction' in requests[-1]['prompt']
+        assert sum(e.event_type=='worker_completed' for e in mgr.events(w.worker_id))==1
+    finally:
+        mgr.shutdown(wait=True)

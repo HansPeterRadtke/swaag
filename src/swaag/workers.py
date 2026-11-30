@@ -662,11 +662,17 @@ class WorkerManager:
         name: str | None = None,
         output_schema: dict[str, Any] | None = None,
         mechanical_fields: dict[str, str] | None = None,
+        terminal_output: bool = False,
         completion_mode: str = "natural",
         presentation_modes: list[str] | None = None,
         inference_weight: float = 1.0,
     ) -> WorkerRecord:
-        output_spec = prepare_caller_output_spec(output_schema, mechanical_fields)
+        output_spec = prepare_caller_output_spec(output_schema, mechanical_fields,
+                                                terminal_output=terminal_output)
+        if terminal_output and not self.runtime._single_responsibility_mode():
+            raise ValueError("terminal_output requires split-responsibility runtime")
+        if terminal_output and presentation_modes:
+            raise ValueError("terminal_output does not support presentation modes")
         mode = str(completion_mode).strip()
         if mode not in WORKER_COMPLETION_MODES:
             raise ValueError(
@@ -1250,7 +1256,16 @@ class WorkerManager:
     def _structured_output_from_events(
         events: list[WorkerEvent],
     ) -> dict[str, Any] | None:
+        # Opt-in direct terminal results describe the current durable run,
+        # never a prior completed run after a new failure or queued revision.
+        spec = events[0].payload.get("caller_output_spec") if events else None
+        direct_terminal = isinstance(spec, dict) and spec.get("terminal_output") is True
         for event in reversed(events):
+            if direct_terminal and "to_status" in event.payload:
+                if event.event_type != "worker_completed":
+                    return None
+                output = event.payload.get("structured_output")
+                return dict(output) if isinstance(output, dict) else None
             output = event.payload.get("structured_output")
             if isinstance(output, dict):
                 return dict(output)
@@ -1476,8 +1491,12 @@ class WorkerManager:
             working.session_id, write_projections=False
         )
         self.runtime.bind_tool_runtime_capability(working.session_id, "worker_id", worker_id)
-        output_spec = self._output_spec(working)
         try:
+            output_spec = self._output_spec(working)
+            terminal_schema = (output_spec.semantic_schema if output_spec is not None
+                               and output_spec.terminal_output else None)
+            if terminal_schema is not None and not self.runtime._single_responsibility_mode():
+                raise ValueError("Durable terminal_output requires split-responsibility runtime")
             while True:
                 latest = self.store.get(worker_id)
                 if latest.status == "cancellation_requested":
@@ -1501,11 +1520,13 @@ class WorkerManager:
                     ):
                         if working.run_count == 1 and not state.messages:
                             result = self.runtime.run_turn_in_session(
-                                state, working.objective
+                                state, working.objective,
+                                **({"caller_terminal_schema": terminal_schema} if terminal_schema is not None else {}),
                             )
                         else:
                             result = self.runtime.resume_turn_in_session(
-                                state, working.objective
+                                state, working.objective,
+                                **({"caller_terminal_schema": terminal_schema} if terminal_schema is not None else {}),
                             )
                 except ModelCallStateChanged:
                     # A control message may invalidate any in-flight model call,
@@ -1685,13 +1706,18 @@ class WorkerManager:
                 structured_output = None
                 if output_spec is not None:
                     try:
-                        semantic_output = self.runtime.generate_caller_structured_output(
-                            state,
-                            original_request=working.objective,
-                            assistant_message=result.assistant_text,
-                            tool_results=result.tool_results,
-                            semantic_schema=output_spec.semantic_schema,
-                        )
+                        if output_spec.terminal_output:
+                            semantic_output = result.caller_terminal_output
+                            if semantic_output is None:
+                                raise ValueError("Durable typed terminal result was not produced")
+                        else:
+                            semantic_output = self.runtime.generate_caller_structured_output(
+                                state,
+                                original_request=working.objective,
+                                assistant_message=result.assistant_text,
+                                tool_results=result.tool_results,
+                                semantic_schema=output_spec.semantic_schema,
+                            )
                     except ModelCallStateChanged:
                         continued = self._continue_for_pending_controls(
                             worker_id,
@@ -1890,7 +1916,8 @@ class WorkerManager:
         mechanical_fields = payload.get("mechanical_fields")
         if not isinstance(schema, dict) or not isinstance(mechanical_fields, dict):
             raise RuntimeError(f"Worker {record.worker_id} has an invalid caller output spec")
-        return prepare_caller_output_spec(schema, mechanical_fields)
+        return prepare_caller_output_spec(schema, mechanical_fields,
+                                          terminal_output=payload.get("terminal_output", False))
 
 
 def _pid_is_alive(value: Any) -> bool:

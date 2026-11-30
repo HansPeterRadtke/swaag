@@ -104,3 +104,26 @@ The runtime does not use keywords, source-specific priority, or deterministic co
 Worker inspection keeps semantic status separate from `mechanical_status`. The mechanical projection includes the validated active run phase/substate, semantic operation kind, active mechanical object, transition sequence and stage-entry timestamps, heartbeat time, synchronous wait state, running processes, pending controls, and pending durable wakeups plus `next_wakeup_at`. Context compilation distinguishes instruction resolution, prompt serialization, token measurement, and fit/overflow; output and tool-effect validation are separately visible. Blocking model and tool operations refresh the same heartbeat independently of model-authored status text.
 
 Due wakeups enter the same exact pending-control queue. The communication service resolves the session's durable worker owner and moves an idle worker back through `queued` and `working`; it never runs the session behind the worker store. The standalone wakeup service uses the same worker-aware dispatcher and conflicts with the communication service so two process-local supervisors cannot race. Explicit worker cancellation cancels every still-scheduled or claimed wakeup after its durable lifecycle transition and records their IDs in a separate worker event.
+
+### Opt-in direct typed terminal result (November 30)
+
+For explicit machine callers using a split-responsibility runtime
+(`model.max_semantic_responsibilities_per_call=1`), set `terminal_output: true`
+alongside a nonempty semantic `output_schema`. The final model call returns
+the caller-defined fields directly in a portable closed decision object,
+rather than encoding JSON in an assistant string and regenerating the result
+in a second model call. The other branch reports an explicit incomplete reason
+and ends the worker as failed; neither that branch nor malformed output may
+commit a current structured result. The ordinary textual result is the
+canonical JSON representation of the successful semantic fields. Mechanical
+bindings are added separately and the complete merged object is validated
+at the worker commit boundary. The original model response remains in
+canonical history. Resumed or revised workers retain the original schema;
+a failed new run does not expose a prior successful result as current output.
+
+This is opt-in and does not change the default worker result contract.
+Continuous workers, combined-action mode, and optional presentation modes
+are not supported with this option. Schema conformance alone is not proof
+that the model's factual answer is correct; independent acceptance of exact
+task evidence is still required. No native provider function-call or
+model-selected delegation capability is implied.

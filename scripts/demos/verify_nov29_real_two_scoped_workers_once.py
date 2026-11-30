@@ -21,7 +21,7 @@ import sqlite3
 from swaag.events import verify_event_integrity
 from swaag.types import HistoryEvent
 
-from scripts.demos.nov29_real_two_scoped_workers_once import MODEL, _sha, _trial
+from scripts.demos.nov29_real_two_scoped_workers_once import MODEL, _sha, _trial, _typed_schema
 
 
 def check(repo:Path,evidence:Path,*,scenario: str = 'legacy', test_fixture: bool = False) -> dict:
@@ -46,6 +46,9 @@ def check(repo:Path,evidence:Path,*,scenario: str = 'legacy', test_fixture: bool
         raw = subprocess.check_output(['git','-C',str(repo),'show','HEAD:'+name],timeout=14)
         if _sha(raw)!=manifest.get(key):
             raise ValueError('Original runner/verifier Git identity differs from manifest')
+    if scenario=='typed' and (manifest.get('caller_output_schema')!=_typed_schema() or
+            json.loads((evidence/'caller-output-schema.json').read_text())!=_typed_schema()):
+        raise ValueError('Exact caller terminal schema not preserved')
     outputs={}; checks={}; oracle_total=0
     session_ids=[]; source_evidence=[]
     for side,relative in zip(('a','b'),source_pair):
@@ -135,6 +138,13 @@ def check(repo:Path,evidence:Path,*,scenario: str = 'legacy', test_fixture: bool
         try:
             row=connection.execute('SELECT status, session_id, result FROM workers WHERE worker_id=?',
                                    (result['worker_id'],)).fetchone()
+            if scenario=='typed':
+                created=connection.execute("SELECT payload_json FROM worker_events WHERE worker_id=? AND event_type='worker_created'",(result['worker_id'],)).fetchall()
+                completed=connection.execute("SELECT payload_json FROM worker_events WHERE worker_id=? AND event_type='worker_completed'",(result['worker_id'],)).fetchall()
+                if (len(created)!=1 or len(completed)!=1 or
+                        json.loads(created[0][0]).get('caller_output_spec')!={'schema':_typed_schema(),'mechanical_fields':{},'terminal_output':True} or
+                        json.loads(completed[0][0]).get('structured_output')!=answer):
+                    raise ValueError('Original durable typed caller authority/result missing')
         finally:
             connection.close()
         if row!=('completed',session_id,result['result']):
@@ -158,16 +168,40 @@ def check(repo:Path,evidence:Path,*,scenario: str = 'legacy', test_fixture: bool
             terminal=json.loads(responses[-1].payload['completion']['text'])
         except (KeyError,TypeError,ValueError) as exc:
             raise ValueError('Original model terminal response missing or not structured') from exc
-        if (not isinstance(terminal,dict) or terminal.get('assistant_message')!=result['result'] or
+        if scenario=='typed':
+            from swaag.structured_output import decode_caller_terminal_json
+            terminal=decode_caller_terminal_json(responses[-1].payload['completion']['text'])
+            terminal_matches=(terminal=={'decision':{'complete':True,'result':answer}} and
+                              result.get('structured_output')==answer and
+                              finished_turns[0].payload.get('caller_terminal_output')==answer)
+        else:
+            terminal_matches=isinstance(terminal,dict) and terminal.get('assistant_message')==result['result']
+        if (not terminal_matches or
                 responses[-1].sequence<=tool_results[0].sequence or
                 responses[-1].sequence>=finished_turns[0].sequence):
             raise ValueError('Original model terminal response differs from durable result')
-        if scenario=='split':
+        if scenario in ('split','typed'):
             kinds=[r.payload.get('kind') for r in requests]
             if (len(kinds)<3 or kinds[-1]!='action_terminal_response' or
                     'action_tool_call' not in kinds):
                 raise ValueError('Split-responsibility model request provenance missing')
+            if scenario=='typed':
+                from swaag.grammar import caller_terminal_result_contract
+                schema=caller_terminal_result_contract(_typed_schema()).json_schema
+                wire=requests[-1].payload['request']
+                declared_schema=wire.get('response_format',{}).get('json_schema',{}).get('schema')
+                if test_fixture:
+                    declared_schema=wire.get('json_schema')
+                if declared_schema!=schema or any(x.payload.get('kind')=='caller_structured_output' for x in requests):
+                    raise ValueError('Exact direct typed terminal wire contract missing or regenerated')
+                if finished_turns[0].payload.get('budget_reports')!=[x.payload['budget_report'] for x in requests]:
+                    raise ValueError('Direct typed terminal turn lost admitted budget evidence')
             if not test_fixture:
+                if scenario=='typed' and (marker.get('booking_resource')!='thor/resident-qwen-coder' or
+                        not isinstance(marker.get('booking_id'),str) or not marker['booking_id'].startswith('bk_') or
+                        type(marker.get('booking_generation')) is not int or marker['booking_generation']<=0 or
+                        marker.get('worker_host') not in ('nitro','thor','jetson')):
+                    raise ValueError('Current named-service booking provenance missing')
                 admissions=evidence/'dispatch-admissions'
                 expected_paths=[admissions/f'{side}-{n:03d}.json' for n in range(1,len(requests)+1)]
                 actual_paths=sorted(admissions.glob(f'{side}-*.json'))
@@ -182,6 +216,9 @@ def check(repo:Path,evidence:Path,*,scenario: str = 'legacy', test_fixture: bool
                             admission.get('provider_post_not_yet_sent') is not True or
                             not timestamp(request.timestamp)<=timestamp(admission['verified_at'])<=timestamp(response.timestamp)):
                         raise ValueError('Per-dispatch broker admission provenance differs from original request')
+                    if scenario=='typed' and any(admission.get(k)!=marker.get(k) for k in
+                            ('booking_id','booking_generation','booking_resource','worker_host')):
+                        raise ValueError('Typed dispatch named booking identity differs from original')
         tool_elapsed=round((timestamp(tool_results[0].timestamp)-timestamp(calls[0].timestamp)).total_seconds(),3)
         if any(n<0 for n in model_intervals) or tool_elapsed<0:
             raise ValueError('Original event chronology is inconsistent')
@@ -216,7 +253,7 @@ def main():
     parser.add_argument('--repo',required=True,type=Path)
     parser.add_argument('--evidence',required=True,type=Path)
     parser.add_argument('--out',required=True,type=Path)
-    parser.add_argument('--scenario',choices=('legacy','split'),default='legacy')
+    parser.add_argument('--scenario',choices=('legacy','split','typed'),default='legacy')
     a=parser.parse_args()
     if a.out.exists():raise ValueError('Original verdict exists; never overwrite')
     report=check(a.repo,a.evidence,scenario=a.scenario)

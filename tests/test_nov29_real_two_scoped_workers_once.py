@@ -9,7 +9,7 @@ import subprocess
 import pytest
 
 from scripts.demos.nov29_real_two_scoped_workers_once import (
-    SOURCE_PAIR, SPLIT_SOURCE_PAIR, SPLIT_FORMAT, prepare, check_manifest, load_config_paths, _config, run_once,
+    SOURCE_PAIR, SPLIT_SOURCE_PAIR, SPLIT_FORMAT, TYPED_SOURCE_PAIR, TYPED_FORMAT, prepare, check_manifest, load_config_paths, _config, run_once,
 )
 from swaag.config import load_config
 from swaag.environment.environment import AgentEnvironment
@@ -24,7 +24,7 @@ def frozen_source(tmp_path: Path, monkeypatch):
     current=Path(__file__).resolve().parents[1]
     root=tmp_path/'private_frozen_git_repo'
     root.mkdir()
-    files=(*SOURCE_PAIR,*SPLIT_SOURCE_PAIR,'scripts/demos/nov29_real_two_scoped_workers_once.py','scripts/demos/verify_nov29_real_two_scoped_workers_once.py')
+    files=(*SOURCE_PAIR,*SPLIT_SOURCE_PAIR,*TYPED_SOURCE_PAIR,'scripts/demos/nov29_real_two_scoped_workers_once.py','scripts/demos/verify_nov29_real_two_scoped_workers_once.py')
     for name in files:
         source=current/name
         dest=root/name
@@ -157,7 +157,7 @@ class _FixedTwoStageToolClient:
         return contract,self.select_request_policy(contract=contract,**kwargs)
 
     def build_completion_request(self,prompt,*,max_tokens,contract,temperature=None):
-        return {'prompt':prompt,'n_predict':max_tokens,'contract':contract.name}
+        return {'prompt':prompt,'n_predict':max_tokens,'contract':contract.name,'json_schema':contract.json_schema}
 
     def send_completion(self,payload,**kwargs):
         from swaag.types import CompletionResult
@@ -180,7 +180,7 @@ class _FixedTwoStageToolClient:
 
 
 def _prepare_local_completed_two_worker_original(frozen_source:Path,tmp_path:Path,*,scenario="legacy"):
-    from scripts.demos.nov29_real_two_scoped_workers_once import _record_new, _objective, MODEL, FORMAT
+    from scripts.demos.nov29_real_two_scoped_workers_once import _record_new, _objective, _typed_schema, MODEL, FORMAT
     from swaag.workers import WorkerManager
     from swaag.runtime import AgentRuntime
     folder=tmp_path/'private_complete_fake_provider_fixture'
@@ -190,23 +190,26 @@ def _prepare_local_completed_two_worker_original(frozen_source:Path,tmp_path:Pat
     results={}
     for side in ('a','b'):
         source=manifest['sources'][side]
-        client_class = _SplitToolClient if scenario == 'split' else _FixedTwoStageToolClient
+        client_class = (_TypedToolClient if scenario == 'typed' else
+                        _SplitToolClient if scenario == 'split' else _FixedTwoStageToolClient)
         client=client_class(source['staged_source'],source['test_count'],source['first_test'])
         config=load_config([str(folder/'config'/f'{side}.toml')])
         runtime=AgentRuntime(config,model_client=client)
         mgr=WorkerManager(runtime,max_workers=1,model_key=MODEL)
-        worker=mgr.create(_objective(folder,side,Path(source['staged_source']).name,scenario=scenario),name='test-'+side,completion_mode='natural')
+        worker=mgr.create(_objective(folder,side,Path(source['staged_source']).name,scenario=scenario),name='test-'+side,completion_mode='natural',
+                          **({'output_schema':_typed_schema(),'terminal_output':True} if scenario=='typed' else {}))
         mgr.start(worker.worker_id)
         terminal=mgr.wait(worker.worker_id,timeout_seconds=15)
         mgr.shutdown(wait=True)
         events=runtime.history.read_history(worker.session_id)
-        assert client.calls==(3 if scenario=='split' else 2)
+        assert client.calls==(3 if scenario in ('split','typed') else 2)
         assert terminal.status=='completed',terminal.error
         item={'worker_id':worker.worker_id,'session_id':worker.session_id,
               'original_source':source['original_relative_source'],
               'status':terminal.status,'result':terminal.result,'error':terminal.error,
               'elapsed_seconds':0.15,'history_event_counts':dict(__import__('collections').Counter(e.event_type for e in events)),
               'history_event_count':len(events),'last_history_hash':events[-1].hash}
+        if scenario=='typed':item['structured_output']=mgr.structured_output(worker.worker_id)
         _record_new(folder/f'result-{side}.json',item)
         results[side]=item
     _record_new(folder/'result.json',{'schema':manifest['schema'],'never_retry_original':True,'workers':results})
@@ -460,3 +463,70 @@ def test_independent_verifier_rederives_git_facts_instead_of_trusting_manifest(f
     (folder/'manifest.json').write_text(json.dumps(manifest))
     with pytest.raises(ValueError,match='Independent Git AST oracle'):
         check(frozen_source,folder)
+
+
+class _TypedToolClient(_SplitToolClient):
+    def send_completion(self,payload,**kwargs):
+        if self.calls!=2:
+            return super().send_completion(payload,**kwargs)
+        from swaag.types import CompletionResult
+        self.calls+=1
+        assert payload['contract']=='caller_terminal_result_v1'
+        text=json.dumps({'decision':{'complete':True,'result':{'count':self.count,'first_test':self.first}}})
+        return CompletionResult(text=text,raw_request=payload,raw_response={'content':text},
+                                prompt_tokens=None,completion_tokens=None,finish_reason='stop')
+
+
+def test_typed_trial_preserves_explicit_caller_schema_and_real_local_tool_receipts(frozen_source,tmp_path):
+    from scripts.demos.verify_nov29_real_two_scoped_workers_once import check
+    from scripts.demos.nov29_real_two_scoped_workers_once import _typed_schema
+    folder,manifest=_prepare_local_completed_two_worker_original(frozen_source,tmp_path,scenario='typed')
+    assert manifest['schema']==TYPED_FORMAT
+    assert manifest['caller_output_schema']==_typed_schema()
+    assert tuple(manifest['sources'][s]['original_relative_source'] for s in ('a','b'))==TYPED_SOURCE_PAIR
+    assert set(TYPED_SOURCE_PAIR).isdisjoint(SOURCE_PAIR+SPLIT_SOURCE_PAIR)
+    assert check_manifest(frozen_source,folder,scenario='typed')==manifest
+    before={str(p.relative_to(folder)):p.read_bytes() for p in folder.rglob('*') if p.is_file()}
+    verdict=check(frozen_source,folder,scenario='typed',test_fixture=True)
+    assert verdict['status']=='local_controller_fixture' and verdict['combined_count']==10
+    assert verdict['passed']==verdict['total']==6
+    assert all(x['model_request_count']==3 for x in verdict['source_evidence'])
+    assert before=={str(p.relative_to(folder)):p.read_bytes() for p in folder.rglob('*') if p.is_file()}
+    with pytest.raises(ValueError,match='named-service booking provenance missing|per-dispatch broker admission receipts missing|wire contract'):
+        check(frozen_source,folder,scenario='typed')
+
+def test_typed_named_booking_fences_generation_and_scope(monkeypatch):
+    from scripts.demos import nov29_real_two_scoped_workers_once as m
+    import time
+    bid='bk_'+'1'*32
+    row={'id':bid,'project':m.BOOKED_OWNER,'state':'active','desired':1,
+         'generation':3,'end_at':time.time()+900,'claims':{m.BOOKED_RESOURCE:'shared'}}
+    def response(command,packet):
+        assert packet=={'op':'get','args':{'booking_id':bid}}
+        return {'ok':True,'result':row}
+    monkeypatch.setattr(m,'_control_json',response)
+    assert m._named_booking_snapshot(bid,3)['booking_generation']==3
+    for changes in ({'generation':4},{'project':'other'},{'state':'suspended'},
+                    {'claims':{'thor/resident-qwen-q8':'shared'}},{'end_at':time.time()+10}):
+        old=row.copy()
+        row.update(changes)
+        with pytest.raises(ValueError,match='Exact active shared booking'):
+            m._named_booking_snapshot(bid,3)
+        row.clear();row.update(old)
+
+
+def test_typed_runner_missing_bearer_never_creates_worker_or_dispatches(frozen_source,tmp_path,monkeypatch):
+    from scripts.demos import nov29_real_two_scoped_workers_once as m
+    monkeypatch.setenv('SWAAG_BROKERED_NATIVE_MODEL_URL',m.BOOKED_ENDPOINT)
+    folder=tmp_path/'no_bearer_original'
+    prepare(frozen_source,folder,scenario='typed')
+    monkeypatch.setenv(m.ONE_USE,'1')
+    monkeypatch.delenv(m.BOOKED_TOKEN_ENV,raising=False)
+    def denied(*a,**k):
+        raise AssertionError('No control or model effect after missing credential')
+    monkeypatch.setattr(m,'_control_json',denied)
+    monkeypatch.setattr(m,'AgentRuntime',denied)
+    with pytest.raises(ValueError,match='bearer credential required'):
+        run_once(frozen_source,folder,'rb_unspent',scenario='typed',booking_id='bk_'+'1'*32)
+    assert not (folder/'.original_once_started.json').exists()
+    assert not list((folder/'sessions').rglob('complete_history.jsonl'))

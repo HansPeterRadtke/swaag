@@ -54,6 +54,7 @@ class TaskApi:
                 name=_optional_text(args, "name"),
                 output_schema=output_schema,
                 mechanical_fields=mechanical_fields,
+                terminal_output=args.get("terminal_output", False),
                 completion_mode=completion_mode,
                 presentation_modes=presentation_modes,
             )

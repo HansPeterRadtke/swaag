@@ -677,6 +677,7 @@ class PromptBuilder:
         tool_result_projections: dict[int, str] | None = None,
         allow_silent_completion: bool = False,
         validation_feedback: str = "",
+        caller_terminal_schema: dict | None = None,
     ) -> PromptAssembly:
         history, current_user, turn_transcript = self.partition_turn(messages)
         components = [
@@ -720,6 +721,24 @@ class PromptBuilder:
             components.extend(context_components)
         if validation_feedback:
             components.append(_action_recovery_feedback(validation_feedback))
+        if caller_terminal_schema is not None:
+            if allow_silent_completion:
+                raise ValueError("Caller terminal result cannot authorize silence")
+            components.append(PromptComponent(
+                name="caller_terminal_result_instruction", category="instruction",
+                text=(
+                    "Return the caller's required structured result directly as JSON fields, "
+                    "not as an escaped JSON string or assistant_message. "
+                    "The exact caller-declared result schema is:\n"
+                    + stable_json_dumps(caller_terminal_schema) + "\n\n"
+                    "Use the decision branch complete=true with result only when the original "
+                    "objective and every required field are supported by authoritative evidence. "
+                    "If a necessary result is not supported or required work is incomplete, "
+                    "use complete=false with a concise nonempty reason instead of inventing facts. "
+                    "Do not choose tools, change permissions, emit status fields, or insert extra keys."
+                ),
+            ))
+            return self._assemble("action_terminal_response", "standard", components, template_names=())
         components.append(PromptComponent(
             name="agent_terminal_response_instruction", category="instruction",
             text=(
