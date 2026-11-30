@@ -171,3 +171,42 @@ original is necessary to evaluate actual model behavior after the correction.
 Historical J cannot be restarted or overwritten to relabel its failure.
 Prior clean source revisions and owner-approved original trial manifests
 remain immutable for supervisor evaluation.
+
+## November 30 distinct split-responsibility experiment
+
+The spent J original repeatedly returned a structurally valid combined action
+with no tool calls, `continue_loop=false`, `silent_completion=false`, and an
+empty `assistant_message`. Each rejection was legitimate: it did not prove
+that the final source facts had been returned. The portable schema deliberately
+excludes `minLength` and conditional keywords; adding unqualified schema
+features is not an established cross-provider solution. The new explicit
+`--scenario split` experiment instead uses the existing one-semantic-
+responsibility runtime: a concrete tool decision, a later model tool decision
+with no remaining calls, and a separate terminal-response contract. It retains
+one permitted read-only AST tool per independently scoped worker and fixed,
+new Git inputs `tests/test_native_tool_protocol.py` and
+`tests/test_worker_uncertain_model_resume.py`. Their independent top-level
+counts are ten and eight. No answer facts are embedded in the objectives.
+
+Preparation, live one-use launch, and independent verification use the same
+commands above with `--scenario split`, a new evidence directory, a clean
+source-pinned revision, and a matching isolated installed package. Existing
+legacy originals must not be replayed or retroactively modified. The split
+runner binds a process-local admission check to the real first-party model
+client before every generation POST, after its independently bounded idle
+wait. The check revalidates the exact live Raspi lease, owner dependency and
+resident model idle slot, and records each admission in a private one-use
+receipt before sending. A refused or unreadable authority becomes a durable
+known no-send failure; it is not a retryable unknown inference effect. The
+check does not make an idle observation exclusive or prevent other clients
+racing into the shared slot.
+
+The independent verifier now reparses original Git blobs rather than trusting
+manifest-declared counts, checks the exact original file-read text and order,
+correlates unique model request and response IDs, and verifies the final raw
+model response against the durable terminal answer. It opens only a closed
+worker database in immutable read-only mode, without schema migrations. The
+split live verdict additionally requires a matching per-generation admission
+receipt for every model request. Deterministic local tests may explicitly mark
+fixture-only verification; such a result is not live provider acceptance. No
+production setting or default action contract is changed by this experiment.

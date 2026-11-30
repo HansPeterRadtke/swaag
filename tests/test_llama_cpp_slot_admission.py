@@ -182,3 +182,44 @@ def test_cancellation_lookup_error_never_falls_back_to_provider_post(make_config
                                cancel_check=invalid_cancel_state)
     assert error.value.network_request_sent is False
     assert not received_post.is_set()
+
+
+def test_explicit_dispatch_guard_rechecks_before_each_actual_post(make_config, local_backend):
+    url, state, received_post, release = local_backend
+    state['processing'] = False
+    state['delay'] = .02
+    client = _client(make_config, url, wait=.5)
+    calls = []
+    cancelled = lambda: False
+
+    def admit(cancel_check):
+        assert cancel_check is cancelled
+        calls.append(len(calls) + 1)
+        if len(calls) == 2:
+            raise ModelBackendSlotAdmissionError('Shared lease expired; model HTTP request was NOT sent')
+
+    client.before_completion_dispatch = admit
+    try:
+        assert client.send_completion({'prompt':'first original','n_predict':32}, cancel_check=cancelled).text == 'Grüße'
+        assert received_post.is_set()
+        received_post.clear()
+        state['processing'] = False
+        with pytest.raises(ModelBackendSlotAdmissionError, match='lease expired'):
+            client.send_completion({'prompt':'distinct second step','n_predict':32}, cancel_check=cancelled)
+        assert calls == [1, 2]
+        assert not received_post.is_set()
+    finally:
+        release.set()
+
+
+def test_unexpected_external_admission_error_is_definitive_no_send(make_config, local_backend):
+    url, state, received_post, _release = local_backend
+    state['processing'] = False
+    client = _client(make_config, url, wait=0)
+    def unavailable(_cancel):
+        raise RuntimeError('control-plane read failed')
+    client.before_completion_dispatch = unavailable
+    with pytest.raises(ModelBackendSlotAdmissionError, match='NOT sent') as exc:
+        client.send_completion({'prompt':'never send','n_predict':32})
+    assert exc.value.network_request_sent is False
+    assert not received_post.is_set()

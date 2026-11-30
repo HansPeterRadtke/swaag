@@ -304,6 +304,26 @@ class LlamaCppClient:
     _backend_monitor: BackendActivityMonitor | None = field(default=None, init=False)
     _backend_monitor_lock: Any = field(default_factory=threading.Lock, init=False)
     _tokenization_transport: Any = field(default_factory=threading.local, init=False, repr=False)
+    # Explicit operator-bound, process-local admission for shared model trials.
+    # Not a persisted capability or a change to default model transport.
+    before_completion_dispatch: Callable[[Callable[[], bool] | None], None] | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
+
+    def _check_completion_dispatch_admission(self, cancel_check: Callable[[], bool] | None) -> None:
+        guard = self.before_completion_dispatch
+        if guard is None:
+            return
+        try:
+            guard(cancel_check)
+        except ModelBackendSlotAdmissionError:
+            raise
+        except Exception as exc:
+            # This callback runs before any provider POST. Unknown control-plane
+            # failure is a definitive no-send, not retryable inference failure.
+            raise ModelBackendSlotAdmissionError(
+                "Explicit shared-model dispatch admission refused; model HTTP request was NOT sent"
+            ) from exc
 
     def backend_activity(self) -> dict[str, Any]:
         provider = self.config.model.provider_name.strip().lower()
@@ -1376,6 +1396,9 @@ class LlamaCppClient:
                 **stream_payload.get("stream_options", {}),
                 "include_usage": True,
             }
+        # Revalidate the opt-in external authority at the final transport
+        # boundary, after any backend idle wait and before the generation clock.
+        self._check_completion_dispatch_admission(cancel_check)
         started = time.monotonic()
         request_kwargs: dict[str, Any] = {
             "json": stream_payload,

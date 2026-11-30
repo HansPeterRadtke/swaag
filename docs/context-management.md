@@ -35,9 +35,13 @@ no-provider-effect boundary, without automatic replay. The wait does not
 consume the separately configured actual-generation deadline. The setting
 never provides exclusive ownership or prevents another client racing into
 an idle slot; it supplements, and never replaces, Raspi's separate logical
-resource-broker admission. Aggregate backend progress cannot prove that a
-particular SWAAG request is advancing without an actual correlated server
-request identity. See `docs/evaluation/nov28-shared-llama-slot-queue-admission.md`.
+resource-broker admission. An explicitly operator-bound, process-local
+`LlamaCppClient.before_completion_dispatch` callback can additionally recheck
+current external admission immediately before each completion transport
+request. It is unset by default. A refusal or callback failure is a known
+pre-send `ModelBackendSlotAdmissionError`, not an automatic inference retry.
+Aggregate backend progress cannot prove that a particular SWAAG request is
+advancing without an actual correlated server request identity. See `docs/evaluation/nov28-shared-llama-slot-queue-admission.md`.
 
 For every call, the implementation records model identifier, context capacity, output reserve, safety margin if any, every actual serialized component, final input tokens, actual output tokens, and provenance identifying which source records produced projections or summaries. There is no unmeasured fixed-overhead or safe-input reservation: exact serialized framing is counted directly, while estimator uncertainty belongs only to the disclosed conservative safety strategy. Prompt builders retain model-neutral system/user component ranges. For live llama.cpp, `/apply-template` supplies the active model's exact prefix, inter-message framing, and generation suffix; Swaag proves that semantic message bytes are unchanged, reconstructs named accounting components whose concatenation equals the returned prompt, and rejects a model/template identity change during compilation or before inference. Each prompt assembly also carries content hashes for that server protocol identity, rendered system instruction, and canonical template artifacts; `prompt_built` persists those versions with the complete rendered-prompt hash so behavior can be correlated and replayed without guessing from a package version.
 

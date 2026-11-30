@@ -30,6 +30,16 @@ MODEL = 'qwen3-coder-30b-a3b-instruct-q4-k-m'
 SOURCE_PAIR = ('tests/test_delegated_tools.py', 'tests/test_worker_revision_timestamp_collision.py')
 ONE_USE = 'SWAAG_REAL_TWO_SCOPED_WORKERS_ONEUSE'
 FORMAT = 'swaag-real-dual-worker-exact-source-v1'
+SPLIT_FORMAT = 'swaag-real-dual-worker-split-responsibility-v2'
+SPLIT_SOURCE_PAIR = ('tests/test_native_tool_protocol.py', 'tests/test_worker_uncertain_model_resume.py')
+
+
+def _trial(scenario: str) -> tuple[str, tuple[str, str]]:
+    if scenario == 'legacy':
+        return FORMAT, SOURCE_PAIR
+    if scenario == 'split':
+        return SPLIT_FORMAT, SPLIT_SOURCE_PAIR
+    raise ValueError('Unknown fixed worker trial scenario')
 
 
 def _sha(data: bytes) -> str:
@@ -75,18 +85,20 @@ def _source_script(repo: Path, name: str) -> tuple[bytes, bool]:
     return raw,True
 
 
-def _config(evidence: Path, side: str) -> str:
+def _config(evidence: Path, side: str, *, scenario: str = 'legacy') -> str:
     root = evidence / 'worker-scopes' / side
     session = evidence / 'sessions' / side
     logs = evidence / 'logs' / side
     agent = evidence / 'agent-data' / side
+    _trial(scenario)
+    split_mode = 'max_semantic_responsibilities_per_call = 1\n' if scenario == 'split' else ''
     return f'''# Private ONE-USE model-driven WorkerManager source inspection {side}.
 [model]
 base_url = "{_broker_private_native_root()}/v1"
 completion_endpoint = "/chat/completions"
 profile_name = "{MODEL}"
 provider_name = "llama.cpp"
-context_limit = 262144
+{split_mode}context_limit = 262144
 remote_context_limit_fallback = 262144
 structured_output_mode = "server_schema"
 cache_enabled = false
@@ -125,8 +137,18 @@ file_path = "{logs / 'operations.jsonl'}"
 '''
 
 
-def _objective(evidence: Path, side: str, basename: str) -> str:
+def _objective(evidence: Path, side: str, basename: str, *, scenario: str = 'legacy') -> str:
     file = evidence / 'worker-scopes' / side / basename
+    _trial(scenario)
+    if scenario == 'split':
+        return (
+            f'Inspect the exact permitted Python source file {file} using the registered '
+            'python_source_structure tool. Obtain the actual top-level test_* function '
+            'count and the name of the first such function. Once those source facts are '
+            'available, return only a JSON object with integer count and string first_test '
+            'in the terminal user-facing answer. Do not guess or use any other file, '
+            'write, shell command, code execution or network operation.'
+        )
     return (
         'Inspect the exact supplied Python source using the permitted registered '
         'python_source_structure tool, not guessing or opening other files. '
@@ -144,7 +166,8 @@ def _objective(evidence: Path, side: str, basename: str) -> str:
     )
 
 
-def prepare(repo: Path, evidence: Path) -> dict:
+def prepare(repo: Path, evidence: Path, *, scenario: str = 'legacy') -> dict:
+    trial_format, source_pair = _trial(scenario)
     if not repo.is_absolute() or not repo.is_dir() or repo.is_symlink():
         raise ValueError('Exact ordinary absolute clean Git source required')
     if _git(repo, 'status', '--porcelain'):
@@ -155,20 +178,22 @@ def prepare(repo: Path, evidence: Path) -> dict:
     if evidence.exists():
         raise ValueError('Never overwrite an existing original evidence directory')
     evidence.mkdir(mode=0o700, parents=False, exist_ok=False)
+    if scenario == 'split':
+        (evidence/'dispatch-admissions').mkdir(mode=0o700)
     # The runner itself is part of the exact pinned Git source. A later edit
     # must not be allowed to silently change a one-use model request.
     runner_name='scripts/demos/nov29_real_two_scoped_workers_once.py'
     runner, _runner_facts = _source_script(repo, runner_name)
     verifier, _ = _source_script(repo, 'scripts/demos/verify_nov29_real_two_scoped_workers_once.py')
     sources = {}
-    for side, name in zip(('a', 'b'), SOURCE_PAIR):
+    for side, name in zip(('a', 'b'), source_pair):
         content, facts = _source(repo, name)
         scoped = evidence / 'worker-scopes' / side
         scoped.mkdir(parents=True, mode=0o700)
         target = scoped / Path(name).name
         fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, 'wb') as f: f.write(content)
-        config = _config(evidence, side)
+        config = _config(evidence, side, scenario=scenario)
         (evidence / 'config').mkdir(mode=0o700, exist_ok=True)
         (evidence / 'sessions' / side).mkdir(mode=0o700, parents=True)
         (evidence / 'logs' / side).mkdir(mode=0o700, parents=True)
@@ -177,9 +202,9 @@ def prepare(repo: Path, evidence: Path) -> dict:
         fd=os.open(evidence/'config'/(side+'.toml'),os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
         with os.fdopen(fd,'w') as out:
             out.write(config);out.flush();os.fsync(out.fileno())
-        _record_new(evidence / ('objective-' + side + '.json'), {'objective': _objective(evidence, side, target.name)})
+        _record_new(evidence / ('objective-' + side + '.json'), {'objective': _objective(evidence, side, target.name, scenario=scenario)})
         sources[side] = {'original_relative_source': name, 'staged_source': str(target), **facts}
-    manifest = {'schema':FORMAT, 'model':MODEL, 'project':'owner-20261128-swaag-core',
+    manifest = {'schema':trial_format, 'model':MODEL, 'project':'owner-20261128-swaag-core',
                 'git_rev':sha, 'repo':str(repo), 'sources':sources, 'runner_sha256':_sha(runner), 'verifier_sha256':_sha(verifier),
                 'expected_combined_count':sum(x['test_count'] for x in sources.values()),
                 'controller_scope':'two independent WorkerManager workers explicitly delegated by owner script; NO model-chosen delegation',
@@ -188,13 +213,14 @@ def prepare(repo: Path, evidence: Path) -> dict:
     return manifest
 
 
-def check_manifest(repo: Path, evidence: Path) -> dict:
+def check_manifest(repo: Path, evidence: Path, *, scenario: str = 'legacy') -> dict:
+    trial_format, source_pair = _trial(scenario)
     manifest = json.loads((evidence / 'manifest.json').read_text())
-    if (manifest['schema'] != FORMAT or manifest['repo'] != str(repo) or
+    if (manifest['schema'] != trial_format or manifest['repo'] != str(repo) or
             manifest.get('model') != MODEL or
             manifest['git_rev'] != _git(repo, 'rev-parse', 'HEAD') or
             _git(repo, 'status', '--porcelain') or set(manifest['sources']) != {'a','b'} or
-            tuple(manifest['sources'][side]['original_relative_source'] for side in ('a','b')) != SOURCE_PAIR or
+            tuple(manifest['sources'][side]['original_relative_source'] for side in ('a','b')) != source_pair or
             manifest.get('expected_combined_count') != sum(
                 manifest['sources'][side]['test_count'] for side in ('a','b')
             )):
@@ -213,9 +239,9 @@ def check_manifest(repo: Path, evidence: Path) -> dict:
                 not target.resolve().is_relative_to((evidence/'worker-scopes'/side).resolve())):
             raise ValueError('Original source bytes or isolated worker authority changed')
         stored = json.loads((evidence/'config'/(side+'.json')).read_text())['content']
-        if stored != _config(evidence, side) or (evidence/'config'/(side+'.toml')).read_text()!=stored:
+        if stored != _config(evidence, side, scenario=scenario) or (evidence/'config'/(side+'.toml')).read_text()!=stored:
             raise ValueError('Worker source configuration changed')
-        if json.loads((evidence/('objective-'+side+'.json')).read_text())['objective'] != _objective(evidence, side, target.name):
+        if json.loads((evidence/('objective-'+side+'.json')).read_text())['objective'] != _objective(evidence, side, target.name, scenario=scenario):
             raise ValueError('Original worker objective changed')
         # Parse and validate WITHOUT model request or provider connection.
         config = load_config(load_config_paths(stored, evidence, side))
@@ -225,7 +251,8 @@ def check_manifest(repo: Path, evidence: Path) -> dict:
                 config.tools.enabled != ['python_source_structure'] or
                 config.model.max_retries != 0 or
                 config.runtime.max_turn_actions != 3 or
-                config.runtime.completion_evaluation_enabled is not False):
+                config.runtime.completion_evaluation_enabled is not False or
+                (scenario == 'split' and config.model.max_semantic_responsibilities_per_call != 1)):
             raise ValueError('Original worker tool authority changed')
         # No actual session/history writes during the manifest-only check.
     return manifest
@@ -297,10 +324,11 @@ def _source_gate_before_next_worker(result: dict, events: list, expected: dict) 
     return {'accepted': True, 'reason': 'actual_source_tool_and_final_match_Git_oracle'}
 
 
-def run_once(repo: Path, evidence: Path, lease: str) -> int:
+def run_once(repo: Path, evidence: Path, lease: str, *, scenario: str = 'legacy') -> int:
+    trial_format, _ = _trial(scenario)
     if os.environ.get(ONE_USE) != '1':
         raise ValueError('Explicit new original model-driving opt-in absent')
-    manifest = check_manifest(repo, evidence)
+    manifest = check_manifest(repo, evidence, scenario=scenario)
     if (evidence / '.original_once_started.json').exists() or (evidence / 'result.json').exists():
         raise ValueError('Original model job previously started; never automatically replay')
     configs = {s:load_config(load_config_paths(json.loads((evidence/'config'/(s+'.json')).read_text())['content'], evidence, s))
@@ -312,6 +340,35 @@ def run_once(repo: Path, evidence: Path, lease: str) -> int:
         if runtime.config.model.max_retries != 0 or runtime.config.tools.allow_side_effect_tools:
             raise ValueError('Bounded/no-retry and no side-effects are required')
     from swaag.native_broker_agent import verify_shared_broker_admission
+    if scenario == 'split':
+        from swaag.model import LlamaCppClient, ModelBackendSlotAdmissionError
+        from swaag.native_tool_protocol import NativeToolCallProtocolError
+        # Require current broker and exchange authority at *every* real
+        # generation, after the transport's independent bounded idle wait.
+        # No model request may slip through merely because the first was admitted.
+        admission_dir=evidence/'dispatch-admissions'
+        if not admission_dir.is_dir() or admission_dir.is_symlink() or any(admission_dir.iterdir()):
+            raise ValueError('Fresh private admission journal required for split trial')
+        admitted_counts={'a':0,'b':0}
+        for side, runtime in runtimes.items():
+            if type(runtime.client) is not LlamaCppClient:
+                raise ValueError('Exact first-party model client required for split trial')
+            def admission(cancel_check, runtime=runtime, side=side):
+                if not callable(cancel_check):
+                    raise ModelBackendSlotAdmissionError('Missing current cancellation authority; model HTTP request was NOT sent')
+                try:
+                    approved=verify_shared_broker_admission(runtime, lease_id=lease,
+                        cancel_check=cancel_check, require_idle=True)
+                except NativeToolCallProtocolError as exc:
+                    raise ModelBackendSlotAdmissionError(str(exc) + '; model HTTP request was NOT sent') from exc
+                ordinal=admitted_counts[side]+1
+                _record_new(admission_dir/f'{side}-{ordinal:03d}.json',{
+                    'side':side,'ordinal':ordinal,'lease':approved.lease_id,
+                    'model':approved.model_alias,'verified_at':approved.verified_at,
+                    'owner':approved.owner,'idle_slot_observed':True,
+                    'provider_post_not_yet_sent':True})
+                admitted_counts[side]=ordinal
+            runtime.client.before_completion_dispatch = admission
     verify_shared_broker_admission(runtimes['a'],lease_id=lease,cancel_check=lambda:False,require_idle=True)
     _record_new(evidence / '.original_once_started.json', {
         'lease':lease, 'started_at':datetime.now(timezone.utc).isoformat(),
@@ -322,7 +379,7 @@ def run_once(repo: Path, evidence: Path, lease: str) -> int:
         path=Path(manifest['sources'][side]['staged_source'])
         name='source-'+side+'-independent-worker'
         mgr=WorkerManager(runtimes[side],max_workers=1,model_key=MODEL)
-        worker=mgr.create(_objective(evidence,side,path.name),name=name,
+        worker=mgr.create(_objective(evidence,side,path.name,scenario=scenario),name=name,
                           completion_mode='natural')
         result={'worker_id':worker.worker_id,'session_id':worker.session_id,
                 'original_source':manifest['sources'][side]['original_relative_source'],
@@ -367,7 +424,7 @@ def run_once(repo: Path, evidence: Path, lease: str) -> int:
             # worker's model request before explicit review. Distinct tasks
             # do not imply permission to compound unknown provider effects.
             break
-    _record_new(evidence / 'result.json',{'schema':FORMAT,'first_original_started':True,
+    _record_new(evidence / 'result.json',{'schema':trial_format,'first_original_started':True,
       'run_elapsed_seconds':round(time.monotonic()-started,3), 'workers':results,
       'never_retry_original':True,'model_roles_native_function_items_unverified':True})
     return 0 if len(results)==2 and all(
@@ -384,12 +441,13 @@ def main() -> int:
     g.add_argument('--prepare',action='store_true')
     g.add_argument('--run-once',action='store_true')
     p.add_argument('--lease',default='')
+    p.add_argument('--scenario',choices=('legacy','split'),default='legacy')
     a=p.parse_args()
     if a.prepare:
-        m=prepare(a.repo,a.evidence)
+        m=prepare(a.repo,a.evidence,scenario=a.scenario)
         print('NEW_TWO_SCOPED_WORKER_ORIGINAL_PREPARED',m['git_rev'],m['expected_combined_count'])
         return 0
-    return run_once(a.repo,a.evidence,a.lease)
+    return run_once(a.repo,a.evidence,a.lease,scenario=a.scenario)
 
 
 if __name__=='__main__':

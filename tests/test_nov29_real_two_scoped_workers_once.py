@@ -9,7 +9,7 @@ import subprocess
 import pytest
 
 from scripts.demos.nov29_real_two_scoped_workers_once import (
-    SOURCE_PAIR, prepare, check_manifest, load_config_paths, _config, run_once,
+    SOURCE_PAIR, SPLIT_SOURCE_PAIR, SPLIT_FORMAT, prepare, check_manifest, load_config_paths, _config, run_once,
 )
 from swaag.config import load_config
 from swaag.environment.environment import AgentEnvironment
@@ -24,7 +24,7 @@ def frozen_source(tmp_path: Path, monkeypatch):
     current=Path(__file__).resolve().parents[1]
     root=tmp_path/'private_frozen_git_repo'
     root.mkdir()
-    files=(*SOURCE_PAIR,'scripts/demos/nov29_real_two_scoped_workers_once.py','scripts/demos/verify_nov29_real_two_scoped_workers_once.py')
+    files=(*SOURCE_PAIR,*SPLIT_SOURCE_PAIR,'scripts/demos/nov29_real_two_scoped_workers_once.py','scripts/demos/verify_nov29_real_two_scoped_workers_once.py')
     for name in files:
         source=current/name
         dest=root/name
@@ -179,27 +179,28 @@ class _FixedTwoStageToolClient:
             completion_tokens=None,finish_reason='stop')
 
 
-def _prepare_local_completed_two_worker_original(frozen_source:Path,tmp_path:Path):
+def _prepare_local_completed_two_worker_original(frozen_source:Path,tmp_path:Path,*,scenario="legacy"):
     from scripts.demos.nov29_real_two_scoped_workers_once import _record_new, _objective, MODEL, FORMAT
     from swaag.workers import WorkerManager
     from swaag.runtime import AgentRuntime
     folder=tmp_path/'private_complete_fake_provider_fixture'
-    manifest=prepare(frozen_source,folder)
+    manifest=prepare(frozen_source,folder,scenario=scenario)
     _record_new(folder/'.original_once_started.json',{'git_rev':manifest['git_rev'],
         'lease':'rb_synthetic_local_only_no_network','started_at':'2026-11-29T00:00:00Z','no_replay':True})
     results={}
     for side in ('a','b'):
         source=manifest['sources'][side]
-        client=_FixedTwoStageToolClient(source['staged_source'],source['test_count'],source['first_test'])
+        client_class = _SplitToolClient if scenario == 'split' else _FixedTwoStageToolClient
+        client=client_class(source['staged_source'],source['test_count'],source['first_test'])
         config=load_config([str(folder/'config'/f'{side}.toml')])
         runtime=AgentRuntime(config,model_client=client)
         mgr=WorkerManager(runtime,max_workers=1,model_key=MODEL)
-        worker=mgr.create(_objective(folder,side,Path(source['staged_source']).name),name='test-'+side,completion_mode='natural')
+        worker=mgr.create(_objective(folder,side,Path(source['staged_source']).name,scenario=scenario),name='test-'+side,completion_mode='natural')
         mgr.start(worker.worker_id)
         terminal=mgr.wait(worker.worker_id,timeout_seconds=15)
         mgr.shutdown(wait=True)
         events=runtime.history.read_history(worker.session_id)
-        assert client.calls==2
+        assert client.calls==(3 if scenario=='split' else 2)
         assert terminal.status=='completed',terminal.error
         item={'worker_id':worker.worker_id,'session_id':worker.session_id,
               'original_source':source['original_relative_source'],
@@ -208,7 +209,7 @@ def _prepare_local_completed_two_worker_original(frozen_source:Path,tmp_path:Pat
               'history_event_count':len(events),'last_history_hash':events[-1].hash}
         _record_new(folder/f'result-{side}.json',item)
         results[side]=item
-    _record_new(folder/'result.json',{'schema':FORMAT,'never_retry_original':True,'workers':results})
+    _record_new(folder/'result.json',{'schema':manifest['schema'],'never_retry_original':True,'workers':results})
     return folder,manifest
 
 
@@ -394,3 +395,68 @@ def test_worker_objective_explains_outer_action_and_nonempty_inner_JSON_without_
         assert str(manifest['sources'][side]['test_count']) not in prompt.split('Target:')[0]
     assert not (folder / '.original_once_started.json').exists()
     assert not (folder / 'result.json').exists()
+
+
+class _SplitToolClient(_FixedTwoStageToolClient):
+    """Deterministic client drives actual split contracts and actual tools only."""
+    def send_completion(self,payload,**kwargs):
+        from swaag.types import CompletionResult
+        self.calls+=1
+        if self.calls==1:
+            assert payload['contract']=='agent_tool_call'
+            answer={'tool_calls':[{'tool_name':'python_source_structure','arguments':{'path':self.path}}]}
+        elif self.calls==2:
+            assert payload['contract']=='agent_tool_call'
+            answer={'tool_calls':[]}
+        elif self.calls==3:
+            assert payload['contract']=='agent_terminal_response'
+            answer={'assistant_message':json.dumps({'count':self.count,'first_test':self.first},separators=(',',':')),
+                    'silent_completion':False,'response_constraints':{'exact_word_count':None}}
+        else:
+            raise AssertionError('Unexpected additional model call')
+        return CompletionResult(text=json.dumps(answer),raw_request=payload,raw_response={'content':json.dumps(answer)},
+                                prompt_tokens=None,completion_tokens=None,finish_reason='stop')
+
+
+def test_split_trial_has_distinct_frozen_sources_and_narrow_model_contract(frozen_source,tmp_path):
+    folder=tmp_path/'new_split_trial'
+    original=prepare(frozen_source,folder,scenario='split')
+    assert original['schema']==SPLIT_FORMAT
+    assert tuple(original['sources'][x]['original_relative_source'] for x in ('a','b'))==SPLIT_SOURCE_PAIR
+    assert set(SPLIT_SOURCE_PAIR).isdisjoint(SOURCE_PAIR)
+    assert original['expected_combined_count']==18
+    assert check_manifest(frozen_source,folder,scenario='split')==original
+    for side in ('a','b'):
+        cfg=load_config([str(folder/'config'/f'{side}.toml')])
+        assert cfg.model.max_semantic_responsibilities_per_call==1
+        assert cfg.model.max_retries==0
+        assert not cfg.tools.allow_side_effect_tools
+    with pytest.raises(ValueError,match='Frozen'):
+        check_manifest(frozen_source,folder)
+    assert not (folder/'.original_once_started.json').exists()
+
+
+def test_split_worker_real_controller_and_readonly_independent_source_verifier(frozen_source,tmp_path):
+    from scripts.demos.verify_nov29_real_two_scoped_workers_once import check
+    import hashlib
+    folder,manifest=_prepare_local_completed_two_worker_original(frozen_source,tmp_path,scenario='split')
+    def hashes():
+        return {str(x.relative_to(folder)):hashlib.sha256(x.read_bytes()).hexdigest()
+                for x in folder.rglob('*') if x.is_file()}
+    before=hashes()
+    with pytest.raises(ValueError,match='per-dispatch broker admission receipts missing'):
+        check(frozen_source,folder,scenario='split')
+    verdict=check(frozen_source,folder,scenario='split',test_fixture=True)
+    assert verdict['status']=='local_controller_fixture'
+    assert verdict['combined_count']==18 and verdict['passed']==6
+    assert all(x['model_request_count']==3 for x in verdict['source_evidence'])
+    assert hashes()==before, 'Independent verifier must not migrate or alter original evidence'
+
+
+def test_independent_verifier_rederives_git_facts_instead_of_trusting_manifest(frozen_source,tmp_path):
+    from scripts.demos.verify_nov29_real_two_scoped_workers_once import check
+    folder,manifest=_prepare_local_completed_two_worker_original(frozen_source,tmp_path)
+    manifest['sources']['a']['first_test']='invented_name'
+    (folder/'manifest.json').write_text(json.dumps(manifest))
+    with pytest.raises(ValueError,match='Independent Git AST oracle'):
+        check(frozen_source,folder)
