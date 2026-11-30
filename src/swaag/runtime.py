@@ -1027,7 +1027,11 @@ class AgentRuntime:
                 tool_names = [str(item[0]) for item in tool_specs]
                 if self._single_responsibility_mode():
                     try:
+                        # Commit only a concrete tool choice or a successfully validated
+                        # terminal response. Intermediate decisions have no completion
+                        # authority, including after a terminal validator rejects output.
                         selected_action = None
+                        candidate_action = None
                         concrete_tool_specs = [
                             item for item in tool_specs if str(item[0]) != "load_tools"
                         ]
@@ -1035,7 +1039,7 @@ class AgentRuntime:
                         # Discovery is only another semantic responsibility when the focused
                         # tool-call decision declines all currently loaded tools.
                         if concrete_tool_specs:
-                            selected_action = self._single_responsibility_tool_action(
+                            candidate_action = self._single_responsibility_tool_action(
                                 state,
                                 original_request=original_request,
                                 pending_messages=pending_messages,
@@ -1043,8 +1047,9 @@ class AgentRuntime:
                                 capability_index=[],
                                 validation_feedback=validation_feedback,
                                 seed_offset=(mechanical_attempt - 1) * 7 + validation_attempt,
+                                budget_reports=budget_reports,
                             )
-                        if (selected_action is None or not selected_action.tool_calls) and self.config.tools.staged_discovery:
+                        if (candidate_action is None or not candidate_action.tool_calls) and self.config.tools.staged_discovery:
                             discovery_action = self._single_responsibility_capability_action(
                                 state,
                                 original_request=original_request,
@@ -1053,18 +1058,21 @@ class AgentRuntime:
                                 loaded_tool_names=loaded_tool_names,
                                 validation_feedback=validation_feedback,
                                 seed_offset=(mechanical_attempt - 1) * 7 + validation_attempt + 1,
+                                budget_reports=budget_reports,
                             )
                             if discovery_action is not None and discovery_action.tool_calls:
-                                selected_action = discovery_action
-                        if selected_action is None or not selected_action.tool_calls:
-                            selected_action = self._single_responsibility_terminal_action(
+                                candidate_action = discovery_action
+                        if candidate_action is None or not candidate_action.tool_calls:
+                            candidate_action = self._single_responsibility_terminal_action(
                                 state,
                                 original_request=original_request,
                                 pending_messages=pending_messages,
                                 allow_silent_completion=allow_silent_completion,
                                 validation_feedback=validation_feedback,
                                 seed_offset=(mechanical_attempt - 1) * 3 + validation_attempt,
+                                budget_reports=budget_reports,
                             )
+                        selected_action = candidate_action
                         break
                     except ModelCallStateChanged:
                         self._refresh_state_from_history(state)
@@ -1075,11 +1083,13 @@ class AgentRuntime:
                         state_changed_during_call = True
                         break
                     except OutputBudgetExhaustedError as exc:
+                        selected_action = None
                         validation_feedback = (
                             f"The previous single-responsibility call exhausted its {exc.reserved_tokens}-token output budget. "
                             "Be concise and emit one complete valid JSON object."
                         )
                     except (ActionValidationError, ValueError) as exc:
+                        selected_action = None
                         validation_feedback = str(exc)
                         self.history.record_event(state, "agent_action_rejected", {
                             "action_index": action_index, "validation_attempt": validation_attempt,
@@ -2080,6 +2090,7 @@ class AgentRuntime:
         loaded_tool_names: set[str],
         validation_feedback: str,
         seed_offset: int,
+        budget_reports: list[BudgetReport] | None = None,
     ) -> AgentAction | None:
         available = [
             item for item in capability_index
@@ -2103,6 +2114,8 @@ class AgentRuntime:
             tool_specs=[], contract=contract, validation_feedback=validation_feedback,
             assembly_builder=build_assembly,
         )
+        if budget_reports is not None:
+            budget_reports.append(prepared.report)
 
         def validate(payload: dict[str, Any]) -> AgentAction | None:
             capability = payload.get("capability")
@@ -2167,6 +2180,7 @@ class AgentRuntime:
         capability_index: list[tuple[str, str, str]],
         validation_feedback: str,
         seed_offset: int,
+        budget_reports: list[BudgetReport] | None = None,
     ) -> AgentAction | None:
         if not tool_specs and not capability_index:
             return None
@@ -2185,10 +2199,12 @@ class AgentRuntime:
             tool_specs=tool_specs, contract=contract, validation_feedback=validation_feedback,
             assembly_builder=build_assembly,
         )
+        if budget_reports is not None:
+            budget_reports.append(prepared.report)
         tool_names = [str(item[0]) for item in tool_specs]
         enabled = set(tool_names)
 
-        def validate(payload: dict[str, Any]) -> AgentAction:
+        def validate(payload: dict[str, Any]) -> AgentAction | None:
             calls_payload = payload.get("tool_calls")
             if not isinstance(calls_payload, list):
                 raise ActionValidationError("tool_calls must be an array")
@@ -2215,22 +2231,10 @@ class AgentRuntime:
                     )
                 calls.append({"tool_name": name, "arguments": arguments})
             if not calls:
-                return action_from_payload(
-                    {
-                        "assistant_message": "No concrete loaded tool is needed for the next step.",
-                        "tool_calls": [],
-                        "continue_loop": False,
-                        "silent_completion": False,
-                        "status": {
-                            "situation": "No concrete loaded tool was selected.",
-                            "action": "Prepare a terminal response.",
-                            "reason": "Tool selection returned no executable work.",
-                            "importance": "normal",
-                        },
-                        "questions": [],
-                    },
-                    enabled_tool_names=tool_names,
-                )
+                # A negative tool choice is not a user-facing response. Return
+                # no action, never a synthetic terminal answer that could be
+                # promoted after the actual response fails validation.
+                return None
             return action_from_payload(
                 {
                     "assistant_message": "",
@@ -2457,6 +2461,7 @@ class AgentRuntime:
         allow_silent_completion: bool,
         validation_feedback: str,
         seed_offset: int,
+        budget_reports: list[BudgetReport] | None = None,
     ) -> AgentAction:
         contract = agent_terminal_response_contract(
             allow_silent_completion=allow_silent_completion
@@ -2475,6 +2480,8 @@ class AgentRuntime:
             tool_specs=[], contract=contract, validation_feedback=validation_feedback,
             assembly_builder=build_assembly,
         )
+        if budget_reports is not None:
+            budget_reports.append(prepared.report)
 
         def validate(payload: dict[str, Any]) -> AgentAction:
             payload = self._repair_declared_response_constraints(

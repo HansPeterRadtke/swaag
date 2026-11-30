@@ -210,3 +210,50 @@ split live verdict additionally requires a matching per-generation admission
 receipt for every model request. Deterministic local tests may explicitly mark
 fixture-only verification; such a result is not live provider acceptance. No
 production setting or default action contract is changed by this experiment.
+
+### Observed November 30 split original L and controller correction
+
+A fresh split-responsibility original at published revision `4ae4967` was
+actually run on the resident Qwen3-Coder service after a separate broker
+reservation. Worker A used the registered AST source reader exactly once;
+its exact permitted source and independently computed ten-test count were
+verified against the original Git blob. All seven model request/response
+pairs and seven per-dispatch admission receipts correlated. Each request had
+an exact, fitting token budget. The model declined further tools but returned
+an empty terminal `assistant_message` three times. The three terminal
+responses ended normally rather than exhausting their output allowances.
+The worker incorrectly committed the internal empty-tool-selection
+placeholder as a completed result. The independent source gate refused that
+answer, and worker B was never started. Worker A took 88.517 seconds. This
+is a genuine failed model/controller trial, not proof of successful split
+responsibility or native provider-function execution. Retain L and its
+original histories unchanged; never replay or retroactively relabel it.
+
+The reproduced controller defect is corrected separately from model quality:
+an empty concrete tool selection now returns `None`, just as a declined
+capability selection does. Only a concrete tool action or a fully validated
+terminal response can become the selected action; rejected intermediate
+results cannot survive the validation loop as completion. Bounded exhaustion
+now reaches the explicit failed-turn/failed-worker mechanism already
+introduced for combined actions. Split decision budgets are also retained
+in the turn's budget report list, matching combined-action reporting; the
+complete per-request journal remains authoritative for any additional
+semantic subcalls. Regression reproduces the observed response shape using
+an actual scoped AST tool, verifies failure after repeated invalid terminal
+responses, and separately verifies recovery when a later terminal model
+response is valid. The unchanged production contract still requires nonempty
+terminal text and portable schema-constrained decoding. Whether a different
+model-facing answer contract improves the actual resident model's terminal
+response remains an open measured question; do not infer it from these
+local controller tests.
+
+An offline follow-up used the installed llama.cpp grammar validator and the
+local source converter at revision `86b94708`. Its grammar accepted the
+current portable empty string as well as nonempty text and an escaped JSON
+object. A candidate `minLength: 1` on the terminal message rejected the
+empty string, while still accepting whitespace-only text and escaped JSON.
+The validator's exit code alone was not a validity verdict. The current
+SWAAG portable-schema guard correctly rejects this extension; no provider
+request was sent and no schema policy was relaxed. This is a candidate for
+explicitly qualified provider-specific research, not a deployed solution to
+the model's missing answer content.

@@ -114,3 +114,10 @@ The compiler is not the semantic authority. It invokes semantic LLM operations w
 The October 3 clarification distinguishes necessary input from whatever happens to fit. A short answer may require arbitrarily large evidence; answer length is never an input filter. Conversely, a filesystem inventory is not necessary for every agent operation merely because it fits. Default staged discovery therefore supplies a recoverable workspace reference and lets the model choose filesystem tools. It does not scan, summarize, truncate, or silently omit part of a requested listing. Once requested or observed, exact source content follows the existing full-fidelity and measured-overflow rules. The capability catalogue exposes identities and purposes; detailed execution guidance is loaded with the schema. Explicit non-staged deployments retain automatic complete manifests.
 
 The November 28 completion reviewer contract experiment adds an optional provider-portable nested **disjoint** `decision` branch (`runtime.completion_structured_decision_schema=true`). Its complete branch excludes `remaining_work` entirely and its incomplete branch requires an array of outstanding work, avoiding a known malformed success form without allowing the controller to guess semantic truth. Exact raw provider messages and evidence retrieval provenance remain durable. The older flat completion schema and the one-responsibility boolean mode remain the defaults outside explicitly opted-in model acceptance trials. Selection of a new output schema changes the model request/cache identity and must be measured on a genuinely distinct live task before claiming improved agent reliability.
+
+In split-responsibility action mode, a declined concrete tool or capability
+is an intermediate decision, never a terminal answer. Only a validated
+terminal response or executable tool action can be committed. Split action
+compilations retain their prepared budget reports in the final turn record,
+including rejected candidates, while the full per-request history remains
+authoritative for auxiliary semantic calls and exact provider accounting.

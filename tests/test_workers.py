@@ -949,3 +949,104 @@ def test_plain_agent_bounded_validation_stop_reports_explicit_incomplete_outcome
     finished = next(e for e in rows if e.event_type == "turn_finished")
     assert finished.payload["status"] == "failed"
     assert finished.payload["termination_reason"] == "validation_recovery_exhausted"
+
+
+class _SplitTerminalClient(_WorkerClient):
+    """Replay L's response *shape* with a real local registered AST read."""
+
+    def __init__(self, path, *, valid_after=None):
+        self.path = str(path)
+        self.valid_after = valid_after
+        self.contracts = []
+        self.terminal_calls = 0
+        self.tool_selected = False
+
+    def send_completion(self, payload, **kwargs):
+        contract = payload['contract']
+        self.contracts.append(contract)
+        if contract == 'agent_tool_call':
+            calls = []
+            if not self.tool_selected:
+                self.tool_selected = True
+                calls = [{'tool_name': 'python_source_structure',
+                          'arguments': {'path': self.path}}]
+            answer = {'tool_calls': calls}
+        elif contract == 'agent_terminal_response':
+            self.terminal_calls += 1
+            text = ''
+            if self.valid_after is not None and self.terminal_calls >= self.valid_after:
+                text = '{"count":1,"first_test":"test_source_fact"}'
+            answer = {'assistant_message': text, 'silent_completion': False,
+                      'response_constraints': {'exact_word_count': None}}
+        else:
+            raise AssertionError(f'Unexpected model contract {contract}')
+        return self.result(payload, json.dumps(answer))
+
+
+def test_split_worker_empty_terminal_cannot_promote_tool_selection_placeholder(make_config, tmp_path):
+    from swaag.runtime import AgentRuntime
+
+    source = tmp_path / 'private_source.py'
+    source.write_text('def test_source_fact():\n    pass\n', encoding='utf-8')
+    client = _SplitTerminalClient(source)
+    runtime = AgentRuntime(make_config(
+        model__max_semantic_responsibilities_per_call=1,
+        model__context_limit=32000, model__max_retries=0,
+        tools__enabled=['python_source_structure'],
+        runtime__max_turn_actions=3, runtime__max_validation_recovery_cycles=1,
+    ), model_client=client)
+    manager = WorkerManager(runtime, max_workers=1)
+    worker = manager.create('Inspect the exact source and return its test count and first name as JSON.')
+    try:
+        manager.start(worker.worker_id)
+        final = manager.wait(worker.worker_id, timeout_seconds=40)
+        assert final.status == 'failed', final.result
+        assert final.error == 'Incomplete bounded agent turn: validation_recovery_exhausted'
+        rows = runtime.history.read_history(worker.session_id)
+        finished = [e for e in rows if e.event_type == 'turn_finished']
+        assert len(finished) == 1 and finished[0].payload['status'] == 'failed'
+        assert finished[0].payload['termination_reason'] == 'validation_recovery_exhausted'
+        requests = [e.payload['budget_report'] for e in rows if e.event_type == 'model_request_sent']
+        assert len(requests) == len(client.contracts)
+        assert finished[0].payload['budget_reports'] == requests
+        assert all(r['fits'] for r in requests)
+        assert sum(e.event_type == 'tool_called' for e in rows) == 1
+        assert sum(e.event_type == 'tool_result' for e in rows) == 1
+        assert not any(e.event_type == 'agent_action_terminal' for e in rows)
+        assert not any(e.event_type == 'worker_completed' for e in manager.events(worker.worker_id))
+        rebuilt = runtime.history.rebuild_from_history(worker.session_id, write_projections=False)
+        assert rebuilt.metrics.successful_turns == 0 and rebuilt.metrics.failed_turns == 1
+    finally:
+        manager.shutdown(wait=True)
+
+
+def test_split_worker_rejected_terminal_recovers_only_with_actual_valid_model_answer(make_config, tmp_path):
+    from swaag.runtime import AgentRuntime
+
+    source = tmp_path / 'private_source.py'
+    source.write_text('def test_source_fact():\n    pass\n', encoding='utf-8')
+    client = _SplitTerminalClient(source, valid_after=2)
+    runtime = AgentRuntime(make_config(
+        model__max_semantic_responsibilities_per_call=1,
+        model__context_limit=32000, model__max_retries=0,
+        tools__enabled=['python_source_structure'],
+        runtime__max_turn_actions=3, runtime__max_validation_recovery_cycles=1,
+    ), model_client=client)
+    manager = WorkerManager(runtime, max_workers=1)
+    worker = manager.create('Inspect the exact source and return its test count and first name as JSON.')
+    try:
+        manager.start(worker.worker_id)
+        final = manager.wait(worker.worker_id, timeout_seconds=40)
+        assert final.status == 'completed'
+        assert json.loads(final.result) == {'count':1,'first_test':'test_source_fact'}
+        rows = runtime.history.read_history(worker.session_id)
+        assert sum(e.event_type == 'tool_result' for e in rows) == 1
+        assert sum(e.event_type == 'agent_action_rejected' for e in rows) == 1
+        responses = [e for e in rows if e.event_type == 'model_response_received']
+        assert json.loads(responses[-1].payload['completion']['text'])['assistant_message'] == final.result
+        finish = next(e for e in rows if e.event_type == 'turn_finished')
+        assert finish.payload['assistant_text'] == final.result
+        assert finish.payload['budget_reports'] == [e.payload['budget_report'] for e in rows if e.event_type == 'model_request_sent']
+        assert 'termination_reason' not in finish.payload
+    finally:
+        manager.shutdown(wait=True)
