@@ -166,7 +166,14 @@ carry only an allowlisted reason and, where observed, the HTTP status.
 Duplicate fields, nonfinite values, invalid encodings and malformed
 metadata are refused; raw errors, credentials and response bodies are
 not exposed. This error is not a verdict about any previous generation.
-The booking lifetime is
+If metadata preparation fails after a turn has started, the journal
+records a failed terminal outcome with actual committed tool-result
+count, admitted budgets and the sanitized diagnostic, but no invented
+assistant answer or typed result. Reopening retains that failure. An
+exact orchestrator receipt associated with this failure cannot be
+automatically replayed. A failed, still-pending receipt remains visible
+for explicit resolution instead of being silently consumed; subsequent
+queue processing must not replay it. The booking lifetime is
 bounded; a long conversation can end with an unavailable grant rather than
 silently acquiring a second one or falling back to another resident.
 Use existing project coordination and resource admission before running

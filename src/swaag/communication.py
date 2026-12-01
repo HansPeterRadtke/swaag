@@ -2514,11 +2514,27 @@ class CommunicationService:
             return iter(())
         return reversed(recorded)
 
+    @staticmethod
+    def _reject_recorded_metadata_failure(history, session_id: str, control_id: str) -> None:
+        """Fence the exact failed receipt, including an unconsumed preflight.
+
+        Only terminal lifecycle rows are read; no model, tool or user action
+        is repeated. A pending failed receipt stays visible rather than being
+        silently discarded or relabeled as an accepted model decision.
+        """
+        for event in history.iter_history_reverse(session_id, event_types=("turn_finished",)):
+            if (event.payload.get("termination_reason") == "booked_metadata_failure"
+                    and control_id in event.payload.get("terminal_control_ids", [])):
+                raise RuntimeError("The original receipt ended in a recorded Q4 metadata failure; automatic replay refused.")
+
     def _process_orchestrator_receipt(self, receipt: dict[str, Any], *, allow_resume: bool = True) -> dict[str, str]:
         runtime = self.orchestrator_runtime
         with session_execution_lock(runtime.history, str(receipt["session_id"])):
             while True:
                 state = self._orchestrator_state()
+                if runtime.config.model.core_q4_required:
+                    self._reject_recorded_metadata_failure(
+                        runtime.history, state.session_id, str(receipt["control_id"]))
                 pending = [item for item in runtime.history.list_pending_control_messages(state.session_id)
                            if item.get("source") == "orchestrator_user"]
                 if not any(item["control_id"] == receipt["control_id"] for item in pending):
@@ -2542,6 +2558,8 @@ class CommunicationService:
                             if event.payload.get("control_id") == receipt["control_id"]:
                                 seen = True
                         elif seen and event.event_type == "turn_finished":
+                            if event.payload.get("termination_reason") == "booked_metadata_failure":
+                                raise RuntimeError("The original receipt ended in a recorded Q4 metadata failure; automatic replay refused.")
                             return self._deliver_orchestrator_reply(
                                 state, str(event.payload["assistant_text"]),
                                 turn_finished_sequence=event.sequence,
@@ -2565,6 +2583,9 @@ class CommunicationService:
                     )
                 # File-lock acquisition is not FIFO. Drain durable receipt order,
                 # including requests left pending after a failed connection/run.
+                if runtime.config.model.core_q4_required:
+                    self._reject_recorded_metadata_failure(
+                        runtime.history, state.session_id, str(pending[0]["control_id"]))
                 result = self._orchestrator_message_locked(pending[0])
                 if pending[0]["control_id"] == receipt["control_id"]:
                     return result

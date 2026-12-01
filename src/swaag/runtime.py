@@ -83,6 +83,7 @@ from swaag.inference import InferenceRequest, InferenceRequestCoordinator
 from swaag.model import (
     ModelClient,
     ModelClientError,
+    ModelQ4MetadataError,
     ModelBackendSlotAdmissionError,
     ModelGenerationWallTimeout,
     ModelNativeToolResponseUnsupported,
@@ -636,6 +637,11 @@ class AgentRuntime:
                 self.preemption.complete_run_cancellation(state.session_id, run_id)
                 self._heartbeat(state, run_id=run_id, phase="cancelled", detail=str(exc))
                 raise
+            except ModelQ4MetadataError as exc:
+                self._record_booked_metadata_failure(state, run_id, exc,
+                    control_ids=(user_control_id,) if user_control_id else ())
+                self._heartbeat(state, run_id=run_id, phase="failed", detail=str(exc))
+                raise
             except Exception as exc:
                 self._heartbeat(state, run_id=run_id, phase="failed", detail=f"{type(exc).__name__}: {exc}")
                 raise
@@ -700,6 +706,11 @@ class AgentRuntime:
                 self.preemption.complete_run_cancellation(state.session_id, run_id)
                 self._heartbeat(state, run_id=run_id, phase="cancelled", detail=str(exc))
                 raise
+            except ModelQ4MetadataError as exc:
+                self._record_booked_metadata_failure(state, run_id, exc,
+                    control_ids=resumed_control_ids)
+                self._heartbeat(state, run_id=run_id, phase="failed", detail=str(exc))
+                raise
             except Exception as exc:
                 self._heartbeat(state, run_id=run_id, phase="failed", detail=f"{type(exc).__name__}: {exc}")
                 raise
@@ -756,6 +767,10 @@ class AgentRuntime:
                 })
                 self.preemption.complete_run_cancellation(state.session_id, run_id)
                 self._heartbeat(state, run_id=run_id, phase="cancelled", detail=str(exc))
+                raise
+            except ModelQ4MetadataError as exc:
+                self._record_booked_metadata_failure(state, run_id, exc)
+                self._heartbeat(state, run_id=run_id, phase="failed", detail=str(exc))
                 raise
             except Exception as exc:
                 self._heartbeat(state, run_id=run_id, phase="failed", detail=f"{type(exc).__name__}: {exc}")
@@ -11481,6 +11496,56 @@ class AgentRuntime:
                 ),
             )
         return ToolRunResult(session_id=state.session_id, tool_result=result, error=error)
+
+    def _record_booked_metadata_failure(
+        self, state: SessionState, run_id: str, error: ModelQ4MetadataError,
+        *, control_ids: tuple[str, ...] = (),
+    ) -> None:
+        """Close a started turn honestly, without inventing a model answer.
+
+        Count only committed tool results and admitted generation budgets from
+        this exact run. Do not mark an unstarted or already terminal turn.
+        The metadata failure is not a verdict about any previous generation.
+        """
+        start = next(self.history.iter_history_reverse(
+            state.session_id,
+            event_types=("turn_started", "turn_finished", "turn_cancelled"),
+        ), None)
+        if (start is None or start.event_type != "turn_started"
+                or start.payload.get("run_id") != run_id):
+            return
+        controls = set(control_ids)
+        reports = []
+        tool_steps = 0
+        for event in self.history.iter_history(
+            state.session_id, start_sequence=start.sequence + 1,
+        ):
+            if event.event_type == "tool_result":
+                tool_steps += 1
+            elif event.event_type == "model_request_sent":
+                report = event.payload.get("budget_report")
+                if isinstance(report, dict):
+                    reports.append(report)
+            elif event.event_type == "control_message_processed":
+                control = event.payload.get("control_id")
+                if isinstance(control, str) and control:
+                    controls.add(control)
+        self.history.record_event(state, "turn_finished", {
+            "turn_index": start.payload["turn_index"],
+            "assistant_text": "",
+            "tool_steps": tool_steps,
+            "budget_reports": reports,
+            "status": "failed",
+            "termination_reason": "booked_metadata_failure",
+            "run_id": run_id,
+            "turn_started_sequence": start.sequence,
+            "terminal_control_ids": sorted(controls),
+            "terminal_error": {
+                "type": "ModelQ4MetadataError", "method": error.method,
+                "path": error.path, "reason_code": error.reason_code,
+                "http_status": error.http_status,
+            },
+        })
 
     def _finish_turn(
         self,

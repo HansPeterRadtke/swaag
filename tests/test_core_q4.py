@@ -349,7 +349,8 @@ def test_booked_metadata_invalid_payload_remains_fail_closed(make_config,monkeyp
         assert t.booking.calls==[("GET","/props",None)]
 
 
-def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, tmp_path, monkeypatch):
+@pytest.mark.parametrize("fail_after_first", [False, True])
+def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, tmp_path, monkeypatch, fail_after_first):
     """Actual controller, tools and journal; deterministic provider responses only."""
     from swaag.runtime import AgentRuntime
     from swaag.workers import WorkerManager
@@ -390,6 +391,8 @@ def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, t
                 raw = json.dumps({"tokens": [1] * self.count(content)}).encode()
             elif path == "/apply-template":
                 prompt = self.render(data["messages"])
+                if fail_after_first and len(self.generations) == 1 and "test_two" in prompt:
+                    raise RuntimeError("service_http_403")
                 self.rendered_counts[prompt] = self.count(prompt)
                 raw = json.dumps({"prompt": prompt}).encode()
             else:
@@ -452,9 +455,43 @@ def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, t
                 output_schema=output_schema, terminal_output=True)
             manager.start(worker.worker_id)
             record = manager.wait(worker.worker_id, timeout_seconds=30)
+            rows = runtime.history.read_history(worker.session_id)
+            if fail_after_first:
+                assert record.status == "failed", record.error
+                assert "service_http_refused" in record.error and "HTTP 403" in record.error
+                assert manager.structured_output(worker.worker_id) is None
+                assert len(transport.booking.generations) == 1
+                results = [e for e in rows if e.event_type == "tool_result"]
+                assert len(results) == 1 and results[0].payload["tool_name"] == "python_source_structure"
+                assert results[0].payload["output"]["counts"]["top_level_test_functions"] == 2
+                assert not any(e.event_type == "model_retry_scheduled" for e in rows)
+                terminal = [e for e in rows if e.event_type == "turn_finished"]
+                assert len(terminal) == 1, "Failed metadata preparation must have a durable terminal record"
+                assert terminal[0].payload["status"] == "failed"
+                failed = terminal[0].payload
+                assert failed["assistant_text"] == "" and failed["tool_steps"] == 1
+                assert failed["termination_reason"] == "booked_metadata_failure"
+                assert failed["terminal_error"] == {
+                    "type":"ModelQ4MetadataError","method":"POST","path":"/apply-template",
+                    "reason_code":"service_http_refused","http_status":403}
+                assert failed["budget_reports"] == [
+                    e.payload["budget_report"] for e in rows if e.event_type=="model_request_sent"]
+                assert "caller_terminal_output" not in failed
+                rebuilt = runtime.history.rebuild_from_history(worker.session_id,write_projections=False)
+                assert rebuilt.metrics.failed_turns == 1 and rebuilt.metrics.successful_turns == 0
+                assert rebuilt.turn_count == 1
+                assert runtime.history.read_active_run(worker.session_id) is None
+                manager.shutdown(wait=True)
+                fresh = WorkerManager(runtime,max_workers=1)
+                try:
+                    assert fresh.wait(worker.worker_id,timeout_seconds=1).status == "failed"
+                    assert fresh.structured_output(worker.worker_id) is None
+                finally:
+                    fresh.shutdown(wait=True)
+                assert len(transport.booking.generations) == 1
+                return
             assert record.status == "completed", record.error
             assert manager.structured_output(worker.worker_id) == expected
-            rows = runtime.history.read_history(worker.session_id)
             previous = None
             for event in rows:
                 verify_event_integrity(event, previous)
@@ -487,3 +524,45 @@ def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, t
         finally:
             fresh.shutdown(wait=True)
     assert transport.booking.closed == 1
+
+
+def test_booked_preflight_failure_fences_exact_orchestrator_receipt(make_config):
+    from swaag.communication import CommunicationService
+    from swaag.model import ModelQ4MetadataError
+    from swaag.runtime import AgentRuntime
+
+    class RefusedBooking(FakeBooking):
+        @contextmanager
+        def response(self,path,body=None,*,method,timeout):
+            if path=="/props":
+                self.calls.append((method,path,None))
+                raise RuntimeError("service_http_403")
+            with super().response(path,body,method=method,timeout=timeout) as response:
+                yield response
+
+    cfg=profile(make_config)
+    cfg.communication.fast_initial_reply=False
+    cfg.communication.early_tool_acknowledgement=False
+    with CoreQ4Transport(factory=RefusedBooking) as t:
+        runtime=AgentRuntime(cfg)
+        service=CommunicationService(runtime,orchestrator_runtime=runtime)
+        try:
+            receipt=service._receive_orchestrator_message("Inspect the permitted source.",
+                                                          control_id="q4_metadata_refusal")
+            with pytest.raises(ModelQ4MetadataError,match="HTTP 403"):
+                service._process_orchestrator_receipt(receipt)
+            state=runtime.history.rebuild_from_history(receipt["session_id"],write_projections=False)
+            rows=runtime.history.read_history(state.session_id)
+            terminal=[e for e in rows if e.event_type=="turn_finished"]
+            assert len(terminal)==1 and terminal[0].payload["status"]=="failed"
+            assert terminal[0].payload["terminal_control_ids"]==["q4_metadata_refusal"]
+            assert state.metrics.failed_turns==1 and state.metrics.successful_turns==0
+            assert not any(e.event_type=="model_request_sent" for e in rows)
+            before=list(t.booking.calls)
+            with pytest.raises(RuntimeError,match="automatic replay refused"):
+                service._process_orchestrator_receipt(receipt)
+            assert t.booking.calls==before
+            assert len([e for e in runtime.history.read_history(state.session_id)
+                        if e.event_type=="turn_finished"])==1
+        finally:
+            service.close()
