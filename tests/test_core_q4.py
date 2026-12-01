@@ -5,6 +5,7 @@ import copy
 from contextlib import contextmanager
 import io
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -281,3 +282,208 @@ def test_unbooked_boundary_encoding_does_not_change_messages(make_config):
     c = LlamaCppClient(make_config())
     original = [{"role": "assistant", "content": "  historical content\n"}]
     assert c._booked_chat_messages(original) == original
+
+
+@pytest.mark.parametrize("reason,cause,expected,status",[
+    ("service_http_403",None,"service_http_refused",403),
+    ("service_http_503",None,"service_http_refused",503),
+    ("active_booking_required",None,"active_booking_required",None),
+    ("service_credential_unverified",None,"service_credential_unverified",None),
+    ("control_unverified",None,"control_unverified",None),
+    ("service_response_unverified",TimeoutError("private diagnostic detail"),"transport_timeout",None),
+    ("service_response_unverified",ConnectionRefusedError("private diagnostic detail"),"transport_connection_refused",None),
+    ("service_response_unverified",None,"service_response_unverified",None),
+    ("service_http_403 private diagnostic detail",None,"metadata_unverified",None),
+    ("private diagnostic detail",None,"metadata_unverified",None),
+])
+def test_booked_metadata_failure_diagnostics_are_safe_and_no_generation_follows(
+        make_config, reason, cause, expected, status):
+    from swaag.model import ModelQ4MetadataError
+    import traceback
+
+    class FailureBooking(FakeBooking):
+        @contextmanager
+        def response(self,path,body=None,*,method,timeout):
+            self.calls.append((method,path,None))
+            if cause is not None:
+                raise RuntimeError(reason) from cause
+            raise RuntimeError(reason)
+            yield  # pragma: no cover
+
+    cfg=profile(make_config)
+    with CoreQ4Transport(factory=FailureBooking) as t:
+        with pytest.raises(ModelQ4MetadataError) as error:
+            LlamaCppClient(cfg).context_limit_resolution()
+        e=error.value
+        assert (e.method,e.path,e.reason_code,e.http_status)==("GET","/props",expected,status)
+        assert "private diagnostic detail" not in "".join(traceback.format_exception(e))
+        assert not hasattr(e,"network_request_sent")  # Not an inference-effect verdict.
+        assert t.booking.calls==[("GET","/props",None)]
+    assert t.booking.closed==1 and current_transport() is None
+
+
+@pytest.mark.parametrize("raw,reason",[
+    (b'{"private diagnostic detail":', "metadata_invalid_json"),
+    (b'\xff', "metadata_invalid_json"),
+    (b'x'*65, "metadata_response_too_large"),
+    (b'{"n_ctx":16384,"n_ctx":262144}', "metadata_invalid_json"),
+    (b'{"n_ctx":NaN}', "metadata_invalid_json"),
+    (b'{"n_ctx":1e999}', "metadata_invalid_json"),
+])
+def test_booked_metadata_invalid_payload_remains_fail_closed(make_config,monkeypatch,raw,reason):
+    from swaag.model import ModelQ4MetadataError
+    import swaag.core_q4 as core
+
+    class BadMetadata(FakeBooking):
+        @contextmanager
+        def response(self,path,body=None,*,method,timeout):
+            self.calls.append((method,path,None))
+            yield Reply(raw)
+
+    monkeypatch.setattr(core,"MAX_METADATA_BYTES",64)
+    with CoreQ4Transport(factory=BadMetadata) as t:
+        with pytest.raises(ModelQ4MetadataError) as error:
+            LlamaCppClient(profile(make_config)).context_limit_resolution()
+        assert error.value.reason_code==reason
+        assert "private diagnostic detail" not in str(error.value)
+        assert t.booking.calls==[("GET","/props",None)]
+
+
+def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, tmp_path, monkeypatch):
+    """Actual controller, tools and journal; deterministic provider responses only."""
+    from swaag.runtime import AgentRuntime
+    from swaag.workers import WorkerManager
+    from swaag.events import verify_event_integrity
+
+    source = tmp_path / "source.py"
+    source.write_text("def test_one():\n    pass\n\ndef test_two():\n    pass\n")
+    expected = {"test_count": 2, "review_minutes": 13}
+    output_schema = {"type": "object", "properties": {
+        "test_count": {"type": "integer"}, "review_minutes": {"type": "integer"}},
+        "required": ["test_count", "review_minutes"], "additionalProperties": False}
+
+    class TwoToolBooking(FakeBooking):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.generations = []
+            self.rendered_counts = {}
+
+        @staticmethod
+        def count(text):
+            return len(re.findall(r"\w+|[^\w\s]", text))
+
+        @staticmethod
+        def render(messages):
+            return "".join("<" + m["role"] + ">\n" + m["content"].strip()
+                           + "\n</" + m["role"] + ">\n" for m in messages) + "<assistant>\n"
+
+        @contextmanager
+        def response(self, path, body=None, *, method, timeout):
+            if path not in {"/tokenize", "/apply-template", "/v1/chat/completions"}:
+                with super().response(path, body, method=method, timeout=timeout) as response:
+                    yield response
+                return
+            data = json.loads(body)
+            self.calls.append((method, path, data))
+            if path == "/tokenize":
+                content = data["content"]
+                raw = json.dumps({"tokens": [1] * self.count(content)}).encode()
+            elif path == "/apply-template":
+                prompt = self.render(data["messages"])
+                self.rendered_counts[prompt] = self.count(prompt)
+                raw = json.dumps({"prompt": prompt}).encode()
+            else:
+                index = len(self.generations)
+                self.generations.append(data)
+                prompt = self.render(data["messages"])
+                assert prompt in self.rendered_counts
+                schema_name = data["response_format"]["json_schema"]["name"]
+                if index == 0:
+                    assert schema_name == "agent_tool_call"
+                    answer = {"tool_calls": [{"tool_name": "python_source_structure",
+                               "arguments": {"path": str(source)}}]}
+                elif index == 1:
+                    assert schema_name == "agent_tool_call"
+                    assert "top_level_test_functions" in prompt and "test_two" in prompt
+                    answer = {"tool_calls": [{"tool_name": "calculator",
+                               "arguments": {"expression": "2 * 3 + 7"}}]}
+                elif index == 2:
+                    assert schema_name == "agent_tool_call"
+                    assert "2 * 3 + 7" in prompt
+                    answer = {"tool_calls": []}
+                else:
+                    assert index == 3 and schema_name == "caller_terminal_result_v1"
+                    assert "test_two" in prompt and "2 * 3 + 7" in prompt
+                    answer = {"decision": {"complete": True, "result": expected}}
+                payload = json.dumps(answer)
+                raw = b"".join(b"data: " + json.dumps(x).encode() + b"\n\n" for x in [
+                    {"choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}]},
+                    {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+                    {"choices": [], "usage": {"prompt_tokens": self.count(prompt),
+                                              "completion_tokens": self.count(payload)}},
+                ]) + b"data: [DONE]\n\n"
+            self.active_responses += 1
+            try:
+                yield Reply(raw)
+            finally:
+                self.active_responses -= 1
+
+    import swaag.model as model
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Anonymous HTTP route attempted")
+    monkeypatch.setattr(model.requests, "get", forbidden)
+    monkeypatch.setattr(model.requests, "post", forbidden)
+    cfg = profile(make_config)
+    cfg.model.max_semantic_responsibilities_per_call = 1
+    cfg.tools.enabled = ["python_source_structure", "calculator"]
+    cfg.tools.allow_stateful_tools = True
+    cfg.tools.allow_side_effect_tools = False
+    cfg.runtime.max_turn_actions = 5
+    cfg.runtime.max_validation_recovery_cycles = 1
+    cfg.context.compact_on_overflow = False
+    with CoreQ4Transport(factory=TwoToolBooking) as transport:
+        runtime = AgentRuntime(cfg)
+        manager = WorkerManager(runtime, max_workers=1)
+        try:
+            worker = manager.create(
+                f"Inspect the Python file {source} with python_source_structure. "
+                "Then calculate three minutes per top-level test plus seven minutes. "
+                "Return the observed test count and calculated review minutes.",
+                output_schema=output_schema, terminal_output=True)
+            manager.start(worker.worker_id)
+            record = manager.wait(worker.worker_id, timeout_seconds=30)
+            assert record.status == "completed", record.error
+            assert manager.structured_output(worker.worker_id) == expected
+            rows = runtime.history.read_history(worker.session_id)
+            previous = None
+            for event in rows:
+                verify_event_integrity(event, previous)
+                previous = event.hash
+            calls = [e for e in rows if e.event_type == "tool_called"]
+            results = [e for e in rows if e.event_type == "tool_result"]
+            assert [e.payload["tool_name"] for e in calls] == ["python_source_structure", "calculator"]
+            assert [e.payload["tool_name"] for e in results] == ["python_source_structure", "calculator"]
+            assert results[0].payload["output"]["counts"]["top_level_test_functions"] == 2
+            assert results[1].payload["output"]["result"] == 13
+            assert calls[0].sequence < results[0].sequence < calls[1].sequence < results[1].sequence
+            requests = [e for e in rows if e.event_type == "model_request_sent"]
+            responses = [e for e in rows if e.event_type == "model_response_received"]
+            assert len(requests) == len(responses) == len(transport.booking.generations) == 4
+            for request, response, actual in zip(requests, responses, transport.booking.generations, strict=True):
+                budget = request.payload["budget_report"]
+                completion = response.payload["completion"]
+                assert budget["exact"] and budget["fits"]
+                assert budget["context_limit"] == 16384
+                assert budget["input_tokens"] == completion["prompt_tokens"]
+                assert request.payload["request"]["messages"] == actual["messages"]
+                assert completion["raw_response"]["core_q4_booking"]["booking_id"] == transport.booking.id
+            terminal = next(e for e in rows if e.event_type == "turn_finished")
+            assert terminal.payload["caller_terminal_output"] == expected
+        finally:
+            manager.shutdown(wait=True)
+        fresh = WorkerManager(runtime, max_workers=1)
+        try:
+            assert fresh.structured_output(worker.worker_id) == expected
+        finally:
+            fresh.shutdown(wait=True)
+    assert transport.booking.closed == 1

@@ -161,7 +161,12 @@ This is a core-only compatibility measure, not a Voice template change.
 Model responses retain nonsecret booking identity evidence. Aggregate
 slot telemetry is not requested through an unsupported route, and a
 refused or uncertain streamed generation is not automatically replayed.
-A missing stream terminator is not completion. The booking lifetime is
+A missing stream terminator is not completion. Booked metadata failures
+carry only an allowlisted reason and, where observed, the HTTP status.
+Duplicate fields, nonfinite values, invalid encodings and malformed
+metadata are refused; raw errors, credentials and response bodies are
+not exposed. This error is not a verdict about any previous generation.
+The booking lifetime is
 bounded; a long conversation can end with an unavailable grant rather than
 silently acquiring a second one or falling back to another resident.
 Use existing project coordination and resource admission before running

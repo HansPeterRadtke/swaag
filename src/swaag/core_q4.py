@@ -6,6 +6,7 @@ Ordinary SWAAG and the dedicated Voice service do not enter this scope.
 """
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import math
@@ -53,23 +54,95 @@ def _installed_factory():
     return mod.SharedBooking
 
 
+# Exact, nonsecret reason codes emitted by the installed Infra helper.
+# Unknown exceptions remain unverified; never forward arbitrary exception text.
+_METADATA_CONTROL_CODES = frozenset({
+    "active_booking_required", "service_credential_unverified",
+    "local_control_no_new_privileges", "control_unverified",
+    "unsupported_service_request", "booking_binding_unverified",
+    "active_booking_unverified", "booking_scope_unverified",
+    "booking_result_unverified", "control_packet_too_large",
+})
+
+
+def _metadata_failure(exc, method, path):
+    from swaag.model import ModelQ4MetadataError
+    code = exc.args[0] if len(exc.args) == 1 and type(exc.args[0]) is str else None
+    status = None
+    reason = "metadata_unverified"
+    if code in _METADATA_CONTROL_CODES:
+        reason = code
+    elif (isinstance(code, str) and code.startswith("service_http_")
+          and len(code) == len("service_http_") + 3
+          and code[-3:].isascii() and code[-3:].isdigit()):
+        candidate = int(code[-3:])
+        if 100 <= candidate <= 599 and not 200 <= candidate < 300:
+            reason, status = "service_http_refused", candidate
+    elif code == "service_response_unverified" or isinstance(exc, (OSError, http.client.HTTPException)):
+        reason = "service_response_unverified"
+        cause = exc.__cause__ if code == "service_response_unverified" else exc
+        if isinstance(cause, socket.gaierror):
+            reason = "transport_name_resolution"
+        elif isinstance(cause, TimeoutError):
+            reason = "transport_timeout"
+        elif isinstance(cause, ConnectionRefusedError):
+            reason = "transport_connection_refused"
+        elif isinstance(cause, OSError) and cause.errno in {errno.ENETUNREACH, errno.EHOSTUNREACH}:
+            reason = "transport_unreachable"
+        elif isinstance(cause, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            reason = "transport_connection_interrupted"
+        elif isinstance(cause, http.client.HTTPException):
+            reason = "transport_protocol_unverified"
+    return ModelQ4MetadataError(method=method, path=path, reason_code=reason, http_status=status)
+
+
 class _Buffered:
-    def __init__(self, raw: bytes, status: int):
+    def __init__(self, raw: bytes, status: int, method: str, path: str):
         self.body = raw
         self.status_code = status
         self.encoding = "utf-8"
+        self.method, self.path = method, path
+
+    def _error(self, reason):
+        from swaag.model import ModelQ4MetadataError
+        return ModelQ4MetadataError(method=self.method, path=self.path,
+                                    reason_code=reason)
 
     @property
     def text(self):
-        return self.body.decode(self.encoding)
+        try:
+            return self.body.decode(self.encoding)
+        except UnicodeDecodeError:
+            raise self._error("metadata_invalid_encoding") from None
 
     def json(self):
-        return json.loads(self.body)
+        def unique_pairs(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("Duplicate metadata field")
+                obj[key] = value
+            return obj
+
+        def finite_float(value):
+            result = float(value)
+            if not math.isfinite(result):
+                raise ValueError("Nonfinite metadata number")
+            return result
+
+        def invalid_constant(_):
+            raise ValueError("Nonfinite metadata number")
+
+        try:
+            return json.loads(self.body, object_pairs_hook=unique_pairs,
+                              parse_float=finite_float, parse_constant=invalid_constant)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            raise self._error("metadata_invalid_json") from None
 
     def raise_for_status(self):
         # SharedBooking has already refused every non-2xx response.
         if not 200 <= self.status_code < 300:
-            raise RuntimeError("Unexpected booked metadata response status")
+            raise self._error("metadata_status_unverified")
 
     def close(self):
         pass
@@ -267,15 +340,18 @@ class CoreQ4Transport:
         with self._lock:
             if self._stream is not None:
                 raise RuntimeError("Metadata request during active booked generation")
+            from swaag.model import ModelQ4MetadataError
             try:
                 with self.booking.response(path, body, method=method, timeout=seconds) as response:
                     raw = response.read(MAX_METADATA_BYTES + 1)
                     if len(raw) > MAX_METADATA_BYTES:
-                        raise ValueError("Booked metadata response exceeds bound")
-                    return _Buffered(raw, response.status)
-            except Exception:
-                from swaag.model import ModelClientError
-                raise ModelClientError("Booked Q4 metadata operation refused or unverified") from None
+                        raise ModelQ4MetadataError(method=method, path=path,
+                                                   reason_code="metadata_response_too_large")
+                    return _Buffered(raw, response.status, method, path)
+            except ModelQ4MetadataError:
+                raise
+            except Exception as exc:
+                raise _metadata_failure(exc, method, path) from None
 
     @staticmethod
     def _encode(value):

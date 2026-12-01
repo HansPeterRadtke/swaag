@@ -33,6 +33,22 @@ class ModelClientError(RuntimeError):
     pass
 
 
+class ModelQ4MetadataError(ModelClientError):
+    """Sanitized failure of a booked metadata operation, not a generation verdict.
+
+    No raw response body, private authorization, exception text or transport
+    command is included. This does not classify any earlier generation's effect.
+    """
+    def __init__(self, *, method: str, path: str, reason_code: str,
+                 http_status: int | None = None) -> None:
+        self.method = method
+        self.path = path
+        self.reason_code = reason_code
+        self.http_status = http_status
+        status = f"; HTTP {http_status}" if http_status is not None else ""
+        super().__init__(f"Booked Q4 metadata {method} {path} failed: {reason_code}{status}")
+
+
 class ModelInferenceEffectUncertainError(ModelClientError):
     """Typed no-replay error for a failed inference effect with unknown status.
 
