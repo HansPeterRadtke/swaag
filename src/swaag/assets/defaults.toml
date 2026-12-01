@@ -72,6 +72,8 @@ max_generation_wall_seconds = 600.0
 # POST. Zero (default) preserves existing behavior. An observed idle slot is
 # not an exclusive reservation; fail closed if slots cannot be verified.
 llama_cpp_idle_slot_wait_seconds = 0.0
+# The dedicated core entrypoint requires a live enrolled shared booking.
+core_q4_required = false
 progress_poll_seconds = 5.0
 max_retries = 1
 temperature = 0.0

@@ -54,6 +54,8 @@ class ModelConfig:
     # Opt-in bounded wait for a verified idle llama.cpp slot BEFORE HTTP POST.
     # Zero leaves current backend scheduling and request timing unchanged.
     llama_cpp_idle_slot_wait_seconds: float = 0.0
+    # Explicit project-owned Q4 foreground entrypoint. No unbooked fallback.
+    core_q4_required: bool = False
 
 
 @dataclass(slots=True)
@@ -1008,6 +1010,8 @@ def _coerce_config(
     model.llama_cpp_idle_slot_wait_seconds = slot_wait
     if model.progress_poll_seconds <= 0:
         raise ValueError("model.progress_poll_seconds must be positive")
+    if type(model.core_q4_required) is not bool:
+        raise ValueError("model.core_q4_required must be a boolean")
     if model.thinking_mode not in {"server_default", "enabled", "disabled"}:
         raise ValueError("model.thinking_mode must be server_default, enabled or disabled")
     if (model.thinking_mode != "server_default" and "enable_thinking" in model.chat_template_kwargs

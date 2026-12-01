@@ -1,0 +1,20 @@
+# Explicit enrolled SWAAG-core model profile. Use swaag-core-q4, not the
+# generic host launcher. Live capacity is read through the named booking.
+[model]
+base_url = "http://10.8.0.7:14829/v1"
+completion_endpoint = "/chat/completions"
+tokenize_endpoint = "/tokenize"
+profile_name = "qwen38-q4-default"
+model_identity = "qwen38-q4-default"
+provider_name = "llama.cpp"
+thinking_mode = "disabled"
+api_key_env = ""
+core_q4_required = true
+context_limit = 16384
+remote_context_limit_fallback = 0
+cache_enabled = false
+max_retries = 0
+llama_cpp_idle_slot_wait_seconds = 0.0
+
+[context]
+allow_estimate_fallback = false

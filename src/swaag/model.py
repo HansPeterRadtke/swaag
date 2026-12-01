@@ -310,6 +310,32 @@ class LlamaCppClient:
         default=None, init=False, repr=False, compare=False,
     )
 
+    booked_transport: Any = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self):
+        # The opt-in process scope covers derived orchestrator/worker runtimes.
+        # Ordinary SWAAG and Voice clients retain their prior transport.
+        from swaag.core_q4 import current_transport
+        scoped = current_transport()
+        if scoped is not None:
+            if self.booked_transport is not None and self.booked_transport is not scoped:
+                raise ModelClientError("Conflicting core model booking transport")
+            self.booked_transport = scoped
+        if self.booked_transport is not None:
+            self.booked_transport.validate_config(self.config)
+        elif self.config.model.core_q4_required:
+            raise ModelBackendSlotAdmissionError("Core Q4 profile requires the enrolled booking entrypoint")
+
+    def _get(self, url, **kwargs):
+        if self.booked_transport is not None:
+            return self.booked_transport.request(self.config, "GET", url, **kwargs)
+        return requests.get(url, **kwargs)
+
+    def _post(self, url, **kwargs):
+        if self.booked_transport is not None:
+            return self.booked_transport.request(self.config, "POST", url, **kwargs)
+        return requests.post(url, **kwargs)
+
     def _check_completion_dispatch_admission(self, cancel_check: Callable[[], bool] | None) -> None:
         guard = self.before_completion_dispatch
         if guard is None:
@@ -326,6 +352,11 @@ class LlamaCppClient:
             ) from exc
 
     def backend_activity(self) -> dict[str, Any]:
+        if self.booked_transport is not None:
+            # /slots and aggregate telemetry are not an enrolled request route.
+            return {"supported": False, "state": "unsupported",
+                    "source": "named_booking_no_aggregate_telemetry",
+                    "service_availability": "unknown"}
         provider = self.config.model.provider_name.strip().lower()
         # An OpenAI-compatible /v1/chat/completions transport does not turn a
         # known llama.cpp server into an opaque provider. Its native /slots
@@ -342,7 +373,7 @@ class LlamaCppClient:
                         "source": "provider_without_activity_adapter",
                         "service_availability": "unknown"}
             metrics_url = f"{parsed.scheme}://{parsed.netloc}/metrics"
-            response = requests.get(metrics_url, timeout=(2.0, 2.0), **self._request_headers_kwargs())
+            response = self._get(metrics_url, timeout=(2.0, 2.0), **self._request_headers_kwargs())
             try:
                 response.raise_for_status()
                 return vllm_metrics_activity(response.text)
@@ -350,7 +381,7 @@ class LlamaCppClient:
                 response.close()
         else:
             slots_base = self._base
-        response = requests.get(f"{slots_base}/slots", timeout=(2.0, 2.0), **self._request_headers_kwargs())
+        response = self._get(f"{slots_base}/slots", timeout=(2.0, 2.0), **self._request_headers_kwargs())
         try:
             response.raise_for_status()
             return llama_slot_activity(response.json())
@@ -395,7 +426,7 @@ class LlamaCppClient:
         return {"headers": headers} if headers else {}
 
     def _remote_models_payload(self) -> dict[str, Any]:
-        response = requests.get(
+        response = self._get(
             f"{self._base}/models",
             timeout=(
                 self.config.model.connect_timeout_seconds,
@@ -530,7 +561,7 @@ class LlamaCppClient:
             min(self.config.model.timeout_seconds, 30),
         )
         def request_json(method: str, path: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
-            call = requests.get if method == "GET" else requests.post
+            call = self._get if method == "GET" else self._post
             kwargs: dict[str, Any] = {
                 "timeout": timeouts,
                 **self._request_headers_kwargs(),
@@ -606,7 +637,7 @@ class LlamaCppClient:
         self,
         messages: list[dict[str, str]],
     ) -> tuple[int, int | None]:
-        response = requests.post(
+        response = self._post(
             self._remote_tokenize_url(),
             json={
                 "model": self.config.model.profile_name,
@@ -641,7 +672,7 @@ class LlamaCppClient:
                 "transport": "openai_chat_completions",
                 "model": str(model.get("id", "")),
             }
-        response = requests.get(
+        response = self._get(
             f"{self._base}{self.config.model.health_endpoint}",
             timeout=(self.config.model.connect_timeout_seconds, self.config.model.timeout_seconds),
             **self._request_headers_kwargs(),
@@ -721,7 +752,7 @@ class LlamaCppClient:
                 identity["probe_error_type"] = exc.__class__.__name__
             return identity
         try:
-            response = requests.get(
+            response = self._get(
                 f"{self._base}/props",
                 timeout=(self.config.model.connect_timeout_seconds, min(self.config.model.timeout_seconds, 15)),
                 **self._request_headers_kwargs(),
@@ -761,7 +792,7 @@ class LlamaCppClient:
     def server_context_limit(self) -> int:
         if self._uses_chat_transport:
             return self.context_limit_resolution()[0]
-        response = requests.get(
+        response = self._get(
             f"{self._base}/props",
             timeout=(
                 self.config.model.connect_timeout_seconds,
@@ -802,7 +833,7 @@ class LlamaCppClient:
                     self.config.model.completion_endpoint,
                 ),
             }
-        response = requests.get(
+        response = self._get(
             f"{self._base}/props",
             timeout=(
                 self.config.model.connect_timeout_seconds,
@@ -898,6 +929,8 @@ class LlamaCppClient:
                     )
                     counted_via = "llama_cpp_native_chat_template_tokenize"
             except Exception:
+                if self.booked_transport is not None:
+                    raise
                 # Never pretend that an unavailable/altered tokenizer is exact.
                 # Keep the existing conservative capacity admission fallback.
                 pass
@@ -928,7 +961,7 @@ class LlamaCppClient:
                 **before,
             }
         before = self._prompt_protocol_identity()
-        response = requests.post(
+        response = self._post(
             f"{self._base}/apply-template",
             json={"messages": messages, **self._chat_template_options()},
             timeout=(
@@ -974,7 +1007,7 @@ class LlamaCppClient:
     def server_slot_count(self) -> int:
         if self._uses_chat_transport:
             return 1
-        response = requests.get(
+        response = self._get(
             f"{self._base}/props",
             timeout=(
                 self.config.model.connect_timeout_seconds,
@@ -998,6 +1031,9 @@ class LlamaCppClient:
         return int(total_slots)
 
     def context_limit_resolution(self) -> tuple[int, str]:
+        if self.booked_transport is not None:
+            # Read actual per-slot capacity, not the model's training context.
+            return self.booked_transport.context_limit(self.config), "booked_server_props:n_ctx"
         if self._uses_chat_transport:
             model = self._remote_model()
             discovered = self._remote_context_from_model(model)
@@ -1031,7 +1067,7 @@ class LlamaCppClient:
         Nested scopes borrow the outer owner; errors/cancellation close its pool.
         Generation, cancellation transport and backend probes are unaffected.
         """
-        if self._uses_chat_transport or getattr(self._tokenization_transport, "session", None) is not None:
+        if self.booked_transport is not None or self._uses_chat_transport or getattr(self._tokenization_transport, "session", None) is not None:
             yield
             return
         with requests.Session() as session:
@@ -1041,11 +1077,31 @@ class LlamaCppClient:
             finally:
                 del self._tokenization_transport.session
 
+    def _booked_scalar_tokens(self, text: str) -> int:
+        # The enrolled llama.cpp resident exposes the exact native tokenizer
+        # on the same authorized service, including for non-chat fragments.
+        root = self._private_llama_chat_root()
+        if self.booked_transport is None or root is None:
+            raise ModelClientError("Booked native scalar tokenizer unavailable")
+        response = self._post(root + "/tokenize",
+                              json={"content": text, "add_special": False},
+                              timeout=(self.config.model.connect_timeout_seconds,
+                                       self.config.model.timeout_seconds))
+        try:
+            response.raise_for_status()
+            return _tokenizer_response_count(
+                response.json(), count_field="n_tokens",
+                token_fields=("tokens", "token_ids"), has_content=bool(text.strip()))
+        finally:
+            response.close()
+
     def tokenize(self, text: str) -> int:
         if self._uses_chat_transport:
             recorded = self._remote_prompt_tokens.get(sha256_text(text))
             if recorded is not None:
                 return recorded
+            if self.booked_transport is not None:
+                return self._booked_scalar_tokens(text)
             raise ModelClientError(
                 "Exact tokenization is unavailable for this opaque OpenAI-compatible prompt fragment"
             )
@@ -1054,7 +1110,7 @@ class LlamaCppClient:
             # Match the previous per-request Session behavior: server cookies
             # must not silently become cross-request authentication/state.
             session.cookies.clear()
-        post = requests.post if session is None else session.post
+        post = self._post if session is None else session.post
         response = post(
             f"{self._base}{self.config.model.tokenize_endpoint}",
             json={"content": text},
@@ -1080,6 +1136,9 @@ class LlamaCppClient:
                     exact=True,
                     strategy="provider_tokenize_messages",
                 )
+            if self.booked_transport is not None:
+                return CountResult(tokens=self._booked_scalar_tokens(text),
+                                   exact=True, strategy="booked_llama_cpp_scalar")
             return ConservativeEstimator().count_text(text)
         return CountResult(
             tokens=self.tokenize(text),
@@ -1095,9 +1154,11 @@ class LlamaCppClient:
         """
         if not self._uses_chat_transport:
             return self.tokenize(text)
+        if self.booked_transport is not None:
+            return self._booked_scalar_tokens(text)
         if self.config.model.provider_name.lower() not in {"vllm", "vllm-openai", "vllm_openai"}:
             raise ModelClientError("Exact output tokenization is unavailable for this provider")
-        response = requests.post(
+        response = self._post(
             self._remote_tokenize_url(),
             json={"model": self.config.model.profile_name, "prompt": text,
                   "add_special_tokens": False},
@@ -1246,6 +1307,16 @@ class LlamaCppClient:
         if require_sse_done and not (private_loopback_only or private_broker_admitted_only):
             raise ModelClientError(
                 "Strict native SSE terminal proof valid only on scoped private loopback or broker-admitted private adapter"
+            )
+        if self.booked_transport is not None:
+            if private_loopback_only:
+                raise ModelClientError("Core Q4 booking cannot use a different local route")
+            return self._send_completion(
+                payload, timeout_seconds=timeout_seconds,
+                progress_callback=progress_callback, cancel_check=cancel_check,
+                cancel_poll_seconds=cancel_poll_seconds,
+                private_broker_admitted_only=True,
+                require_sse_done=self._uses_chat_transport,
             )
         if private_loopback_only or private_broker_admitted_only:
             # The experimental native tool adapter may be exercised only on
@@ -1411,7 +1482,11 @@ class LlamaCppClient:
         request_kwargs.update(self._request_headers_kwargs())
         url = completion_url(self.config.model.base_url, self.config.model.completion_endpoint)
         private_session: requests.Session | None = None
-        if private_loopback_only or private_broker_admitted_only:
+        if self.booked_transport is not None:
+            response = self.booked_transport.stream(
+                self.config, url, stream_payload, timeout=token_timeout_seconds,
+                cancel_check=cancel_check)
+        elif private_loopback_only or private_broker_admitted_only:
             parsed=urlparse(url)
             try:
                 target=ipaddress.ip_address(parsed.hostname or "")
@@ -1437,7 +1512,7 @@ class LlamaCppClient:
         else:
             # Providers without verified activity telemetry retain the bounded
             # transport fallback. Native inference uses observed activity instead.
-            response = requests.post(url, **request_kwargs)
+            response = self._post(url, **request_kwargs)
         cancel_observed = threading.Event()
         fail_safe_observed = threading.Event()
         hard_deadline_observed = threading.Event()
@@ -1525,7 +1600,7 @@ class LlamaCppClient:
             watcher = threading.Thread(target=watch_for_cancel, name="swaag-model-observer", daemon=True)
             watcher.start()
         try:
-            if isinstance(response, NativeCompletionResponse):
+            if self.booked_transport is not None or isinstance(response, NativeCompletionResponse):
                 response.open()
             response.raise_for_status()
         except requests.HTTPError as exc:
@@ -1797,6 +1872,10 @@ class LlamaCppClient:
         body = dict(last_body)
         body["content"] = "".join(content_parts) or _chat_content(last_body)
         body["stream"] = True
+        if self.booked_transport is not None:
+            # Nonsecret identity only. Native gateway accounting is checked
+            # independently; this is the application's actual request scope.
+            body["core_q4_booking"] = self.booked_transport.evidence()
         body["token_timeout_seconds"] = token_timeout_seconds
         body["timeout_policy"] = (
             "observed_local_activity_with_fail_safe_backstop"

@@ -127,3 +127,37 @@ are not supported with this option. Schema conformance alone is not proof
 that the model's factual answer is correct; independent acceptance of exact
 task evidence is still required. No native provider function-call or
 model-selected delegation capability is implied.
+
+### Explicit shared Q4 core entrypoint (December 1)
+
+The enrolled SWAAG-core project uses the existing Thor Qwen 27B Q4 MTP
+resident through a process-scoped shared booking. The opt-in installed
+command is `swaag-core-q4` (or `python -m swaag.core_q4`). It supports the
+bounded foreground `ask`, `chat`, `doctor` and `budget-demo` operations.
+The ordinary launcher and dedicated Voice configuration retain their
+existing behavior; do not use their legacy endpoints for new enrolled
+core project inference.
+
+The entrypoint loads its packaged core profile before any additional
+explicit config. It refuses resolved alternate endpoints, alternate model
+identities, unbooked operation, replay caching, configured credentials,
+alternate communication model routes and token-estimate fallback. Derived
+orchestrator and worker runtimes in this bounded process inherit the same
+booking. The fixed, installed Infra helper owns private request admission,
+direct HTTP transport and release. No model-server launch or restart is
+performed. The current context capacity comes from the admitted resident's
+per-slot properties, rather than a larger advertised training context or
+a silent truncation to an old configured limit.
+
+Model responses retain nonsecret booking identity evidence. Aggregate
+slot telemetry is not requested through an unsupported route, and a
+refused or uncertain streamed generation is not automatically replayed.
+A missing stream terminator is not completion. The booking lifetime is
+bounded; a long conversation can end with an unavailable grant rather than
+silently acquiring a second one or falling back to another resident.
+Use existing project coordination and resource admission before running
+an enrolled workload; the foreground entrypoint is not a permanent
+service manager, nor does it change any generic host configuration.
+Historical benchmark originals and their original model profiles remain
+immutable. Successful controller tests do not establish the resident's
+actual answer quality or independent broker accounting.
