@@ -149,6 +149,15 @@ performed. The current context capacity comes from the admitted resident's
 per-slot properties, rather than a larger advertised training context or
 a silent truncation to an old configured limit.
 
+For this booked chat route, messages with leading or trailing whitespace
+are encoded inside an explicit content-boundary envelope. Qwen's template
+otherwise trims those boundaries. The same encoded role messages go to
+the native template tokenizer and to generation; the original message
+bytes and their accounting offsets remain intact. The encoding version is
+part of prompt-protocol identity. Other content transformations still fail
+closed; neither template trimming nor an estimated token count is accepted.
+This is a core-only compatibility measure, not a Voice template change.
+
 Model responses retain nonsecret booking identity evidence. Aggregate
 slot telemetry is not requested through an unsupported route, and a
 refused or uncertain streamed generation is not automatically replayed.

@@ -544,6 +544,27 @@ class LlamaCppClient:
                 return None
         return self._base[:-3] if parsed.path == "/v1" else self._base
 
+    def _booked_chat_messages(
+        self, messages: list[dict[str, str]],
+    ) -> list[dict[str, str]]:
+        """Keep exact content inside trim-resistant boundaries on the booked Q4 route.
+
+        The Qwen GGUF chat template trims message boundaries. Protect only
+        affected messages, retain native roles and original content, and use
+        the same wire representation for tokenization and generation.
+        """
+        if self.booked_transport is None:
+            return messages
+        return [
+            {**message, "content": (
+                "<swaag-message-content>\n" + message["content"]
+                + "\n</swaag-message-content>"
+                if message["content"] != message["content"].strip()
+                else message["content"]
+            )}
+            for message in messages
+        ]
+
     def _llama_chat_template_token_count(
         self,
         messages: list[dict[str, str]],
@@ -603,6 +624,7 @@ class LlamaCppClient:
             return identity, n_ctx
 
         identity_before, capacity = props_identity()
+        messages = self._booked_chat_messages(messages)
         rendered = request_json("POST", "/apply-template", {
             "messages": messages,
             **self._chat_template_options(),
@@ -816,6 +838,8 @@ class LlamaCppClient:
         template_identity = ({"chat_template_kwargs_sha256": sha256_text(
             stable_json_dumps(self.config.model.chat_template_kwargs, indent=None))}
             if self.config.model.chat_template_kwargs else {})
+        if self.booked_transport is not None:
+            template_identity["booked_message_encoding"] = "lossless_boundary_envelope_v1"
         if self._uses_chat_transport:
             model = self._remote_model()
             stable_model = stable_openai_model_metadata(model)
@@ -1252,7 +1276,9 @@ class LlamaCppClient:
         if uses_chat_completions_transport(self.config.model.base_url, self.config.model.completion_endpoint):
             request = {
                 "model": self.config.model.profile_name,
-                "messages": messages or [{"role": "user", "content": prompt}],
+                "messages": self._booked_chat_messages(
+                    messages or [{"role": "user", "content": prompt}]
+                ),
                 "max_tokens": max_tokens,
                 "temperature": effective_temperature,
                 "top_p": self.config.model.top_p,

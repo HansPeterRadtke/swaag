@@ -13,6 +13,7 @@ from swaag.config import load_config
 from swaag.core_q4 import ALIAS, BASE, PROJECT, RESOURCE, CoreQ4Transport, current_transport
 from swaag.model import (
     LlamaCppClient,
+    ContractSpec,
     ModelBackendSlotAdmissionError,
     ModelClientError,
     ModelInferenceEffectUncertainError,
@@ -60,6 +61,8 @@ class FakeBooking:
         self.done = True
         self.capacity = 16384
         self.alias = ALIAS
+        self.trim_messages = False
+        self.rewrite_messages = False
 
     def __enter__(self):
         self.entered += 1
@@ -86,7 +89,11 @@ class FakeBooking:
                 raw = json.dumps({"data": [{"id": ALIAS, "context_length": 262144}]}).encode()
             elif path == "/apply-template":
                 messages = json.loads(body)["messages"]
-                raw = json.dumps({"prompt": "\n".join(x["content"] for x in messages)}).encode()
+                content = [x["content"].strip() if self.trim_messages else x["content"]
+                           for x in messages]
+                if self.rewrite_messages:
+                    content = [x.replace("prior action", "rewritten action") for x in content]
+                raw = json.dumps({"prompt": "\n".join(content)}).encode()
             elif path == "/tokenize":
                 raw = b'{"tokens":[1,2,3]}'
             elif path == "/v1/chat/completions":
@@ -229,3 +236,48 @@ def test_native_scalar_and_full_chat_counts_use_same_booked_tokenizer(make_confi
         with pytest.raises(ModelClientError):
             c.count_text("unavailable exact count")
         assert not any(path == "/v1/chat/completions" for _, path, _ in t.booking.calls)
+
+def test_booked_boundary_encoding_preserves_roles_and_exact_content(make_config):
+    cfg = profile(make_config)
+    messages = [
+        {"role": "system", "content": "unchanged"},
+        {"role": "user", "content": "request\n"},
+        {"role": "assistant", "content": "  prior action\n\n"},
+        {"role": "user", "content": "quoted tool evidence\n"},
+    ]
+    original = copy.deepcopy(messages)
+    contract = ContractSpec(name="probe", mode="json_schema", json_schema={
+        "type": "object", "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"], "additionalProperties": False,
+    })
+    with CoreQ4Transport(factory=FakeBooking) as t:
+        t.booking.trim_messages = True
+        c = LlamaCppClient(cfg)
+        rendered = c.render_chat_prompt(messages)
+        assert rendered["booked_message_encoding"] == "lossless_boundary_envelope_v1"
+        assert rendered["input_token_count"] == "3"
+        assert rendered["prompt_serialization_exact"] == "false"
+        offsets = json.loads(rendered["message_content_offsets"])
+        for message, offset in zip(messages, offsets, strict=True):
+            assert rendered["prompt"][offset["start"]:offset["end"]] == message["content"]
+        wire = next(data["messages"] for _, path, data in t.booking.calls if path == "/apply-template")
+        assert [x["role"] for x in wire] == [x["role"] for x in messages]
+        assert wire[0] == messages[0]
+        for encoded, source in zip(wire[1:], messages[1:], strict=True):
+            assert encoded["content"] == "<swaag-message-content>\n" + source["content"] + "\n</swaag-message-content>"
+        request = c.build_completion_request(rendered["prompt"], max_tokens=32,
+                                             contract=contract, messages=messages)
+        assert request["messages"] == wire
+        c.send_completion(request)
+        actual = next(data["messages"] for _, path, data in t.booking.calls if path == "/v1/chat/completions")
+        assert actual == wire
+        assert messages == original
+        t.booking.rewrite_messages = True
+        with pytest.raises(ModelClientError, match="did not preserve"):
+            c.render_chat_prompt(messages)
+        assert len([1 for _, path, _ in t.booking.calls if path == "/v1/chat/completions"]) == 1
+
+def test_unbooked_boundary_encoding_does_not_change_messages(make_config):
+    c = LlamaCppClient(make_config())
+    original = [{"role": "assistant", "content": "  historical content\n"}]
+    assert c._booked_chat_messages(original) == original
