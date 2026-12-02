@@ -1093,9 +1093,28 @@ class HistoryStore:
         *,
         end_sequence: int | None = None,
         event_types: Iterable[str] = (),
+        receipt_control_id: str | None = None,
     ) -> Iterator[HistoryEvent]:
-        """Read newest events first without imposing an arbitrary history window."""
+        """Read newest events first without imposing an arbitrary history window.
+
+        An optional exact receipt ID filters canonical control linkage fields
+        before loading payloads, including large unrelated failed responses.
+        The archived/JSONL reader uses the identical membership rule.
+        """
         selected_types = tuple(dict.fromkeys(str(item) for item in event_types))
+        if receipt_control_id is not None and (
+            not isinstance(receipt_control_id, str) or not receipt_control_id
+        ):
+            raise ValueError("receipt_control_id must be a nonempty string")
+
+        def matches(event: HistoryEvent) -> bool:
+            if selected_types and event.event_type not in selected_types:
+                return False
+            if receipt_control_id is None:
+                return True
+            ids = event.payload.get("terminal_control_ids")
+            return (event.payload.get("control_id") == receipt_control_id
+                    or isinstance(ids, list) and receipt_control_id in ids)
         if not self.history_path(session_id).exists():
             archived = HistoryArchiveStore(self.root).resolve(session_id)
             if archived is not None:
@@ -1104,7 +1123,7 @@ class HistoryStore:
                     end_sequence=end_sequence,
                 )
                 for event in reversed(events):
-                    if not selected_types or event.event_type in selected_types:
+                    if matches(event):
                         yield event
                 return
         self._ensure_session_indexed(session_id)
@@ -1116,7 +1135,7 @@ class HistoryStore:
                 )
             )
             for event in reversed(events):
-                if not selected_types or event.event_type in selected_types:
+                if matches(event):
                     yield event
             return
 
@@ -1132,6 +1151,14 @@ class HistoryStore:
             placeholders = ",".join("?" for _ in selected_types)
             sql += f" AND event_type IN ({placeholders})"
             params.extend(selected_types)
+        if receipt_control_id is not None:
+            sql += (
+                " AND (json_extract(payload_json, '$.control_id')=?"
+                " OR (json_type(payload_json, '$.terminal_control_ids')='array'"
+                " AND EXISTS (SELECT 1 FROM json_each(payload_json, '$.terminal_control_ids')"
+                " WHERE type='text' AND value=?)))"
+            )
+            params.extend((receipt_control_id, receipt_control_id))
         sql += " ORDER BY sequence DESC"
         with self._sqlite_connect() as connection:
             for row in connection.execute(sql, params):

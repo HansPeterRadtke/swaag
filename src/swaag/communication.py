@@ -2518,13 +2518,15 @@ class CommunicationService:
     def _reject_recorded_booked_failure(history, session_id: str, control_id: str) -> None:
         """Fence the exact failed receipt, including an unconsumed preflight.
 
-        Only terminal lifecycle rows are read; no model, tool or user action
-        is repeated. A pending failed receipt stays visible rather than being
-        silently discarded or relabeled as an accepted model decision.
+        Read only the exact receipt's linked failure evidence. Its authority
+        survives a runtime/profile change; the current model cannot erase
+        an earlier rejection. A pending failed receipt stays visible rather
+        than being silently discarded or relabeled as an accepted decision.
         """
         for event in history.iter_history_reverse(
             session_id, event_types=("turn_finished", "model_call_failed",
-                                     "orchestrator_interaction_unavailable")
+                                     "orchestrator_interaction_unavailable"),
+            receipt_control_id=control_id,
         ):
             payload = event.payload
             terminal = (event.event_type == "turn_finished"
@@ -2535,8 +2537,9 @@ class CommunicationService:
                                  and payload.get("automatic_retry_suppressed") is True)
             fast_failure = (event.event_type == "orchestrator_interaction_unavailable"
                             and payload.get("booked_failure_no_replay") is True)
-            if ((terminal or rejected_response)
-                    and control_id in payload.get("terminal_control_ids", [])
+            linked_controls = payload.get("terminal_control_ids")
+            if (((terminal or rejected_response) and isinstance(linked_controls, list)
+                    and control_id in linked_controls)
                     or fast_failure and payload.get("control_id") == control_id):
                 raise RuntimeError("The original receipt has a recorded Q4 failure; automatic replay refused.")
 
@@ -2545,9 +2548,8 @@ class CommunicationService:
         with session_execution_lock(runtime.history, str(receipt["session_id"])):
             while True:
                 state = self._orchestrator_state()
-                if runtime.config.model.core_q4_required:
-                    self._reject_recorded_booked_failure(
-                        runtime.history, state.session_id, str(receipt["control_id"]))
+                self._reject_recorded_booked_failure(
+                    runtime.history, state.session_id, str(receipt["control_id"]))
                 pending = [item for item in runtime.history.list_pending_control_messages(state.session_id)
                            if item.get("source") == "orchestrator_user"]
                 if not any(item["control_id"] == receipt["control_id"] for item in pending):
@@ -2596,7 +2598,7 @@ class CommunicationService:
                     )
                 # File-lock acquisition is not FIFO. Drain durable receipt order,
                 # including requests left pending after a failed connection/run.
-                if runtime.config.model.core_q4_required:
+                if pending[0]["control_id"] != receipt["control_id"]:
                     self._reject_recorded_booked_failure(
                         runtime.history, state.session_id, str(pending[0]["control_id"]))
                 result = self._orchestrator_message_locked(pending[0])

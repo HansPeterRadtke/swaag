@@ -187,6 +187,9 @@ that every backend reports usage under the same counting convention.
 The rejection is neither a pre-send denial nor an uncertain delivery.
 The exact failed worker or orchestrator receipt must not regenerate it,
 including fast-stage fallback or interruption before the terminal record.
+The durable orchestrator failure fence remains active after a model-profile
+change, including an unconsumed receipt. Look up exact receipt-linked
+failure rows rather than loading unrelated model responses.
 
 If metadata preparation fails after a turn has started, the journal
 records a failed terminal outcome with actual committed tool-result
