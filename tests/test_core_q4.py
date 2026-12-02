@@ -727,7 +727,7 @@ def test_booked_invalid_context_metadata_is_durable_and_fences_receipt(make_conf
 
 
 @pytest.mark.parametrize("fast_stage", [False, True])
-def test_booked_usage_rejection_fences_exact_orchestrator_receipt(make_config, fast_stage):
+def test_booked_usage_rejection_fences_exact_orchestrator_receipt(make_config, fast_stage, tmp_path):
     """Neither fast fallback nor reconnect may regenerate a rejected response."""
     from swaag.communication import CommunicationService
     from swaag.model import ModelQ4UsageError
@@ -785,11 +785,28 @@ def test_booked_usage_rejection_fences_exact_orchestrator_receipt(make_config, f
             assert t.booking.calls==before
             # A crash can leave only the durable model failure, before the
             # terminal-turn or fast-stage exception handler has run.
-            class BeforeTerminalHistory:
-                def iter_history_reverse(self, *args, **kwargs):
-                    yield failure[0]
+            # Reopen the exact original canonical prefix in an independent
+            # private fixture store, with the original event identities and
+            # hashes preserved. Do not stub the authority lookup itself.
+            from swaag.history import HistoryStore
+            from dataclasses import asdict
+            from swaag.utils import stable_json_dumps
+            interrupted = HistoryStore(tmp_path / "before-terminal-history")
+            sid = receipt["session_id"]
+            prefix = [event for event in rows if event.sequence <= failure[0].sequence]
+            assert prefix[-1] == failure[0]
+            assert not any(event.event_type in ("turn_finished", "orchestrator_interaction_unavailable")
+                           for event in prefix)
+            path = interrupted.history_path(sid)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(stable_json_dumps(asdict(event)) + "\n"
+                                    for event in prefix), encoding="utf-8")
+            original_prefix = path.read_bytes()
+            assert interrupted.read_history(sid) == prefix
             with pytest.raises(RuntimeError,match="automatic replay refused"):
-                service._reject_recorded_model_failure(BeforeTerminalHistory(), receipt["session_id"],"usage_refusal")
-            service._reject_recorded_model_failure(BeforeTerminalHistory(), receipt["session_id"],"another_receipt")
+                service._reject_recorded_model_failure(interrupted, sid, "usage_refusal")
+            service._reject_recorded_model_failure(interrupted, sid, "another_receipt")
+            assert path.read_bytes() == original_prefix
+            assert t.booking.calls == before
         finally:
             service.close()

@@ -207,9 +207,21 @@ matching durable call-and-attempt resolution. A response for another
 attempt or a completed local scheduler slot cannot discharge it. An
 explicit pre-send result or the existing exact coordinated preemption
 resolution can close its own attempt; missing legacy evidence is not
-guessed safe. The indexed recovery scan reads lifecycle metadata rather
-than full request/response bodies. An independent newly authorized
-session is not a replay of the failed original.
+guessed safe. Recovery authority comes from the original hash-linked journal, not
+its derived SQL search index. A compact process-local lifecycle view is
+built from the verified original, advanced only after a matching source
+append, and invalidated by an external file change. Archived histories
+are verified against their complete chain and recorded event count.
+Workers and direct session entry use the same recovery decision.
+The original receipt cannot be regenerated merely by opening another
+entrypoint or by missing or changed index data. Completed receipt replay
+verifies the selected index rows against the canonical event identities
+and payload hashes before returning an answer. Archives use the exact
+canonical source and require full readback before removal of active
+history; an archived session identifier cannot silently create a new
+active history. An independently authorized new session remains possible.
+These checks do not certify every non-recovery query against a damaged
+derived index.
 
 If metadata preparation fails after a turn has started, the journal
 records a failed terminal outcome with actual committed tool-result

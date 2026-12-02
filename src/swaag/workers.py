@@ -21,7 +21,7 @@ from swaag.capacity import positive_capacity, require_capacity
 from swaag.delegated_tools import DelegatedToolInputRequired
 from swaag.preemption import ModelCallStateChanged, RunCancellationRequested
 from swaag.runtime import AgentRuntime
-from swaag.history import model_failure_requires_reconciliation
+from swaag.history import recorded_model_replay_failure
 from swaag.scheduler import WakeupStore
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.structured_output import (
@@ -728,35 +728,9 @@ class WorkerManager:
         remains non-replayable even if a later caller retries another action.
         This is independent of an expiring broker lease or worker status.
         """
-        outstanding: set[str] = set()
-        uncertain: set[str] = set()
-        missing_id = False
-        for event in self.runtime.history.iter_history(session_id):
-            if event.event_type not in {
-                "model_request_sent", "model_response_received", "model_call_failed"
-            }:
-                continue
-            payload = event.payload
-            call_id = payload.get("call_id")
-            if not isinstance(call_id, str) or not call_id:
-                missing_id = True
-                continue
-            if event.event_type == "model_request_sent":
-                outstanding.add(call_id)
-            elif event.event_type == "model_response_received":
-                outstanding.discard(call_id)
-            elif event.event_type == "model_call_failed":
-                definitive_pre_send = (
-                    payload.get("model_http_request_sent") is False
-                    and payload.get("provider_effect_uncertain") is not True
-                    and payload.get("automatic_retry_suppressed") is not True
-                )
-                if definitive_pre_send:
-                    outstanding.discard(call_id)
-                elif model_failure_requires_reconciliation(payload):
-                    uncertain.add(call_id)
-        if (outstanding or uncertain or missing_id
-                or self.runtime.history.has_unresolved_model_request(session_id)):
+        history = self.runtime.history
+        if (recorded_model_replay_failure(history, session_id) is not None
+                or history.has_unresolved_model_request(session_id)):
             raise ValueError(
                 "Worker has an unverified or uncertain original model request; "
                 "no automatic retry or resume is permitted without independent "

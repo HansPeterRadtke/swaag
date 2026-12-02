@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from contextlib import AbstractContextManager
+from collections import OrderedDict
 
 import json
 import os
 import re
 import sqlite3
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Iterable, Iterator
@@ -64,25 +65,83 @@ def model_failure_requires_reconciliation(payload: dict[str, Any]) -> bool:
     )
 
 
-def recorded_model_replay_failure(history, session_id: str, *,
-                                  control_id: str | None = None) -> HistoryEvent | None:
-    """Find durable no-replay evidence, not a current model availability guess.
+# Retain a compact, explicitly projected view of the canonical events. A
+# projected row is not a HistoryEvent and must never be hashed or exported
+# as though it were the original. The source hash identifies that original.
+_RECOVERY_EVENT_TYPES = frozenset({
+    "model_request_sent", "model_response_received", "model_call_failed",
+    "retry", "model_call_preempted", "model_call_replayed",
+    "model_call_replay_invalidated", "orchestrator_interaction_unavailable",
+    "turn_started", "turn_finished", "turn_cancelled", "control_message_processed",
+})
+_RECOVERY_KEYS = (
+    "call_id", "attempt", "dispatch_attempt", "preemption_id", "request_sha256",
+    "operation", "model_http_request_sent", "provider_effect_uncertain",
+    "automatic_retry_suppressed", "receipt_no_replay", "terminal_control_ids",
+    "control_id", "termination_reason", "booked_failure_no_replay",
+)
 
-    Exact receipt lookup is scoped to its original linkage. Automatic session
-    continuation is conservative across its own recorded failures; a distinct
-    explicitly authorized new session remains possible. An unlinked legacy
-    pre-send failure is not reclassified as a sent inference.
+
+@dataclass(frozen=True, slots=True)
+class RecoveryEventRef:
+    """Identity of one verified source event, not a reconstructed event."""
+    sequence: int
+    hash: str
+    event_type: str
+
+
+@dataclass(frozen=True, slots=True)
+class _RecoveryRow:
+    ref: RecoveryEventRef
+    fields: tuple[tuple[str, Any], ...]
+
+    def payload(self) -> dict[str, Any]:
+        return dict(self.fields)
+
+
+def _project_recovery_event(event: HistoryEvent) -> _RecoveryRow | None:
+    if event.event_type not in _RECOVERY_EVENT_TYPES:
+        return None
+    fields = []
+    for key in _RECOVERY_KEYS:
+        value = event.payload.get(key)
+        # Keep only necessary primitive values, not model input/output,
+        # arbitrary malformed objects or mutable references to an event.
+        if key == "terminal_control_ids":
+            value = (tuple(item for item in value if isinstance(item, str) and item)
+                     if isinstance(value, list) else None)
+        elif type(value) not in (str, int, bool, type(None)):
+            value = None
+        fields.append((key, value))
+    return _RecoveryRow(
+        RecoveryEventRef(event.sequence, event.hash, event.event_type), tuple(fields)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _RecoverySnapshot:
+    stamp: tuple[int, int, int, int, int]
+    sequence: int
+    tail_hash: str | None
+    rows: tuple[_RecoveryRow, ...]
+
+
+def recorded_model_replay_failure(history, session_id: str, *,
+                                  control_id: str | None = None) -> RecoveryEventRef | None:
+    """Find canonical no-replay evidence and return its exact source identity.
+
+    Receipt linkage is scoped to the original. The derived SQLite search
+    index is not authority for the absence of a failure. No model payload
+    is loaded from that index or retained in the recovery projection.
     """
-    for event in history.iter_history_reverse(
-        session_id, event_types=("turn_finished", "model_call_failed",
-                                 "orchestrator_interaction_unavailable"),
-        receipt_control_id=control_id,
-    ):
-        payload = event.payload
+    for row in reversed(history._canonical_recovery_rows(session_id)):
+        event = row.ref
+        if event.event_type not in {"model_call_failed", "turn_finished",
+                                    "orchestrator_interaction_unavailable"}:
+            continue
+        payload = row.payload()
         ids = payload.get("terminal_control_ids")
-        linked = isinstance(ids, list) and any(
-            isinstance(value, str) and value for value in ids
-        )
+        linked = bool(ids)
         exact = linked and control_id in ids if control_id is not None else linked
         direct = payload.get("control_id")
         if control_id is not None and not (exact or direct == control_id):
@@ -285,6 +344,29 @@ def _bounded_search_preview(
 
 class _VerifiedJsonlStats(dict[str, tuple[int, tuple[int, int, int, int, int]]]):
     """Verified file observations shared only by live stores in one process."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.recovery: OrderedDict[str, _RecoverySnapshot] = OrderedDict()
+        self.recovery_lock = Lock()
+
+    def recovery_get(self, session_id: str) -> _RecoverySnapshot | None:
+        with self.recovery_lock:
+            result = self.recovery.get(session_id)
+            if result is not None:
+                self.recovery.move_to_end(session_id)
+            return result
+
+    def recovery_put(self, session_id: str, value: _RecoverySnapshot | None) -> None:
+        with self.recovery_lock:
+            if value is None:
+                self.recovery.pop(session_id, None)
+                return
+            self.recovery[session_id] = value
+            self.recovery.move_to_end(session_id)
+            # Bound only the in-memory cache, never source history coverage.
+            while len(self.recovery) > 64:
+                self.recovery.popitem(last=False)
 
 
 _VERIFIED_JSONL_POOLS: WeakValueDictionary[tuple[int, Path], _VerifiedJsonlStats] = WeakValueDictionary()
@@ -588,6 +670,10 @@ class HistoryStore:
     def create_or_load(self, *, config_fingerprint: str, model_base_url: str, session_id: str | None = None) -> SessionState:
         if session_id and self.history_path(session_id).exists():
             return self.rebuild_from_history(session_id, write_projections=False)
+        if session_id:
+            archived = HistoryArchiveStore(self.root).resolve(session_id)
+            if archived is not None and archived.session_id == session_id:
+                raise ValueError("Archived session is immutable; use a distinct new session")
         return self.create(config_fingerprint=config_fingerprint, model_base_url=model_base_url, session_id=session_id)
 
     def create_or_load_user_session(
@@ -1223,32 +1309,93 @@ class HistoryStore:
                     hash=str(row["event_hash"]),
                 )
 
+    def _canonical_recovery_rows(self, session_id: str) -> tuple[_RecoveryRow, ...]:
+        """Read a complete verified canonical source snapshot, never SQL index facts.
+
+        Reuse the compact projection only while the original file stamp is
+        identical. A locally validated append advances it below. An external
+        writer or edit invalidates it. A changed source during observation is
+        an unverified recovery decision, not permission to proceed.
+        """
+        path = self.history_path(session_id)
+        archived_count = None
+        if path.exists():
+            stamp = self._jsonl_file_stamp(path)
+            cached = self._verified_jsonl_stats.recovery_get(session_id)
+            if cached is not None and cached.stamp == stamp:
+                return cached.rows
+            events = self._iter_history_jsonl(session_id)
+        else:
+            archive = HistoryArchiveStore(self.root)
+            entry = archive.resolve(session_id)
+            if entry is None or entry.session_id != session_id:
+                raise FileNotFoundError(f"Unknown canonical session: {session_id}")
+            path = Path(entry.shard_path)
+            stamp = self._jsonl_file_stamp(path)
+            events = archive.read_events(session_id)
+            archived_count = entry.event_count
+
+        rows = []
+        sequence = 0
+        tail = None
+        seen_ids = set()
+        for event in events:
+            if (event.session_id != session_id or event.sequence != sequence + 1
+                    or event.id in seen_ids):
+                raise HistoryCorruptionError("Canonical recovery source is mixed, missing or reordered")
+            # The active JSONL reader has already verified the full chain.
+            # Immutable archive reads must also verify it, not just SQL order.
+            if archived_count is not None:
+                try:
+                    verify_event_integrity(event, tail)
+                except EventSchemaError as exc:
+                    raise HistoryCorruptionError("Archived recovery source integrity failed") from exc
+            sequence = event.sequence
+            tail = event.hash
+            seen_ids.add(event.id)
+            row = _project_recovery_event(event)
+            if row is not None:
+                rows.append(row)
+        if not sequence or (archived_count is not None and sequence != archived_count):
+            raise HistoryCorruptionError("Canonical recovery source is incomplete")
+        if archived_count is None and self._sqlite_complete_through(session_id) > sequence:
+            raise HistoryCorruptionError("Canonical recovery source is shorter than its committed cursor")
+        if self._jsonl_file_stamp(path) != stamp:
+            raise HistoryCorruptionError("Canonical recovery source changed during observation")
+        result = _RecoverySnapshot(stamp, sequence, tail, tuple(rows))
+        if archived_count is None:
+            self._verified_jsonl_stats.recovery_put(session_id, result)
+        return result.rows
+
+    def iter_verified_receipt_events_reverse(self, session_id: str) -> Iterator[HistoryEvent]:
+        """Retrieve exact receipt lifecycle events, with canonical identity checks.
+
+        The index still makes selected full payload retrieval efficient.
+        However, omission, substitution or alteration of a lifecycle event
+        must never make an already finished receipt look resumable.
+        """
+        types = ("turn_started", "turn_finished", "turn_cancelled",
+                 "control_message_processed")
+        expected = [row.ref for row in self._canonical_recovery_rows(session_id)
+                    if row.ref.event_type in types]
+        actual = self.iter_history_reverse(session_id, event_types=types)
+        for ref in reversed(expected):
+            event = next(actual, None)
+            if (event is None or event.sequence != ref.sequence
+                    or event.hash != ref.hash or event.event_type != ref.event_type
+                    or event.session_id != session_id):
+                raise HistoryCorruptionError("Receipt index differs from canonical recovery evidence")
+            try:
+                verify_event_integrity(event, event.prev_hash)
+            except EventSchemaError as exc:
+                raise HistoryCorruptionError("Receipt index payload integrity failed") from exc
+            yield event
+        if next(actual, None) is not None:
+            raise HistoryCorruptionError("Receipt index contains noncanonical recovery evidence")
+
     def _model_recovery_metadata(self, session_id: str) -> Iterator[tuple[str, dict[str, Any]]]:
-        """Project only lifecycle metadata, not model prompts or response bodies."""
-        types = ("model_request_sent", "model_response_received", "model_call_failed",
-                 "retry", "model_call_preempted", "model_call_replayed",
-                 "model_call_replay_invalidated")
-        keys = ("call_id", "attempt", "dispatch_attempt", "preemption_id", "request_sha256", "operation",
-                "model_http_request_sent", "provider_effect_uncertain",
-                "automatic_retry_suppressed")
-        if self.history_path(session_id).exists():
-            self._ensure_session_indexed(session_id)
-            if self._sqlite_complete_through(session_id) > 0:
-                fields = ", ".join(f"'{key}', payload_json -> '$.{key}'" for key in keys)
-                placeholders = ",".join("?" for _ in types)
-                sql = (
-                    f"SELECT event_type, json_object({fields}) AS recovery_payload "
-                    "FROM events WHERE session_id=? "
-                    f"AND event_type IN ({placeholders}) ORDER BY sequence"
-                )
-                with self._sqlite_connect() as connection:
-                    for row in connection.execute(sql, (session_id, *types)):
-                        yield str(row["event_type"]), json.loads(row["recovery_payload"])
-                return
-        # The canonical archived/JSONL reader remains the fallback.
-        for event in self.iter_history(session_id):
-            if event.event_type in types:
-                yield event.event_type, {key: event.payload.get(key) for key in keys}
+        for row in self._canonical_recovery_rows(session_id):
+            yield row.ref.event_type, row.payload()
 
     def has_unresolved_model_request(self, session_id: str) -> bool:
         """An original dispatch must have an exact, durable resolution.
@@ -1272,6 +1419,9 @@ class HistoryStore:
             valid = (isinstance(call_id, str) and bool(call_id)
                      and type(attempt) is int and attempt > 0)
             key = (call_id, attempt) if valid else None
+            if kind in {"model_response_received", "model_call_failed"} and key is None:
+                # Legacy identity-free results cannot establish an exact resolution.
+                return True
             if kind == "model_request_sent":
                 if key is None or key in seen:
                     return True
@@ -1654,6 +1804,8 @@ class HistoryStore:
         self._ensure_session_indexed(state.session_id)
         history_file = self.history_path(state.session_id)
         verified_before = self._verified_jsonl_stats.get(state.session_id)
+        recovery_before = self._verified_jsonl_stats.recovery_get(state.session_id)
+        source_before = self._jsonl_file_stamp(history_file) if history_file.exists() else None
         with self._sqlite_connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
@@ -1691,6 +1843,21 @@ class HistoryStore:
             self._verified_jsonl_stats[state.session_id] = (event.sequence, now_stamp)
         else:
             self._verified_jsonl_stats.pop(state.session_id, None)
+        # Do not let a stale derived state certify a new recovery snapshot:
+        # only an exact append to the already verified canonical tail qualifies.
+        if recovery_before is not None:
+            if (source_before == recovery_before.stamp
+                    and event.sequence == recovery_before.sequence + 1
+                    and event.prev_hash == recovery_before.tail_hash
+                    and now_stamp[:2] == recovery_before.stamp[:2]
+                    and now_stamp[2] == recovery_before.stamp[2] + len(encoded.encode("utf-8"))):
+                row = _project_recovery_event(event)
+                rows = recovery_before.rows if row is None else recovery_before.rows + (row,)
+                self._verified_jsonl_stats.recovery_put(
+                    state.session_id, _RecoverySnapshot(now_stamp, event.sequence, event.hash, rows)
+                )
+            else:
+                self._verified_jsonl_stats.recovery_put(state.session_id, None)
         self._apply_event(state, event)
         if self.write_projections:
             self._write_projections(state)
@@ -1786,18 +1953,43 @@ class HistoryStore:
             raise FileNotFoundError(f"Unknown session: {session_ref}")
         if self.read_active_run(session_id) is not None:
             raise RuntimeError(f"Cannot archive active session: {session_id}")
+        archive = HistoryArchiveStore(self.root)
+        path = self.history_path(session_id)
+        # An archive is a replacement source, not a copy of the derived
+        # search index. Never remove canonical bytes on the strength of an
+        # index cursor or an unverified archive write.
+        self._canonical_recovery_rows(session_id)
+        if not path.exists():
+            existing = archive.resolve(session_id)
+            if existing is None or existing.session_id != session_id:
+                raise HistoryCorruptionError("Canonical archive identity is unverified")
+            return {**asdict(existing), "artifact_count": 0}
+        stamp = self._jsonl_file_stamp(path)
         entry_info = self._session_entry(session_id)
-        events = list(self.iter_history(session_id))
-        entry = HistoryArchiveStore(self.root).archive_events(
+        events = list(self._iter_history_jsonl(session_id))
+        if (not events or any(event.session_id != session_id or event.sequence != i
+                              for i, event in enumerate(events, 1))
+                or self._sqlite_complete_through(session_id) > len(events)
+                or self._jsonl_file_stamp(path) != stamp):
+            raise HistoryCorruptionError("Canonical source changed or is incomplete before archiving")
+        entry = archive.archive_events(
             session_id,
             str(entry_info.get("session_name") or session_id),
             events,
         )
+        if archive.read_events(session_id) != events:
+            raise HistoryCorruptionError("Archive readback differs from canonical history")
         artifact_count = 0
         if remove_active:
+            if (self._jsonl_file_stamp(path) != stamp
+                    or self.read_active_run(session_id) is not None):
+                raise HistoryCorruptionError("Canonical source changed or became active during archiving")
             from swaag.environment.artifacts import TextArtifactStore
 
             artifact_count = TextArtifactStore(self.root, session_id).archive()
+            if (self._jsonl_file_stamp(path) != stamp
+                    or self.read_active_run(session_id) is not None):
+                raise HistoryCorruptionError("Canonical source changed before active archive removal")
             with self._sqlite_connect() as connection:
                 connection.execute("DELETE FROM events_fts WHERE session_id=?", (session_id,))
                 connection.execute("DELETE FROM events WHERE session_id=?", (session_id,))
@@ -1806,6 +1998,8 @@ class HistoryStore:
             if session_dir.exists():
                 import shutil
                 shutil.rmtree(session_dir)
+            self._verified_jsonl_stats.pop(session_id, None)
+            self._verified_jsonl_stats.recovery_put(session_id, None)
         return {**asdict(entry), "artifact_count": artifact_count}
 
     def list_archived_sessions(self) -> list[dict[str, Any]]:

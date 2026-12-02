@@ -2500,11 +2500,7 @@ class CommunicationService:
         """
         recorded = []
         found = False
-        for event in history.iter_history_reverse(
-            session_id,
-            event_types=("turn_started", "turn_finished", "turn_cancelled",
-                         "control_message_processed"),
-        ):
+        for event in history.iter_verified_receipt_events_reverse(session_id):
             recorded.append(event)
             if (event.event_type == "control_message_processed"
                     and event.payload.get("control_id") == control_id):
@@ -2576,7 +2572,7 @@ class CommunicationService:
                     # We own the cross-process session lock. Continue the exact
                     # interrupted objective with its committed evidence, without
                     # adding user authority or reissuing the selected tool batch.
-                    runtime._require_recorded_model_recovery_safe(state)
+                    runtime._require_recorded_model_recovery_safe(state.session_id)
                     return self._orchestrator_message_locked(
                         receipt, resume_request=str(turn.payload["user_text"]),
                         resumed_control_ids=tuple(sorted(controls)),

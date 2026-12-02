@@ -613,16 +613,26 @@ class AgentRuntime:
         session_id: str | None = None,
         allow_silent_completion: bool = False,
     ) -> TurnResult:
-        state = self.create_or_load_session(session_id)
+        if session_id is not None:
+            # Loading an existing session may initialize environment state or
+            # deliver due controls. Fence the original before either mutation.
+            with session_execution_lock(self.history, session_id):
+                if self.history.history_path(session_id).exists():
+                    self._require_recorded_model_recovery_safe(session_id)
+                state = self.create_or_load_session(session_id)
+                return self.run_turn_in_session(
+                    state, user_text, allow_silent_completion=allow_silent_completion,
+                )
+        state = self.create_or_load_session()
         return self.run_turn_in_session(
             state,
             user_text,
             allow_silent_completion=allow_silent_completion,
         )
 
-    def _require_recorded_model_recovery_safe(self, state: SessionState) -> None:
-        if (recorded_model_replay_failure(self.history, state.session_id) is not None
-                or self.history.has_unresolved_model_request(state.session_id)):
+    def _require_recorded_model_recovery_safe(self, session_id: str) -> None:
+        if (recorded_model_replay_failure(self.history, session_id) is not None
+                or self.history.has_unresolved_model_request(session_id)):
             raise ValueError(
                 "Session has an unverified, rejected or uncertain original model request; "
                 "no automatic replay or continuation without independent reconciliation"
@@ -659,8 +669,9 @@ class AgentRuntime:
         # as attachment ingestion. Refresh from append-only history before opening
         # a new run so stale in-memory sequence counters cannot reject the next
         # legitimate event.
+        self._require_recorded_model_recovery_safe(state.session_id)
         self._refresh_state_from_history(state)
-        self._require_pending_receipts_replay_safe(state, user_control_id)
+        self._require_pending_receipts_replay_safe(state, user_control_id, check_unresolved=False)
         run_id = f"{state.session_id}:{new_id('run')}"
         self.history.set_active_run(state.session_id, run_id=run_id, user_text=user_text)
         self._heartbeat(
@@ -733,7 +744,7 @@ class AgentRuntime:
         objective = original_request
         if not objective.strip():
             raise ValueError("original_request must not be empty")
-        self._require_recorded_model_recovery_safe(state)
+        self._require_recorded_model_recovery_safe(state.session_id)
         self._require_pending_receipts_replay_safe(state, check_unresolved=False)
         run_id = f"{state.session_id}:{new_id('run')}"
         self.history.set_active_run(state.session_id, run_id=run_id, user_text=objective)
@@ -805,7 +816,7 @@ class AgentRuntime:
         original_request = next((message.content for message in reversed(state.messages) if message.role == "user" and message.content.strip()), "")
         if not original_request:
             return None
-        self._require_recorded_model_recovery_safe(state)
+        self._require_recorded_model_recovery_safe(state.session_id)
         self._require_pending_receipts_replay_safe(state, check_unresolved=False)
         run_id = f"{state.session_id}:{new_id('run')}"
         self.history.set_active_run(state.session_id, run_id=run_id, user_text=original_request)
