@@ -1,0 +1,184 @@
+"""Offline restore admission for the two deletion-aware derived stores.
+
+This is deliberately not a complete history deletion coordinator. The
+manifest contains only identities and terminal outcomes, never message text,
+content hashes or embeddings. A trusted current copy must be retained
+independently of the snapshot being considered for restoration. The caller
+must quiesce writers and coordinate all other source/derivative stores.
+"""
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+import re
+from typing import Any, Iterator
+
+from swaag.embedding_index import _EMBEDDING_INDEX_MIGRATIONS
+from swaag.orchestrator_operations import _OPERATION_MIGRATIONS, _TERMINAL_STATUSES
+from swaag.utils import validate_storage_identifier
+
+
+class PrivacyRestoreError(RuntimeError):
+    """The candidate does not prove preservation of the known deletion fence."""
+
+
+@dataclass(frozen=True, order=True, slots=True)
+class ExcludedHistorySequence:
+    session_id: str
+    sequence: int
+
+    def __post_init__(self):
+        validate_storage_identifier(self.session_id, label="session_id")
+        if type(self.sequence) is not int or not 1 <= self.sequence < 2**63:
+            raise ValueError("invalid excluded event sequence")
+
+
+@dataclass(frozen=True, order=True, slots=True)
+class RetiredOperation:
+    operation_id: str
+    session_id: str
+    status: str
+    cancel_requested: bool
+
+    def __post_init__(self):
+        if not isinstance(self.operation_id, str) or not re.fullmatch(
+                r"[A-Za-z0-9_-]{1,160}", self.operation_id):
+            raise ValueError("invalid retired operation identity")
+        if not isinstance(self.session_id, str):
+            raise ValueError("invalid retired operation session")
+        if self.session_id:
+            validate_storage_identifier(self.session_id, label="session_id")
+        if (not isinstance(self.status, str) or self.status not in _TERMINAL_STATUSES
+                or type(self.cancel_requested) is not bool):
+            raise ValueError("invalid retired operation outcome")
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryPrivacyFence:
+    embedding_exclusions: tuple[ExcludedHistorySequence, ...]
+    retired_operations: tuple[RetiredOperation, ...]
+
+    def __post_init__(self):
+        if (type(self.embedding_exclusions) is not tuple
+                or any(not isinstance(item, ExcludedHistorySequence)
+                       for item in self.embedding_exclusions)
+                or len(set(self.embedding_exclusions)) != len(self.embedding_exclusions)):
+            raise ValueError("invalid embedding exclusions")
+        if (type(self.retired_operations) is not tuple
+                or any(not isinstance(item, RetiredOperation) for item in self.retired_operations)
+                or len({item.operation_id for item in self.retired_operations})
+                   != len(self.retired_operations)):
+            raise ValueError("invalid retired operation identities")
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "version": 1,
+            "embedding_exclusions": [
+                {"session_id": row.session_id, "sequence": row.sequence}
+                for row in sorted(self.embedding_exclusions)
+            ],
+            "retired_operations": [
+                {"operation_id": row.operation_id, "session_id": row.session_id,
+                 "status": row.status, "cancel_requested": row.cancel_requested}
+                for row in sorted(self.retired_operations)
+            ],
+        }
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> HistoryPrivacyFence:
+        if (not isinstance(payload, dict)
+                or set(payload) != {"version", "embedding_exclusions", "retired_operations"}
+                or type(payload["version"]) is not int or payload["version"] != 1
+                or not isinstance(payload["embedding_exclusions"], list)
+                or not isinstance(payload["retired_operations"], list)):
+            raise ValueError("invalid history privacy manifest")
+        try:
+            return cls(
+                tuple(ExcludedHistorySequence(**row) for row in payload["embedding_exclusions"]),
+                tuple(RetiredOperation(**row) for row in payload["retired_operations"]),
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid history privacy manifest") from exc
+
+
+@contextmanager
+def _snapshot(path: Path, migrations: tuple) -> Iterator[sqlite3.Connection]:
+    """Never migrate or create a missing candidate store during admission."""
+    if not path.is_file() or path.is_symlink():
+        raise PrivacyRestoreError("required deletion-aware candidate store is unavailable")
+    try:
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    except (sqlite3.Error, OSError) as exc:
+        raise PrivacyRestoreError("candidate deletion-aware store could not be opened") from exc
+    try:
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        if connection.execute("PRAGMA user_version").fetchone()[0] != len(migrations):
+            raise PrivacyRestoreError("unsupported deletion-aware candidate schema")
+        # A marker without the corresponding write fences is insufficient.
+        # Compare actual trigger definitions with the supported schema.
+        expected = {}
+        for statement in migrations[-1]:
+            normalized = " ".join(statement.split())
+            if normalized.startswith("CREATE TRIGGER "):
+                expected[normalized.split()[2]] = normalized
+        actual = {
+            row["name"]: " ".join(row["sql"].split())
+            for row in connection.execute(
+                "SELECT name,sql FROM sqlite_master WHERE type='trigger'")
+            if row["sql"]
+        }
+        if any(actual.get(name) != sql for name, sql in expected.items()):
+            raise PrivacyRestoreError("candidate deletion write fences are missing or changed")
+        yield connection
+    except (sqlite3.Error, OSError) as exc:
+        raise PrivacyRestoreError("candidate deletion fence could not be verified") from exc
+    finally:
+        connection.close()
+
+
+def capture_history_privacy_fence(root: Path) -> HistoryPrivacyFence:
+    """Capture a content-free fence from quiescent, independently trusted stores."""
+    root = Path(root)
+    with _snapshot(root / "derived_embeddings.sqlite3", _EMBEDDING_INDEX_MIGRATIONS) as db:
+        if db.execute("""SELECT 1 FROM embeddings e JOIN excluded_history_sequences x
+            ON x.session_id=e.session_id AND x.sequence=e.sequence LIMIT 1""").fetchone():
+            raise PrivacyRestoreError("an excluded history sequence retains an embedding")
+        exclusions = tuple(ExcludedHistorySequence(row["session_id"], row["sequence"])
+                           for row in db.execute(
+                               "SELECT session_id,sequence FROM excluded_history_sequences "
+                               "ORDER BY session_id,sequence"))
+    with _snapshot(root / "orchestrator_operations.sqlite3", _OPERATION_MIGRATIONS) as db:
+        if db.execute("""SELECT 1 FROM operations WHERE payload_retired=1 AND
+            (message<>'' OR content_sha256<>'' OR result_json IS NOT NULL
+             OR status NOT IN ('completed','canceled','outcome_unknown')
+             OR cancel_requested NOT IN (0,1)) LIMIT 1""").fetchone():
+            raise PrivacyRestoreError("a retired operation retains payload or invalid outcome")
+        operations = tuple(RetiredOperation(
+            row["operation_id"], row["session_id"], row["status"], bool(row["cancel_requested"]))
+            for row in db.execute(
+                "SELECT operation_id,session_id,status,cancel_requested FROM operations "
+                "WHERE payload_retired=1 ORDER BY operation_id"))
+    return HistoryPrivacyFence(exclusions, operations)
+
+
+def require_history_privacy_fence(root: Path, expected: HistoryPrivacyFence) -> None:
+    """Reject candidate rollback of known fences; perform no restore or deletion.
+
+    The expected manifest must come from an independently trusted, current
+    source outside this candidate. An old whole-root snapshot and old
+    manifest together cannot establish freshness.
+    """
+    if not isinstance(expected, HistoryPrivacyFence):
+        raise TypeError("independently trusted history privacy fence required")
+    try:
+        candidate = capture_history_privacy_fence(root)
+    except (ValueError, TypeError) as exc:
+        raise PrivacyRestoreError("invalid candidate deletion marker") from exc
+    if not set(expected.embedding_exclusions) <= set(candidate.embedding_exclusions):
+        raise PrivacyRestoreError("candidate would restore excluded history derivatives")
+    if not set(expected.retired_operations) <= set(candidate.retired_operations):
+        raise PrivacyRestoreError("candidate would restore retired operation payloads or outcomes")

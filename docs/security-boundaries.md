@@ -43,3 +43,30 @@ External MCP servers, browser automation, attachment converters, databases, and 
 - Optional Open WebUI text-artifact serving exists only behind signed, expiring, worker/session/artifact-scoped URLs. The loopback listener re-verifies artifact size/hash/path ownership, compares HMACs in constant time, returns private/no-store + nosniff + attachment-disposition headers, and never exposes internal filesystem paths. Non-loopback advertised artifact URLs require HTTPS and the signing key is read from a named environment variable.
 
 These are explicit deployment constraints, not semantic decisions delegated to a model.
+
+### Deletion-aware derived stores and restore admission
+
+The internal embedding exclusion primitive records exact session/sequence pairs
+and removes their derived vectors and text digests in one SQLite transaction.
+Future indexing of those identities, including delayed provider results and
+rebuilds from stale history, is fenced at the write boundary. A terminal
+orchestrator operation can have its request, content digest and result retired
+while retaining its exact operation identity and original outcome; duplicates,
+reactivation and late completion cannot restore the retired payload or replay
+the effect. SQL triggers also fence ordinary older application writers.
+A completed operation is immutable through the ordinary execution API;
+reconciling a previously unknown outcome requires a distinct reviewed path.
+
+The offline history-privacy fence captures only excluded event identities and
+retired terminal operation identities/outcomes from these two stores. A restore
+candidate can be checked against an independently retained current fence:
+missing markers, changed terminal outcomes, residual payloads and missing
+write guards fail admission. Do not treat a manifest recovered from the same
+old snapshot as current authority. The caller must quiesce the relevant
+writers while capturing or checking a restore candidate. These primitives are
+not exposed as an agent tool or user deletion command, do not erase canonical
+history, summaries, other derivatives, external provider copies, or backups,
+and are not yet integrated into every restore workflow. An already in-flight
+embedding request cannot be recalled here. Application-level SQLite removal
+does not establish physical erasure of pages, WAL frames, backups or storage
+media. The full authorized deletion lifecycle is not yet implemented.

@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, Future
 import requests
 
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
+from swaag.utils import validate_storage_identifier
 
 
 _EMBEDDING_INDEX_MIGRATIONS = (
@@ -36,6 +37,39 @@ _EMBEDDING_INDEX_MIGRATIONS = (
             session_id TEXT PRIMARY KEY,
             complete_through INTEGER NOT NULL
         )
+        """,
+    ),
+    (
+        """
+        CREATE TABLE excluded_history_sequences (
+            session_id TEXT NOT NULL,
+            sequence INTEGER NOT NULL CHECK(sequence > 0),
+            PRIMARY KEY(session_id, sequence)
+        )
+        """,
+        """
+        CREATE TRIGGER embedding_exclusion_immutable_update
+        BEFORE UPDATE ON excluded_history_sequences
+        BEGIN SELECT RAISE(ABORT, 'history exclusion is immutable'); END
+        """,
+        """
+        CREATE TRIGGER embedding_exclusion_immutable_delete
+        BEFORE DELETE ON excluded_history_sequences
+        BEGIN SELECT RAISE(ABORT, 'history exclusion is immutable'); END
+        """,
+        """
+        CREATE TRIGGER embedding_excluded_insert
+        BEFORE INSERT ON embeddings
+        WHEN EXISTS (SELECT 1 FROM excluded_history_sequences
+                     WHERE session_id=NEW.session_id AND sequence=NEW.sequence)
+        BEGIN SELECT RAISE(IGNORE); END
+        """,
+        """
+        CREATE TRIGGER embedding_excluded_update
+        BEFORE UPDATE ON embeddings
+        WHEN EXISTS (SELECT 1 FROM excluded_history_sequences
+                     WHERE session_id=NEW.session_id AND sequence=NEW.sequence)
+        BEGIN SELECT RAISE(IGNORE); END
         """,
     ),
 )
@@ -119,27 +153,66 @@ class DerivedEmbeddingIndex:
         with self._connect() as connection:
             connection.execute(
                 """INSERT INTO indexed_sessions(session_id,complete_through) VALUES(?,?)
-                ON CONFLICT(session_id) DO UPDATE SET complete_through=excluded.complete_through""",
+                ON CONFLICT(session_id) DO UPDATE SET complete_through=MAX(indexed_sessions.complete_through, excluded.complete_through)""",
                 (session_id, int(sequence)),
             )
 
-    def upsert(self, session_id: str, sequence: int, field: str, text: str) -> None:
+    @staticmethod
+    def _excluded(connection: sqlite3.Connection, session_id: str, sequence: int) -> bool:
+        return connection.execute(
+            "SELECT 1 FROM excluded_history_sequences WHERE session_id=? AND sequence=?",
+            (session_id, sequence),
+        ).fetchone() is not None
+
+    def purge_deleted_sequences(self, session_id: str, sequences: Sequence[int]) -> int:
+        """Internal component of an authorized deletion transaction, not user deletion.
+
+        Store only exact event identities, remove all their derived fields, and
+        permanently reject stale asynchronous or rebuild writes for those
+        identities. The caller must determine the complete dependency closure
+        and coordinate quiescence of external providers and other stores.
+        """
+        session_id = validate_storage_identifier(session_id, label="session_id")
+        if not sequences or any(type(seq) is not int or not 1 <= seq < 2**63 for seq in sequences):
+            raise ValueError("deletion requires positive exact event sequences")
+        identities = [(session_id, seq) for seq in sorted(set(sequences))]
+        with self._connect() as connection:
+            connection.execute("PRAGMA secure_delete=ON")
+            connection.execute("PRAGMA synchronous=FULL")
+            connection.execute("BEGIN IMMEDIATE")
+            connection.executemany(
+                "INSERT OR IGNORE INTO excluded_history_sequences VALUES (?, ?)", identities)
+            removed = connection.executemany(
+                "DELETE FROM embeddings WHERE session_id=? AND sequence=?", identities)
+            return removed.rowcount
+
+    def upsert(self, session_id: str, sequence: int, field: str, text: str) -> bool:
         text = text.strip()
         if not text:
-            return
+            return False
+        # The first check avoids submitting already excluded text to a model.
+        # A provider call already in flight cannot be recalled here; the second
+        # check prevents its result from recreating a deleted local derivative.
+        with self._connect() as connection:
+            if self._excluded(connection, session_id, sequence):
+                return False
         vector = self.provider.embed([text])[0]
         if not vector:
             raise ValueError("Embedding vector must not be empty")
         with self._connect() as connection:
-            connection.execute(
+            connection.execute("BEGIN IMMEDIATE")
+            if self._excluded(connection, session_id, sequence):
+                return False
+            cursor = connection.execute(
                 """
                 INSERT INTO embeddings(session_id, sequence, field, text_hash, vector_json)
                 VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(session_id, sequence, field) DO UPDATE SET
                     text_hash=excluded.text_hash, vector_json=excluded.vector_json
                 """,
-                (session_id, int(sequence), field, self._hash_text(text), json.dumps(vector, separators=(",", ":"))),
+                (session_id, sequence, field, self._hash_text(text), json.dumps(vector, separators=(",", ":"))),
             )
+            return cursor.rowcount == 1
 
     def rebuild_session(
         self,
@@ -154,8 +227,7 @@ class DerivedEmbeddingIndex:
         highest = 0
         for sequence, field, text in records:
             highest = max(highest, int(sequence))
-            if text.strip():
-                self.upsert(session_id, sequence, field, text)
+            if text.strip() and self.upsert(session_id, sequence, field, text):
                 count += 1
         if highest:
             self.mark_complete_through(session_id, highest)
@@ -174,10 +246,14 @@ class DerivedEmbeddingIndex:
         if limit <= 0:
             return []
         query_vector = self.provider.embed([query])[0]
-        sql = "SELECT session_id, sequence, field, vector_json FROM embeddings"
+        sql = (
+            "SELECT e.session_id, e.sequence, e.field, e.vector_json FROM embeddings e "
+            "WHERE NOT EXISTS (SELECT 1 FROM excluded_history_sequences x "
+            "WHERE x.session_id=e.session_id AND x.sequence=e.sequence)"
+        )
         params: tuple[object, ...] = ()
         if session_id is not None:
-            sql += " WHERE session_id=?"
+            sql += " AND e.session_id=?"
             params = (session_id,)
         with self._connect() as connection:
             rows = connection.execute(sql, params).fetchall()

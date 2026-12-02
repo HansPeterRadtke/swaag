@@ -12,6 +12,7 @@ from swaag.history import HistoryStore
 from swaag.history_archive import HistoryArchiveStore
 from swaag.inference import InferenceRequestCoordinator
 from swaag.orchestration import OrchestrationStore
+from swaag.orchestrator_operations import OrchestratorOperations
 from swaag.preemption import ModelPreemptionCoordinator
 from swaag.prompt_instruction_store import PromptInstructionStore
 from swaag.shared_state import SharedStateConflictError
@@ -101,6 +102,7 @@ def test_all_runtime_sqlite_stores_record_explicit_schema_versions(
     )
     preemption = ModelPreemptionCoordinator(sessions)
     embeddings = DerivedEmbeddingIndex(sessions, _Embeddings())
+    operations = OrchestratorOperations(sessions)
     prompt_instructions = PromptInstructionStore(sessions, make_config())
     delegated_tools = DelegatedToolStore(sessions)
     orchestration = OrchestrationStore(sessions)
@@ -111,7 +113,8 @@ def test_all_runtime_sqlite_stores_record_explicit_schema_versions(
     assert _version(archives.catalog_path) == 1
     assert _version(inference.path) == 2
     assert _version(preemption.path) == 1
-    assert _version(embeddings.path) == 1
+    assert _version(embeddings.path) == 2
+    assert _version(operations.path) == 2
     assert _version(prompt_instructions.path) == 1
     assert _version(delegated_tools.path) == 1
     assert _version(orchestration.path) == 6
