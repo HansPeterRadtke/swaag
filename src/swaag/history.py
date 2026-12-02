@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 from collections import OrderedDict
 
 import hashlib
@@ -386,7 +386,14 @@ class _TrustedCheckpoint:
     digest: bytes
 
 
-class _VerifiedJsonlStats(dict[str, tuple[int, tuple[int, int, int, int, int]]]):
+@dataclass(frozen=True, slots=True)
+class _VerifiedSourceTail:
+    sequence: int
+    stamp: tuple[int, int, int, int, int]
+    hash: str
+
+
+class _VerifiedJsonlStats(dict[str, _VerifiedSourceTail]):
     """Verified file observations shared only by live stores in one process."""
 
     def __init__(self) -> None:
@@ -649,39 +656,55 @@ class HistoryStore:
         stat = path.stat()
         return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
-    def _ensure_session_indexed(self, session_id: str) -> None:
+    def _ensure_session_indexed(self, session_id: str) -> _VerifiedSourceTail | None:
         path = self.history_path(session_id)
         if not path.exists():
-            return
+            return None
         indexed_through = self._sqlite_complete_through(session_id)
         before_stamp = self._jsonl_file_stamp(path)
-        if self._verified_jsonl_stats.get(session_id) == (indexed_through, before_stamp):
-            # The exact same file and SQLite cursor were already checked in this
-            # process. Avoid full replay for each recorded model/tool event.
-            return
-        events = list(self._iter_history_jsonl(
-            session_id, start_sequence=max(1, indexed_through + 1)))
-        if events:
-            with self._sqlite_connect() as connection:
-                connection.execute("BEGIN IMMEDIATE")
-                for event in events:
-                    self._sqlite_insert_event(connection, event)
-                connection.execute(
-                    """
-                    INSERT INTO indexed_sessions(session_id, complete_through) VALUES (?, ?)
-                    ON CONFLICT(session_id) DO UPDATE SET complete_through=excluded.complete_through
-                    """,
-                    (session_id, events[-1].sequence),
-                )
-                connection.commit()
-            indexed_through = events[-1].sequence
-        after_stamp = self._jsonl_file_stamp(path)
-        if before_stamp == after_stamp:
-            # If an independent writer changed the file mid-validation,
-            # deliberately leave it uncached; the next access rechecks it.
-            self._verified_jsonl_stats[session_id] = (indexed_through, after_stamp)
-        else:
-            self._verified_jsonl_stats.pop(session_id, None)
+        cached = self._verified_jsonl_stats.get(session_id)
+        if (cached is not None and cached.sequence == indexed_through
+                and cached.stamp == before_stamp):
+            # Validated local appends keep the exact original tail. No full
+            # journal scan is needed on the ordinary warm path.
+            return cached
+
+        # A cold/external change requires canonical chain verification. Keep
+        # only compact identities and stream missing rows into one transaction;
+        # failed verification rolls back all derived inserts. The writer lock
+        # also prevents cooperating appenders racing this cold snapshot.
+        refs: list[_SourceEventRef] | None = []
+        weight = 0
+        with self._sqlite_connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            stamp = self._jsonl_file_stamp(path)
+            row = connection.execute(
+                "SELECT complete_through FROM indexed_sessions WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            indexed_through = int(row[0]) if row is not None else 0
+            cached = self._verified_jsonl_stats.get(session_id)
+            if (cached is not None and cached.sequence == indexed_through
+                    and cached.stamp == stamp):
+                return cached
+            tail = None
+            for event in self._iter_verified_source_events(
+                session_id, path=path, stamp=stamp, archive=None,
+                archive_count=None, connection=connection
+            ):
+                tail = event
+                if refs is not None:
+                    ref = _source_event_ref(event)
+                    weight += 1 + len(ref.receipt_keys)
+                    if weight <= _SOURCE_IDENTITY_CACHE_LIMIT:
+                        refs.append(ref)
+                    else:
+                        refs = None
+            assert tail is not None  # The verified scan rejects an empty source.
+            verified = _VerifiedSourceTail(tail.sequence, stamp, tail.hash)
+        self._verified_jsonl_stats[session_id] = verified
+        self._verified_jsonl_stats.source_index_put(session_id, stamp, refs)
+        return verified
 
     def _iter_history_sqlite(
         self,
@@ -1600,9 +1623,35 @@ class HistoryStore:
             archive_count = entry.event_count
         return path, self._jsonl_file_stamp(path), archive, archive_count
 
+    @contextmanager
+    def _locked_source_scan(self, *, path: Path, stamp,
+                            archive: HistoryArchiveStore | None):
+        """Freeze an active cold identity scan against cooperating appenders.
+
+        The preceding optimistic observation can become stale before cache
+        lookup. Refresh only under the same writer lock used for appends.
+        Archive verification retains its immutable-shard trust boundary.
+        """
+        if archive is not None:
+            yield stamp, None
+            return
+        with self._sqlite_connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            yield self._jsonl_file_stamp(path), connection
+
     def _iter_verified_source_events(self, session_id: str, *, path: Path, stamp,
                                      archive: HistoryArchiveStore | None,
-                                     archive_count: int | None):
+                                     archive_count: int | None,
+                                     connection: sqlite3.Connection | None = None):
+        indexed_through = 0
+        if archive is None:
+            if connection is None or not connection.in_transaction:
+                raise HistoryInvariantError("Active source scan requires the writer transaction")
+            row = connection.execute(
+                "SELECT complete_through FROM indexed_sessions WHERE session_id=?",
+                (session_id,),
+            ).fetchone()
+            indexed_through = int(row[0]) if row is not None else 0
         sequence = 0
         tail = None
         seen_ids = set()
@@ -1620,12 +1669,25 @@ class HistoryStore:
             sequence = event.sequence
             tail = event.hash
             seen_ids.add(event.id)
+            # If a writer failed after the durable JSONL append but before
+            # the SQL commit, repair its exact verified tail in this same
+            # transaction. A later source failure rolls back every insertion.
+            if archive is None and sequence > indexed_through:
+                self._sqlite_insert_event(connection, event)
             yield event
         if (not sequence or (archive_count is not None and sequence != archive_count)
-                or (archive is None and self._sqlite_complete_through(session_id) > sequence)):
+                or (archive is None and indexed_through > sequence)):
             raise HistoryCorruptionError("Canonical history source is incomplete")
         if self._jsonl_file_stamp(path) != stamp:
             raise HistoryCorruptionError("Canonical history source changed during verification")
+        if archive is None and sequence > indexed_through:
+            connection.execute(
+                """
+                INSERT INTO indexed_sessions(session_id, complete_through) VALUES (?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET complete_through=excluded.complete_through
+                """,
+                (session_id, sequence),
+            )
 
     def _source_page_identities(self, session_id: str, *, path: Path, stamp,
                                 start_sequence: int, limit: int,
@@ -1639,21 +1701,22 @@ class HistoryStore:
         selected = []
         refs: list[_SourceEventRef] | None = []
         sequence = weight = 0
-        for event in self._iter_verified_source_events(
-            session_id, path=path, stamp=stamp, archive=archive,
-            archive_count=archive_count
-        ):
-            sequence = event.sequence
-            ref = _source_event_ref(event)
-            weight += 1 + len(ref.receipt_keys)
-            if refs is not None:
-                if weight <= _SOURCE_IDENTITY_CACHE_LIMIT:
-                    refs.append(ref)
-                else:
-                    refs = None
-            if (start_sequence <= sequence < start_sequence + limit
-                    and (not event_types or event.event_type in event_types)):
-                selected.append(ref)
+        with self._locked_source_scan(path=path, stamp=stamp, archive=archive) as (stamp, connection):
+            for event in self._iter_verified_source_events(
+                session_id, path=path, stamp=stamp, archive=archive,
+                archive_count=archive_count, connection=connection
+            ):
+                sequence = event.sequence
+                ref = _source_event_ref(event)
+                weight += 1 + len(ref.receipt_keys)
+                if refs is not None:
+                    if weight <= _SOURCE_IDENTITY_CACHE_LIMIT:
+                        refs.append(ref)
+                    else:
+                        refs = None
+                if (start_sequence <= sequence < start_sequence + limit
+                        and (not event_types or event.event_type in event_types)):
+                    selected.append(ref)
         self._verified_jsonl_stats.source_index_put(session_id, stamp, refs)
         end = min(sequence, start_sequence + limit - 1)
         return selected, end + 1 if end >= start_sequence else start_sequence
@@ -1694,21 +1757,22 @@ class HistoryStore:
             else:
                 refs: list[_SourceEventRef] | None = []
                 tail = weight = matched = 0
-                for event in self._iter_verified_source_events(
-                    session_id, path=path, stamp=stamp, archive=archive,
-                    archive_count=archive_count
-                ):
-                    tail = event.sequence
-                    ref = _source_event_ref(event)
-                    weight += 1 + len(ref.receipt_keys)
-                    if refs is not None:
-                        if weight <= _SOURCE_IDENTITY_CACHE_LIMIT:
-                            refs.append(ref)
-                        else:
-                            refs = None
-                    if selected(ref):
-                        scratch.write(record.pack(ref.sequence, bytes.fromhex(ref.hash)))
-                        matched += 1
+                with self._locked_source_scan(path=path, stamp=stamp, archive=archive) as (stamp, connection):
+                    for event in self._iter_verified_source_events(
+                        session_id, path=path, stamp=stamp, archive=archive,
+                        archive_count=archive_count, connection=connection
+                    ):
+                        tail = event.sequence
+                        ref = _source_event_ref(event)
+                        weight += 1 + len(ref.receipt_keys)
+                        if refs is not None:
+                            if weight <= _SOURCE_IDENTITY_CACHE_LIMIT:
+                                refs.append(ref)
+                            else:
+                                refs = None
+                        if selected(ref):
+                            scratch.write(record.pack(ref.sequence, bytes.fromhex(ref.hash)))
+                            matched += 1
                 self._verified_jsonl_stats.source_index_put(session_id, stamp, refs)
 
                 def read_expected():
@@ -2058,29 +2122,47 @@ class HistoryStore:
 
     def _append_marshaled_event(self, state: SessionState, event: HistoryEvent) -> None:
         _ensure_directory(self._session_dir(state.session_id))
-        self._ensure_session_indexed(state.session_id)
+        verified_before = self._ensure_session_indexed(state.session_id)
         history_file = self.history_path(state.session_id)
-        verified_before = self._verified_jsonl_stats.get(state.session_id)
         recovery_before = self._verified_jsonl_stats.recovery_get(state.session_id)
-        source_before = self._jsonl_file_stamp(history_file) if history_file.exists() else None
+        source_before = verified_before.stamp if verified_before is not None else None
         checkpoint_before = self._verified_jsonl_stats.checkpoint_get(state.session_id)
         trusted_prior = (self.write_projections and checkpoint_before is not None
                          and checkpoint_before.stamp == source_before
                          and checkpoint_before.digest == self._state_digest(state))
         with self._sqlite_connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            actual_stamp = self._jsonl_file_stamp(history_file) if history_file.exists() else None
+            if actual_stamp != source_before:
+                raise HistoryInvariantError("Canonical history changed after writer verification")
+            source_sequence = verified_before.sequence if verified_before is not None else 0
+            source_hash = verified_before.hash if verified_before is not None else None
             row = connection.execute(
-                "SELECT COALESCE(MAX(sequence), 0) FROM events WHERE session_id=?",
+                "SELECT sequence,event_hash FROM events WHERE session_id=? ORDER BY sequence DESC LIMIT 1",
                 (state.session_id,),
             ).fetchone()
-            expected = int(row[0]) + 1
-            if expected != event.sequence:
+            cursor = connection.execute(
+                "SELECT complete_through FROM indexed_sessions WHERE session_id=?",
+                (state.session_id,),
+            ).fetchone()
+            index_sequence = int(row["sequence"]) if row is not None else 0
+            index_hash = str(row["event_hash"]) if row is not None else None
+            if (index_sequence != source_sequence or index_hash != source_hash
+                    or (int(cursor[0]) if cursor is not None else 0) != source_sequence):
+                raise HistoryCorruptionError("History index tail differs from the verified original")
+            expected = source_sequence + 1
+            if (event.session_id != state.session_id or event.sequence != expected
+                    or event.prev_hash != source_hash):
                 raise HistoryInvariantError(
-                    f"Concurrent/stale history writer for {state.session_id}: expected sequence {expected}, got {event.sequence}"
+                    f"Concurrent/stale history writer for {state.session_id}: "
+                    "next sequence or previous canonical hash differs"
                 )
             self._sqlite_insert_event(connection, event)
             encoded = stable_json_dumps(asdict(event)) + "\n"
-            append_text(self.history_path(state.session_id), encoded, encoding="utf-8")
+            append_text(history_file, encoded, encoding="utf-8")
+            # Observe our own append while still holding the index writer
+            # lock; another cooperating writer cannot extend it yet.
+            now_stamp = self._jsonl_file_stamp(history_file)
             connection.execute(
                 """
                 INSERT INTO indexed_sessions(session_id, complete_through) VALUES (?, ?)
@@ -2089,19 +2171,15 @@ class HistoryStore:
                 (state.session_id, event.sequence),
             )
             connection.commit()
-        now_stamp = self._jsonl_file_stamp(history_file)
-        if verified_before is None and event.sequence == 1:
-            # First event in our own freshly created history file.
-            self._verified_jsonl_stats[state.session_id] = (event.sequence, now_stamp)
-        elif (
-            verified_before is not None
-            and verified_before[0] == event.sequence - 1
-            and verified_before[1][0:2] == now_stamp[0:2]
-            and now_stamp[2] == verified_before[1][2] + len(encoded.encode("utf-8"))
-        ):
-            # Only our exact validated append was added. SQLite has committed
-            # the identical event and its hash; retain the verified cursor.
-            self._verified_jsonl_stats[state.session_id] = (event.sequence, now_stamp)
+        if ((verified_before is None and event.sequence == 1
+                and now_stamp[2] == len(encoded.encode("utf-8")))
+                or (verified_before is not None
+                    and verified_before.sequence == event.sequence - 1
+                    and verified_before.hash == event.prev_hash
+                    and verified_before.stamp[:2] == now_stamp[:2]
+                    and now_stamp[2] == verified_before.stamp[2] + len(encoded.encode("utf-8")))):
+            self._verified_jsonl_stats[state.session_id] = _VerifiedSourceTail(
+                event.sequence, now_stamp, event.hash)
         else:
             self._verified_jsonl_stats.pop(state.session_id, None)
         self._verified_jsonl_stats.source_index_after_append(
@@ -2289,19 +2367,20 @@ class HistoryStore:
             refs = {}
             cache: list[_SourceEventRef] | None = []
             weight = 0
-            for event in self._iter_verified_source_events(
-                session_id, path=path, stamp=stamp, archive=archive,
-                archive_count=archive_count
-            ):
-                ref = _source_event_ref(event)
-                if event.sequence in sequences:
-                    refs[event.sequence] = ref
-                weight += 1 + len(ref.receipt_keys)
-                if cache is not None:
-                    if weight <= _SOURCE_IDENTITY_CACHE_LIMIT:
-                        cache.append(ref)
-                    else:
-                        cache = None
+            with self._locked_source_scan(path=path, stamp=stamp, archive=archive) as (stamp, connection):
+                for event in self._iter_verified_source_events(
+                    session_id, path=path, stamp=stamp, archive=archive,
+                    archive_count=archive_count, connection=connection
+                ):
+                    ref = _source_event_ref(event)
+                    if event.sequence in sequences:
+                        refs[event.sequence] = ref
+                    weight += 1 + len(ref.receipt_keys)
+                    if cache is not None:
+                        if weight <= _SOURCE_IDENTITY_CACHE_LIMIT:
+                            cache.append(ref)
+                        else:
+                            cache = None
             self._verified_jsonl_stats.source_index_put(session_id, stamp, cache)
         for event in candidates:
             ref = refs.get(event.sequence)

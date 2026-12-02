@@ -16,6 +16,8 @@ Direct and reverse history reads validate the selected index rows against the ca
 
 Full-text history search uses its index to propose candidates, but checks their canonical identities and payloads before serving them. Mixed-session or noncontiguous canonical records are rejected before indexing. Search ranking and completeness still depend on the search index; this is not a proof that every relevant result is found.
 
+Before appending, a writer must match the verified canonical tail sequence and hash, the SQL tail identity and cursor, and the original source stamp under the cooperating writer lock. A stale snapshot after a history revision, an inconsistent tail index, or a concurrent source change cannot authorize an append. Cold identity verification shares the cooperating append lock, refreshes the source stamp after acquiring that lock, and streams missing index rows into one transaction; ordinary validated local appends keep compact tail metadata without rescanning the entire journal. An existing coherent cached snapshot may remain bounded to its earlier tail, while a cold scan observes a newly committed coherent tail. This does not authorize rewriting canonical history or promise atomicity against uncoordinated external file mutations.
+
 A persisted reconstruction checkpoint is a derived cache, not independent authority. It is reused only when its digest and canonical source stamp match a state verified within the current process. Otherwise reconstruction returns to the canonical history. These checks do not constitute protection against a malicious account that can coherently rewrite the canonical originals themselves, nor do they implement selective erasure of every derived copy.
 
 ## Capability boundary
