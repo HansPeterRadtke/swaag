@@ -342,6 +342,18 @@ def _bounded_search_preview(
 
 
 
+# Bound the cache by total identities per live root, not by payload size.
+# Histories beyond this bound are still fully verified with streaming reads;
+# they simply do not retain an unbounded in-memory identity index.
+_SOURCE_IDENTITY_CACHE_LIMIT = 65536
+
+
+@dataclass(slots=True)
+class _SourceIdentityIndex:
+    stamp: tuple[int, int, int, int, int]
+    refs: list[RecoveryEventRef]
+
+
 class _VerifiedJsonlStats(dict[str, tuple[int, tuple[int, int, int, int, int]]]):
     """Verified file observations shared only by live stores in one process."""
 
@@ -349,6 +361,57 @@ class _VerifiedJsonlStats(dict[str, tuple[int, tuple[int, int, int, int, int]]])
         super().__init__()
         self.recovery: OrderedDict[str, _RecoverySnapshot] = OrderedDict()
         self.recovery_lock = Lock()
+        self.source_indexes: OrderedDict[str, _SourceIdentityIndex] = OrderedDict()
+
+    def _trim_source_indexes(self) -> None:
+        while (len(self.source_indexes) > 64 or
+               sum(len(item.refs) for item in self.source_indexes.values())
+                   > _SOURCE_IDENTITY_CACHE_LIMIT):
+            self.source_indexes.popitem(last=False)
+
+    def source_page_get(self, session_id: str, stamp, start: int, limit: int,
+                        types: tuple[str, ...], archive_count: int | None):
+        with self.recovery_lock:
+            index = self.source_indexes.get(session_id)
+            if (index is None or index.stamp != stamp or
+                    (archive_count is not None and len(index.refs) != archive_count)):
+                return None
+            self.source_indexes.move_to_end(session_id)
+            end = min(len(index.refs), start + limit - 1)
+            if end < start:
+                return [], start
+            # Copy only this exact page under the lock. A later append
+            # cannot change its membership or cursor.
+            refs = index.refs[start - 1:end]
+            return [ref for ref in refs if not types or ref.event_type in types], end + 1
+
+    def source_index_put(self, session_id: str, stamp, refs: list[RecoveryEventRef] | None) -> None:
+        with self.recovery_lock:
+            self.source_indexes.pop(session_id, None)
+            if refs is not None and len(refs) <= _SOURCE_IDENTITY_CACHE_LIMIT:
+                self.source_indexes[session_id] = _SourceIdentityIndex(stamp, refs)
+                self._trim_source_indexes()
+
+    def source_index_after_append(self, session_id: str, before, after,
+                                  event: HistoryEvent, added_bytes: int) -> None:
+        with self.recovery_lock:
+            index = self.source_indexes.get(session_id)
+            ref = RecoveryEventRef(event.sequence, event.hash, event.event_type)
+            if (before is None and event.sequence == 1 and event.prev_hash is None
+                    and after[2] == added_bytes):
+                self.source_indexes[session_id] = _SourceIdentityIndex(after, [ref])
+            elif (index is not None and index.stamp == before
+                  and len(index.refs) == event.sequence - 1
+                  and index.refs and index.refs[-1].hash == event.prev_hash
+                  and before[:2] == after[:2]
+                  and after[2] == before[2] + added_bytes):
+                index.refs.append(ref)
+                index.stamp = after
+            else:
+                self.source_indexes.pop(session_id, None)
+                return
+            self.source_indexes.move_to_end(session_id)
+            self._trim_source_indexes()
 
     def recovery_get(self, session_id: str) -> _RecoverySnapshot | None:
         with self.recovery_lock:
@@ -1336,7 +1399,7 @@ class HistoryStore:
                 raise FileNotFoundError(f"Unknown canonical session: {session_id}")
             path = Path(entry.shard_path)
             stamp = self._jsonl_file_stamp(path)
-            events = archive.read_events(session_id)
+            events = archive.iter_events(session_id)
             archived_count = entry.event_count
 
         rows = []
@@ -1533,42 +1596,119 @@ class HistoryStore:
                 )
         return latest
 
+    def _source_page_identities(self, session_id: str, *, path: Path, stamp,
+                                start_sequence: int, limit: int,
+                                event_types: tuple[str, ...],
+                                archive: HistoryArchiveStore | None = None,
+                                archive_count: int | None = None):
+        cached = self._verified_jsonl_stats.source_page_get(
+            session_id, stamp, start_sequence, limit, event_types, archive_count)
+        if cached is not None:
+            return cached
+        # The authoritative source is verified once on a cold read. Retain
+        # compact identities only, not request/response bodies. Oversized
+        # sessions retain only the requested page, never an unbounded cache.
+        selected = []
+        refs: list[RecoveryEventRef] | None = []
+        sequence = 0
+        tail = None
+        seen_ids = set()
+        events = (self._iter_history_jsonl(session_id) if archive is None
+                  else archive.iter_events(session_id))
+        for event in events:
+            if (event.session_id != session_id or event.sequence != sequence + 1
+                    or event.id in seen_ids):
+                raise HistoryCorruptionError("Canonical history page source is mixed, missing or reordered")
+            if archive is not None:
+                try:
+                    verify_event_integrity(event, tail)
+                except EventSchemaError as exc:
+                    raise HistoryCorruptionError("Archived history page integrity failed") from exc
+            sequence = event.sequence
+            tail = event.hash
+            seen_ids.add(event.id)
+            ref = RecoveryEventRef(sequence, event.hash, event.event_type)
+            if refs is not None:
+                if len(refs) < _SOURCE_IDENTITY_CACHE_LIMIT:
+                    refs.append(ref)
+                else:
+                    refs = None
+            if (start_sequence <= sequence < start_sequence + limit
+                    and (not event_types or event.event_type in event_types)):
+                selected.append(ref)
+        if (not sequence or (archive_count is not None and sequence != archive_count)
+                or (archive is None and self._sqlite_complete_through(session_id) > sequence)):
+            raise HistoryCorruptionError("Canonical history page source is incomplete")
+        if self._jsonl_file_stamp(path) != stamp:
+            raise HistoryCorruptionError("Canonical history page source changed during verification")
+        self._verified_jsonl_stats.source_index_put(session_id, stamp, refs)
+        end = min(sequence, start_sequence + limit - 1)
+        return selected, end + 1 if end >= start_sequence else start_sequence
+
+    def _read_verified_history_page(self, session_id: str, *, start_sequence: int,
+                                    limit: int, event_types: tuple[str, ...]):
+        path = self.history_path(session_id)
+        archive = None
+        archive_count = None
+        if path.exists():
+            # Reconcile a genuine interrupted canonical append before taking
+            # the fixed source snapshot. Index cursor alone is not authority.
+            self._ensure_session_indexed(session_id)
+        else:
+            archive = HistoryArchiveStore(self.root)
+            entry = archive.resolve(session_id)
+            if entry is None or entry.session_id != session_id:
+                raise FileNotFoundError(f"Unknown canonical session: {session_id}")
+            path = Path(entry.shard_path)
+            archive_count = entry.event_count
+        stamp = self._jsonl_file_stamp(path)
+        expected, following = self._source_page_identities(
+            session_id, path=path, stamp=stamp, start_sequence=start_sequence,
+            limit=limit, event_types=event_types, archive=archive,
+            archive_count=archive_count)
+        if following == start_sequence:
+            return [], following
+        # The exact page is fixed before the SQL read. A concurrent valid
+        # append is left for the next page, not silently included or skipped.
+        reader = self._iter_history_sqlite if archive is None else archive.iter_events
+        actual = list(reader(session_id, start_sequence=start_sequence,
+                             end_sequence=following - 1, event_types=event_types))
+        if len(actual) != len(expected):
+            raise HistoryCorruptionError("History page index omits or adds canonical events")
+        for event, ref in zip(actual, expected):
+            if (event.session_id != session_id or event.sequence != ref.sequence
+                    or event.hash != ref.hash or event.event_type != ref.event_type):
+                raise HistoryCorruptionError("History page index differs from canonical source")
+            try:
+                verify_event_integrity(event, event.prev_hash)
+            except EventSchemaError as exc:
+                raise HistoryCorruptionError("History page payload integrity failed") from exc
+        return actual, following
+
     def read_history_window(self, session_id: str, *, start_sequence: int, limit: int) -> list[HistoryEvent]:
         if start_sequence <= 0:
             raise ValueError("start_sequence must be positive")
         if limit <= 0:
             raise ValueError("limit must be positive")
-        end_sequence = start_sequence + limit - 1
-        return list(self.iter_history(session_id, start_sequence=start_sequence, end_sequence=end_sequence))
+        events, _ = self._read_verified_history_page(
+            session_id, start_sequence=start_sequence, limit=limit, event_types=())
+        return events
 
     def read_history_event_page(self, session_id: str, *, start_sequence: int,
                                 limit: int, event_types: Iterable[str]) -> tuple[list[HistoryEvent], int]:
-        """Read selected event types while advancing across one exact sequence page.
+        """Return a verified selected page and exact canonical continuation cursor.
 
-        Filter before decoding payloads: transport cursors do not consume the
-        large model prompts and responses stored between their delivery events.
-        Capture the indexed end before querying so an append racing the read is
-        left for the next page, never skipped. Canonical integrity is still
-        reconciled by the same journal/index fence used by full history reads.
+        Warm reads filter before decoding unrelated large payloads. Both
+        membership and returned payload hashes are checked against the
+        verified original source, not a possibly damaged lookup index.
         """
         if start_sequence <= 0 or limit <= 0:
             raise ValueError("start_sequence and limit must be positive")
         selected_types = tuple(dict.fromkeys(event_types))
         if not selected_types:
             raise ValueError("event_types must not be empty")
-        if not self.history_path(session_id).exists():
-            # Archived history retains its existing integrity-checked reader.
-            events = self.read_history_window(session_id, start_sequence=start_sequence, limit=limit)
-            return ([event for event in events if event.event_type in selected_types],
-                    events[-1].sequence + 1 if events else start_sequence)
-        self._ensure_session_indexed(session_id)
-        through = self._sqlite_complete_through(session_id)
-        if through < start_sequence:
-            return [], start_sequence
-        page_end = min(through, start_sequence + limit - 1)
-        events = list(self._iter_history_sqlite(session_id, start_sequence=start_sequence,
-            end_sequence=page_end, event_types=selected_types))
-        return events, page_end + 1
+        return self._read_verified_history_page(
+            session_id, start_sequence=start_sequence, limit=limit, event_types=selected_types)
 
     def has_history_at_or_after(self, session_id: str, sequence: int) -> bool:
         """Check a live cursor without loading an unrelated event payload."""
@@ -1867,6 +2007,8 @@ class HistoryStore:
             self._verified_jsonl_stats[state.session_id] = (event.sequence, now_stamp)
         else:
             self._verified_jsonl_stats.pop(state.session_id, None)
+        self._verified_jsonl_stats.source_index_after_append(
+            state.session_id, source_before, now_stamp, event, len(encoded.encode("utf-8")))
         # Do not let a stale derived state certify a new recovery snapshot:
         # only an exact append to the already verified canonical tail qualifies.
         if recovery_before is not None:
@@ -2024,6 +2166,7 @@ class HistoryStore:
                 shutil.rmtree(session_dir)
             self._verified_jsonl_stats.pop(session_id, None)
             self._verified_jsonl_stats.recovery_put(session_id, None)
+            self._verified_jsonl_stats.source_index_put(session_id, None, None)
         return {**asdict(entry), "artifact_count": artifact_count}
 
     def list_archived_sessions(self) -> list[dict[str, Any]]:

@@ -9,7 +9,7 @@ import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Iterator
 
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.types import HistoryEvent
@@ -141,7 +141,9 @@ class HistoryArchiveStore:
             raise ValueError(f"Archived session name is ambiguous: {ref}")
         return ArchiveEntry(**dict(rows[0])) if rows else None
 
-    def read_events(self, ref: str, *, start_sequence: int = 1, end_sequence: int | None = None) -> list[HistoryEvent]:
+    def iter_events(self, ref: str, *, start_sequence: int = 1,
+                    end_sequence: int | None = None,
+                    event_types: Iterable[str] = ()) -> Iterator[HistoryEvent]:
         entry = self.resolve(ref)
         if entry is None:
             raise FileNotFoundError(f"Unknown archived session: {ref}")
@@ -151,18 +153,26 @@ class HistoryArchiveStore:
         if end_sequence is not None:
             sql += " AND sequence<=?"
             params.append(end_sequence)
+        selected = tuple(dict.fromkeys(event_types))
+        if selected:
+            sql += " AND event_type IN (" + ",".join("?" for _ in selected) + ")"
+            params.extend(selected)
         sql += " ORDER BY sequence"
         with managed_sqlite_connection(uri, uri=True) as connection:
-            rows = connection.execute(sql, params).fetchall()
-        return [
-            HistoryEvent(
-                id=str(row["event_id"]), sequence=int(row["sequence"]), session_id=str(row["session_id"]),
-                timestamp=str(row["timestamp"]), type=str(row["event_type"]), version=1,
-                payload=json.loads(str(row["payload_json"])), metadata=json.loads(str(row["metadata_json"])),
-                prev_hash=row["prev_hash"], hash=str(row["event_hash"]),
-            )
-            for row in rows
-        ]
+            for row in connection.execute(sql, params):
+                yield HistoryEvent(
+                    id=str(row["event_id"]), sequence=int(row["sequence"]),
+                    session_id=str(row["session_id"]), timestamp=str(row["timestamp"]),
+                    type=str(row["event_type"]), version=1,
+                    payload=json.loads(str(row["payload_json"])),
+                    metadata=json.loads(str(row["metadata_json"])),
+                    prev_hash=row["prev_hash"], hash=str(row["event_hash"]),
+                )
+
+    def read_events(self, ref: str, *, start_sequence: int = 1,
+                    end_sequence: int | None = None) -> list[HistoryEvent]:
+        return list(self.iter_events(ref, start_sequence=start_sequence,
+                                    end_sequence=end_sequence))
 
     def search(self, ref: str, query: str, *, limit: int = 8) -> list[dict[str, object]]:
         entry = self.resolve(ref)

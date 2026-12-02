@@ -226,8 +226,16 @@ events. A stale queue row or interrupted update is not fresh authority;
 the controller refuses automatic replay and preserves the original for
 explicit reconciliation. A reconnect limited to retrieving a committed
 answer cannot start a pending request.
-These checks do not certify every non-recovery query against a damaged
-derived index.
+Exact history windows and filtered delivery pages now check both page
+membership and returned payload hashes against canonical event identities.
+The warm cache retains at most sixty-five thousand five hundred and thirty-six
+compact identities per live history root, without retaining full bodies.
+An oversized history is streamed for verification rather than expanding that
+cache; cold reads can still require a complete source scan. Archived pages
+verify the complete event chain and recorded count on a cold read. These
+checks detect missing and changed lookup rows; they do not establish an
+external cryptographic anchor against a fully rewritten archive, certify
+every other search/projection query, or implement selective user deletion.
 
 If metadata preparation fails after a turn has started, the journal
 records a failed terminal outcome with actual committed tool-result
