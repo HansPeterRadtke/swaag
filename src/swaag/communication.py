@@ -61,6 +61,7 @@ from swaag.protocol_adapters import (
 )
 from swaag.runtime import AgentRuntime, BudgetExceededError
 from swaag.model import ModelClientError, ModelQ4MetadataError, ModelQ4UsageError
+from swaag.history import recorded_model_replay_failure
 from swaag.foreground_fast import generate_fast_foreground_response
 from swaag.action import AgentAction, AgentStatus
 from swaag.session_lock import session_execution_lock, session_control_lock
@@ -2515,40 +2516,18 @@ class CommunicationService:
         return reversed(recorded)
 
     @staticmethod
-    def _reject_recorded_booked_failure(history, session_id: str, control_id: str) -> None:
-        """Fence the exact failed receipt, including an unconsumed preflight.
-
-        Read only the exact receipt's linked failure evidence. Its authority
-        survives a runtime/profile change; the current model cannot erase
-        an earlier rejection. A pending failed receipt stays visible rather
-        than being silently discarded or relabeled as an accepted decision.
-        """
-        for event in history.iter_history_reverse(
-            session_id, event_types=("turn_finished", "model_call_failed",
-                                     "orchestrator_interaction_unavailable"),
-            receipt_control_id=control_id,
-        ):
-            payload = event.payload
-            terminal = (event.event_type == "turn_finished"
-                        and payload.get("termination_reason") in
-                            {"booked_metadata_failure", "booked_usage_failure"})
-            rejected_response = (event.event_type == "model_call_failed"
-                                 and payload.get("error_type") == "ModelQ4UsageError"
-                                 and payload.get("automatic_retry_suppressed") is True)
-            fast_failure = (event.event_type == "orchestrator_interaction_unavailable"
-                            and payload.get("booked_failure_no_replay") is True)
-            linked_controls = payload.get("terminal_control_ids")
-            if (((terminal or rejected_response) and isinstance(linked_controls, list)
-                    and control_id in linked_controls)
-                    or fast_failure and payload.get("control_id") == control_id):
-                raise RuntimeError("The original receipt has a recorded Q4 failure; automatic replay refused.")
+    def _reject_recorded_model_failure(history, session_id: str, control_id: str) -> None:
+        """Fence the exact original using its durable model failure evidence."""
+        if recorded_model_replay_failure(
+                history, session_id, control_id=control_id) is not None:
+            raise RuntimeError("The original receipt has a recorded model failure; automatic replay refused.")
 
     def _process_orchestrator_receipt(self, receipt: dict[str, Any], *, allow_resume: bool = True) -> dict[str, str]:
         runtime = self.orchestrator_runtime
         with session_execution_lock(runtime.history, str(receipt["session_id"])):
             while True:
                 state = self._orchestrator_state()
-                self._reject_recorded_booked_failure(
+                self._reject_recorded_model_failure(
                     runtime.history, state.session_id, str(receipt["control_id"]))
                 pending = [item for item in runtime.history.list_pending_control_messages(state.session_id)
                            if item.get("source") == "orchestrator_user"]
@@ -2599,7 +2578,7 @@ class CommunicationService:
                 # File-lock acquisition is not FIFO. Drain durable receipt order,
                 # including requests left pending after a failed connection/run.
                 if pending[0]["control_id"] != receipt["control_id"]:
-                    self._reject_recorded_booked_failure(
+                    self._reject_recorded_model_failure(
                         runtime.history, state.session_id, str(pending[0]["control_id"]))
                 result = self._orchestrator_message_locked(pending[0])
                 if pending[0]["control_id"] == receipt["control_id"]:
@@ -2665,8 +2644,14 @@ class CommunicationService:
             raise
         except (ValueError, ModelClientError, BudgetExceededError,
                 sqlite3.Error, OSError, PromptInstructionStoreError) as exc:
-            # A failed optional fast layer never loses the original request.
-            # The full orchestrator is the safe fallback for the same receipt.
+            # Metadata preparation or a *completed* malformed response may
+            # decline the quick stage. A sent/uncertain inference or an exact
+            # receipt admission refusal must not dispatch the deeper stage.
+            if recorded_model_replay_failure(
+                    runtime.history, state.session_id,
+                    control_id=str(receipt["control_id"])) is not None:
+                raise
+            # The full orchestrator is a fallback only for a safe decline.
             runtime.history.record_event(state, "orchestrator_interaction_unavailable", {
                 "message": str(receipt["message"]), "error": str(exc),
                 "error_type": type(exc).__name__,
@@ -2783,9 +2768,9 @@ class CommunicationService:
                 if request is not None:
                     preemptions.append((runtime, request))
             try:
-                receipt_scope = (self.orchestrator_runtime.booked_receipt_scope(
+                receipt_scope = self.orchestrator_runtime.model_receipt_scope(
                     state.session_id, (str(receipt["control_id"]), *resumed_control_ids)
-                ) if self.orchestrator_runtime.config.model.core_q4_required else nullcontext())
+                )
                 with self.orchestrator_runtime.inference_priority(
                     self.runtime.config.communication.orchestrator_priority, source="user_orchestrator"
                 ), receipt_scope:

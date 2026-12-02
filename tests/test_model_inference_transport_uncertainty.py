@@ -148,3 +148,81 @@ def test_model_tokenization_readonly_transport_classifier_retains_safe_metadata_
     # The controller selects a different classifier for read-only metadata.
     assert model_service_unavailable(requests.Timeout('idempotent tokenization'))
     assert model_service_unavailable(requests.ConnectionError('idempotent props query'))
+
+
+@pytest.mark.parametrize("fast_stage", [True, False])
+@pytest.mark.parametrize("failure_factory", [
+    lambda: ModelInferenceEffectUncertainError("provider outcome unknown"),
+    lambda: ModelStreamProtocolError("incomplete original stream"),
+    lambda: requests.ReadTimeout("original POST timed out"),
+    lambda: ModelBackendSlotAdmissionError("explicit admission refusal"),
+], ids=["uncertain", "incomplete_stream", "read_timeout", "admission_refusal"])
+def test_foreground_never_falls_back_or_reconnects_after_unverified_model_effect(
+        make_config, fast_stage, failure_factory):
+    from swaag.communication import CommunicationService
+    from tests.test_fast_foreground_reply import setup, fast
+    failure = failure_factory()
+    def fail(_payload):
+        raise failure
+    service,runtime,client=setup(make_config,[
+        fail, _action(message="Incorrect automatic retry"), fast("answer","Incorrect replay")
+    ])
+    runtime.config.communication.fast_initial_reply=fast_stage
+    try:
+        receipt=service._receive_orchestrator_message("Do not replay this original.",control_id="original_failure")
+        with pytest.raises(type(failure)):
+            service._process_orchestrator_receipt(receipt)
+        assert len(client.requests)==1
+        rows=runtime.history.read_history(receipt["session_id"])
+        failed=[e for e in rows if e.event_type=="model_call_failed"]
+        assert len(failed)==1
+        assert failed[0].payload["terminal_control_ids"]==["original_failure"]
+        assert not any(e.event_type in ("model_response_received","tool_called","turn_finished","assistant_progress") for e in rows)
+        with pytest.raises(RuntimeError,match="automatic replay refused"):
+            service._process_orchestrator_receipt(receipt)
+        assert len(client.requests)==1
+        # Independently reopened runtime with the same durable history.
+        later_client=FakeModelClient([fast("answer","Incorrect replay after restart")])
+        later_runtime=AgentRuntime(runtime.config,model_client=later_client)
+        later_service=CommunicationService(later_runtime,orchestrator_runtime=later_runtime)
+        try:
+            with pytest.raises(RuntimeError,match="automatic replay refused"):
+                later_service._process_orchestrator_receipt(receipt)
+            assert not later_client.requests
+        finally:
+            later_service.close()
+    finally:
+        service.close()
+
+
+@pytest.mark.parametrize("entry", ["resume", "pending_controls"])
+def test_direct_session_continuation_does_not_replay_recorded_uncertain_effect(make_config,entry):
+    def fail(_payload):
+        raise ModelInferenceEffectUncertainError("original delivery unknown")
+    cfg=make_config(model__context_limit=32000,model__max_retries=0)
+    original=FakeModelClient([fail])
+    runtime=AgentRuntime(cfg,model_client=original)
+    state=runtime.create_or_load_session()
+    with pytest.raises(ModelInferenceEffectUncertainError):
+        runtime.run_turn_in_session(state,"Original task with unverified delivery.")
+    assert len(original.requests)==1
+    fresh_client=FakeModelClient([_action(message="Incorrect resumed answer")])
+    fresh=AgentRuntime(cfg,model_client=fresh_client)
+    state=fresh.history.rebuild_from_history(state.session_id)
+    before=[(e.sequence,e.hash) for e in fresh.history.read_history(state.session_id)]
+    if entry=="pending_controls":
+        fresh.history.enqueue_control_message(state.session_id,"Reconsider original task",source="test")
+    with pytest.raises(ValueError,match="uncertain|unverified|replay"):
+        if entry=="resume":
+            fresh.resume_turn_in_session(state,"Original task with unverified delivery.")
+        else:
+            fresh.run_pending_controls_in_session(state)
+    assert not fresh_client.requests
+    assert [(e.sequence,e.hash) for e in fresh.history.read_history(state.session_id)]==before
+    assert fresh.history.read_active_run(state.session_id) is None
+    if entry=="pending_controls":
+        assert len(fresh.history.list_pending_control_messages(state.session_id))==1
+    # A separately authorized new session is not the failed original.
+    independent=fresh.create_or_load_session()
+    assert fresh.run_turn_in_session(independent,"Distinct permitted task.").assistant_text=="Incorrect resumed answer"
+    assert len(fresh_client.requests)==1

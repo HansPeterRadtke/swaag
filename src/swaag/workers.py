@@ -21,6 +21,7 @@ from swaag.capacity import positive_capacity, require_capacity
 from swaag.delegated_tools import DelegatedToolInputRequired
 from swaag.preemption import ModelCallStateChanged, RunCancellationRequested
 from swaag.runtime import AgentRuntime
+from swaag.history import model_failure_requires_reconciliation
 from swaag.scheduler import WakeupStore
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.structured_output import (
@@ -752,12 +753,7 @@ class WorkerManager:
                 )
                 if definitive_pre_send:
                     outstanding.discard(call_id)
-                elif (
-                    payload.get("model_http_request_sent") is True
-                    or payload.get("model_http_request_sent") == "unknown"
-                    or payload.get("provider_effect_uncertain") is True
-                    or payload.get("automatic_retry_suppressed") is True
-                ):
+                elif model_failure_requires_reconciliation(payload):
                     uncertain.add(call_id)
         if outstanding or uncertain or missing_id:
             raise ValueError(

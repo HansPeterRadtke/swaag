@@ -76,6 +76,7 @@ from swaag.grammar import (
     tool_result_projection_contract,
     yes_no_contract,
 )
+from swaag.history import recorded_model_replay_failure
 from swaag.history import HistoryInvariantError, HistoryStore
 from swaag.structured_output import decode_caller_terminal_json
 from swaag.heartbeat import heartbeat_payload, systemd_notify
@@ -409,21 +410,24 @@ class AgentRuntime:
                 self._inference_context.value = previous
 
     @contextmanager
-    def booked_receipt_scope(self, session_id: str, control_ids: tuple[str, ...]) -> Iterator[None]:
-        """Bind exact caller receipts to booked response rejection evidence.
+    def model_receipt_scope(self, session_id: str, control_ids: tuple[str, ...]) -> Iterator[None]:
+        """Bind exact caller receipts to durable inference failure evidence.
 
         This thread-local scope carries no model prompt content or authority.
-        Only the orchestrator's current session can use the binding.
+        Nested entry points preserve the same session's existing binding.
         """
-        previous = getattr(self._inference_context, "booked_receipt", None)
-        self._inference_context.booked_receipt = (session_id, tuple(control_ids))
+        previous = getattr(self._inference_context, "model_receipt", None)
+        controls = set(control_ids)
+        if previous and previous[0] == session_id:
+            controls.update(previous[1])
+        self._inference_context.model_receipt = (session_id, tuple(sorted(controls)))
         try:
             yield
         finally:
-            self._inference_context.booked_receipt = previous
+            self._inference_context.model_receipt = previous
 
-    def _booked_failure_control_ids(self, state: SessionState) -> list[str]:
-        bound = getattr(self._inference_context, "booked_receipt", None)
+    def _model_failure_control_ids(self, state: SessionState) -> list[str]:
+        bound = getattr(self._inference_context, "model_receipt", None)
         controls = set(bound[1]) if bound and bound[0] == state.session_id else set()
         # A long authoritative turn may have accepted further user controls.
         # Only controls since its exact active turn boundary belong here.
@@ -616,6 +620,27 @@ class AgentRuntime:
             allow_silent_completion=allow_silent_completion,
         )
 
+    def _require_recorded_model_recovery_safe(self, state: SessionState) -> None:
+        if recorded_model_replay_failure(self.history, state.session_id) is not None:
+            raise ValueError(
+                "Session has an unverified, rejected or uncertain original model request; "
+                "no automatic replay or continuation without independent reconciliation"
+            )
+
+    def _require_pending_receipts_replay_safe(
+        self, state: SessionState, control_id: str | None = None,
+    ) -> None:
+        # A lower-level new-turn API must not consume a rejected foreground
+        # receipt that remains pending for explicit resolution.
+        ids = {control_id} if control_id else set()
+        ids.update(item["control_id"] for item in
+                   self.history.list_pending_control_messages(state.session_id)
+                   if item.get("source") == "orchestrator_user")
+        for exact in ids:
+            if recorded_model_replay_failure(
+                    self.history, state.session_id, control_id=exact) is not None:
+                raise ValueError("The original receipt has a recorded model failure; automatic replay refused.")
+
     @exclusive_session_turn
     def run_turn_in_session(
         self,
@@ -631,6 +656,7 @@ class AgentRuntime:
         # a new run so stale in-memory sequence counters cannot reject the next
         # legitimate event.
         self._refresh_state_from_history(state)
+        self._require_pending_receipts_replay_safe(state, user_control_id)
         run_id = f"{state.session_id}:{new_id('run')}"
         self.history.set_active_run(state.session_id, run_id=run_id, user_text=user_text)
         self._heartbeat(
@@ -641,7 +667,9 @@ class AgentRuntime:
             detail="turn starting",
             operation_kind="worker_turn",
         )
-        with self.telemetry.agent_invocation(
+        with self.model_receipt_scope(
+            state.session_id, (user_control_id,) if user_control_id else (),
+        ), self.telemetry.agent_invocation(
             session_id=state.session_id,
             run_id=run_id,
             model_name=self.config.model.model_identity,
@@ -701,6 +729,8 @@ class AgentRuntime:
         objective = original_request
         if not objective.strip():
             raise ValueError("original_request must not be empty")
+        self._require_recorded_model_recovery_safe(state)
+        self._require_pending_receipts_replay_safe(state)
         run_id = f"{state.session_id}:{new_id('run')}"
         self.history.set_active_run(state.session_id, run_id=run_id, user_text=objective)
         self._heartbeat(
@@ -711,7 +741,9 @@ class AgentRuntime:
             detail="resuming turn",
             operation_kind="worker_turn",
         )
-        with self.telemetry.agent_invocation(
+        with self.model_receipt_scope(
+            state.session_id, resumed_control_ids,
+        ), self.telemetry.agent_invocation(
             session_id=state.session_id,
             run_id=run_id,
             model_name=self.config.model.model_identity,
@@ -769,6 +801,8 @@ class AgentRuntime:
         original_request = next((message.content for message in reversed(state.messages) if message.role == "user" and message.content.strip()), "")
         if not original_request:
             return None
+        self._require_recorded_model_recovery_safe(state)
+        self._require_pending_receipts_replay_safe(state)
         run_id = f"{state.session_id}:{new_id('run')}"
         self.history.set_active_run(state.session_id, run_id=run_id, user_text=original_request)
         self._heartbeat(
@@ -10420,7 +10454,7 @@ class AgentRuntime:
                     "provider_response_received": True,
                     "completion_result_verified": False,
                     "automatic_retry_suppressed": True,
-                    "terminal_control_ids": self._booked_failure_control_ids(state),
+                    "terminal_control_ids": self._model_failure_control_ids(state),
                     "rejected_completion": to_jsonable(exc.completion),
                 })
                 guard.require_all("model_request_sent", "model_call_failed")
@@ -10474,11 +10508,14 @@ class AgentRuntime:
                     # blindly replayed as a transient timeout. Preserve the
                     # complete request construction and the explicit no-effect
                     # boundary in the original durable session history.
+                    controls = self._model_failure_control_ids(state)
                     guard.record("model_call_failed", {
                         "call_id": call_id,
                         "kind": prepared.assembly.kind,
                         "prompt_mode": prepared.prompt_mode,
                         "attempt": total_attempt,
+                        "terminal_control_ids": controls,
+                        "receipt_no_replay": bool(controls),
                         "error": "backend_slot_admission_refused_before_send",
                         "error_type": type(exc).__name__,
                         "model_http_request_sent": False,
@@ -10506,6 +10543,7 @@ class AgentRuntime:
                         "attempt": total_attempt,
                         "error": "provider_native_tool_calls_without_authorized_adapter",
                         "error_type": type(exc).__name__,
+                        "terminal_control_ids": self._model_failure_control_ids(state),
                         "provider_native_tool_detail": exc.detail,
                         "provider_native_prompt_tokens_reported": exc.native_prompt_tokens_reported,
                         "provider_native_completion_tokens_reported": exc.native_completion_tokens_reported,
@@ -10552,6 +10590,7 @@ class AgentRuntime:
                         "attempt": total_attempt,
                         "error": "model_generation_wall_deadline_exceeded",
                         "error_type": type(exc).__name__,
+                        "terminal_control_ids": self._model_failure_control_ids(state),
                         "model_http_request_sent": True,
                         "completion_result_verified": False,
                         "automatic_retry_suppressed": True,
@@ -10581,6 +10620,7 @@ class AgentRuntime:
                         "attempt": total_attempt,
                         "error": "model_inference_transport_effect_uncertain_no_retry",
                         "error_type": type(exc).__name__,
+                        "terminal_control_ids": self._model_failure_control_ids(state),
                         "model_http_request_sent": "unknown",
                         "provider_effect_uncertain": True,
                         "completion_result_verified": False,

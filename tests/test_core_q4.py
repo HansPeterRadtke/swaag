@@ -789,7 +789,7 @@ def test_booked_usage_rejection_fences_exact_orchestrator_receipt(make_config, f
                 def iter_history_reverse(self, *args, **kwargs):
                     yield failure[0]
             with pytest.raises(RuntimeError,match="automatic replay refused"):
-                service._reject_recorded_booked_failure(BeforeTerminalHistory(), receipt["session_id"],"usage_refusal")
-            service._reject_recorded_booked_failure(BeforeTerminalHistory(), receipt["session_id"],"another_receipt")
+                service._reject_recorded_model_failure(BeforeTerminalHistory(), receipt["session_id"],"usage_refusal")
+            service._reject_recorded_model_failure(BeforeTerminalHistory(), receipt["session_id"],"another_receipt")
         finally:
             service.close()

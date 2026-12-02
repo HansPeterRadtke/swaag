@@ -54,6 +54,54 @@ class HistoryInvariantError(RuntimeError):
     pass
 
 
+def model_failure_requires_reconciliation(payload: dict[str, Any]) -> bool:
+    """A sent/unknown or explicitly suppressed original cannot auto-replay."""
+    return (
+        payload.get("model_http_request_sent") is True
+        or payload.get("model_http_request_sent") == "unknown"
+        or payload.get("provider_effect_uncertain") is True
+        or payload.get("automatic_retry_suppressed") is True
+    )
+
+
+def recorded_model_replay_failure(history, session_id: str, *,
+                                  control_id: str | None = None) -> HistoryEvent | None:
+    """Find durable no-replay evidence, not a current model availability guess.
+
+    Exact receipt lookup is scoped to its original linkage. Automatic session
+    continuation is conservative across its own recorded failures; a distinct
+    explicitly authorized new session remains possible. An unlinked legacy
+    pre-send failure is not reclassified as a sent inference.
+    """
+    for event in history.iter_history_reverse(
+        session_id, event_types=("turn_finished", "model_call_failed",
+                                 "orchestrator_interaction_unavailable"),
+        receipt_control_id=control_id,
+    ):
+        payload = event.payload
+        ids = payload.get("terminal_control_ids")
+        linked = isinstance(ids, list) and any(
+            isinstance(value, str) and value for value in ids
+        )
+        exact = linked and control_id in ids if control_id is not None else linked
+        direct = payload.get("control_id")
+        if control_id is not None and not (exact or direct == control_id):
+            continue
+        if event.event_type == "model_call_failed":
+            if (model_failure_requires_reconciliation(payload)
+                    or linked and payload.get("receipt_no_replay") is True):
+                return event
+        elif (event.event_type == "turn_finished" and linked
+              and payload.get("termination_reason") in
+                  {"booked_metadata_failure", "booked_usage_failure"}):
+            return event
+        elif (event.event_type == "orchestrator_interaction_unavailable"
+              and isinstance(direct, str) and direct
+              and payload.get("booked_failure_no_replay") is True):
+            return event
+    return None
+
+
 CHECKPOINT_FILE_NAME = "checkpoint.json"
 ACTIVE_RUN_FILE_NAME = "active_run.json"
 CONTROL_INBOX_DIR_NAME = "control_inbox"

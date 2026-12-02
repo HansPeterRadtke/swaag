@@ -95,7 +95,7 @@ def test_booked_receipt_failure_survives_generic_runtime_reopen(make_config, fai
         assert not client.requests
         assert any(x["control_id"] == control for x in
                    runtime.history.list_pending_control_messages(receipt["session_id"]))
-        service._reject_recorded_booked_failure(runtime.history, receipt["session_id"],
+        service._reject_recorded_model_failure(runtime.history, receipt["session_id"],
                                                 "other_receipt")
         later = service._receive_orchestrator_message("Later request", control_id="later_receipt")
         pending = runtime.history.list_pending_control_messages(receipt["session_id"])
