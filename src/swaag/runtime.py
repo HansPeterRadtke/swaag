@@ -644,10 +644,15 @@ class AgentRuntime:
     ) -> None:
         # A lower-level new-turn API must not consume a rejected foreground
         # receipt that remains pending for explicit resolution.
+        pending = self.history.list_pending_control_messages(state.session_id)
+        self.history.require_unprocessed_control_ids(
+            state.session_id, (item["control_id"] for item in pending)
+        )
         ids = {control_id} if control_id else set()
-        ids.update(item["control_id"] for item in
-                   self.history.list_pending_control_messages(state.session_id)
+        ids.update(item["control_id"] for item in pending
                    if item.get("source") == "orchestrator_user")
+        if control_id:
+            self.history.require_unprocessed_control_ids(state.session_id, (control_id,))
         if ids and check_unresolved and self.history.has_unresolved_model_request(state.session_id):
             raise ValueError("Session has an unverified original model request; automatic replay refused.")
         for exact in ids:
@@ -2193,6 +2198,9 @@ class AgentRuntime:
         self, state: SessionState, *, pending_payloads: list[dict[str, Any]],
         selected_action: AgentAction,
     ) -> None:
+        self.history.require_unprocessed_control_ids(
+            state.session_id, (str(payload.get("control_id", "")) for payload in pending_payloads)
+        )
         for payload in pending_payloads:
             control_id = str(payload.get("control_id", ""))
             message = str(payload.get("message", ""))

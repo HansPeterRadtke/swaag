@@ -219,7 +219,13 @@ verifies the selected index rows against the canonical event identities
 and payload hashes before returning an answer. Archives use the exact
 canonical source and require full readback before removal of active
 history; an archived session identifier cannot silently create a new
-active history. An independently authorized new session remains possible.
+active history, including through the low-level create API. An independently
+authorized new session remains possible. Before executing pending controls,
+the controller checks their exact identities against canonical processed
+events. A stale queue row or interrupted update is not fresh authority;
+the controller refuses automatic replay and preserves the original for
+explicit reconciliation. A reconnect limited to retrieving a committed
+answer cannot start a pending request.
 These checks do not certify every non-recovery query against a damaged
 derived index.
 

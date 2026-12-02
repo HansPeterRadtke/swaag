@@ -643,6 +643,14 @@ class HistoryStore:
         session_name_source: str = "placeholder",
     ) -> SessionState:
         session_id = session_id or new_id("session")
+        # A caller of the low-level create API is not allowed to start a new
+        # history under an existing or archived identity. Archived originals
+        # retain their authority even after active storage has been removed.
+        if self.history_path(session_id).exists():
+            raise HistoryInvariantError("Existing session identity cannot be recreated")
+        archived = HistoryArchiveStore(self.root).resolve(session_id)
+        if archived is not None and archived.session_id == session_id:
+            raise ValueError("Archived session is immutable; use a distinct new session")
         final_name = (session_name or "").strip() or _default_session_name(session_id)
         state = SessionState(
             session_id=session_id,
@@ -670,10 +678,6 @@ class HistoryStore:
     def create_or_load(self, *, config_fingerprint: str, model_base_url: str, session_id: str | None = None) -> SessionState:
         if session_id and self.history_path(session_id).exists():
             return self.rebuild_from_history(session_id, write_projections=False)
-        if session_id:
-            archived = HistoryArchiveStore(self.root).resolve(session_id)
-            if archived is not None and archived.session_id == session_id:
-                raise ValueError("Archived session is immutable; use a distinct new session")
         return self.create(config_fingerprint=config_fingerprint, model_base_url=model_base_url, session_id=session_id)
 
     def create_or_load_user_session(
@@ -1366,6 +1370,26 @@ class HistoryStore:
         if archived_count is None:
             self._verified_jsonl_stats.recovery_put(session_id, result)
         return result.rows
+
+    def require_unprocessed_control_ids(self, session_id: str, control_ids: Iterable[str]) -> None:
+        """Fence inconsistent pending state against the original commit journal.
+
+        A crash between recording control_message_processed and updating the
+        queue, or a stale queue restore, is not a fresh accepted instruction.
+        Do not silently rewrite the queue: the action outcome may be unknown.
+        Call at the execution/consumption boundary, not during passive status
+        reads that may race a legitimate commit.
+        """
+        wanted = set(control_ids)
+        if not wanted:
+            return
+        for row in self._canonical_recovery_rows(session_id):
+            if (row.ref.event_type == "control_message_processed"
+                    and row.payload().get("control_id") in wanted):
+                raise HistoryCorruptionError(
+                    "Pending receipt contradicts canonical processed evidence; "
+                    "automatic replay refused pending reconciliation"
+                )
 
     def iter_verified_receipt_events_reverse(self, session_id: str) -> Iterator[HistoryEvent]:
         """Retrieve exact receipt lifecycle events, with canonical identity checks.

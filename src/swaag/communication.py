@@ -2532,6 +2532,9 @@ class CommunicationService:
                     runtime.history, state.session_id, str(receipt["control_id"]))
                 pending = [item for item in runtime.history.list_pending_control_messages(state.session_id)
                            if item.get("source") == "orchestrator_user"]
+                runtime.history.require_unprocessed_control_ids(
+                    state.session_id, (item["control_id"] for item in pending)
+                )
                 if not any(item["control_id"] == receipt["control_id"] for item in pending):
                     # The active planner may already have reconciled this exact
                     # message. Reuse its committed answer; never execute it twice.
@@ -2577,6 +2580,8 @@ class CommunicationService:
                         receipt, resume_request=str(turn.payload["user_text"]),
                         resumed_control_ids=tuple(sorted(controls)),
                     )
+                if not allow_resume:
+                    raise RuntimeError("Reconnect cannot execute a pending receipt; outcome requires inspection.")
                 # File-lock acquisition is not FIFO. Drain durable receipt order,
                 # including requests left pending after a failed connection/run.
                 if pending[0]["control_id"] != receipt["control_id"]:
