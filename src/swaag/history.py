@@ -1276,6 +1276,7 @@ class HistoryStore:
         with path.open("r", encoding="utf-8") as handle:
             seen_ids: set[str] = set()
             prev_hash: str | None = None
+            expected_sequence = 1
             for line_number, line in enumerate(handle, start=1):
                 if not line.strip():
                     continue
@@ -1291,6 +1292,9 @@ class HistoryStore:
                     verify_event_integrity(event, prev_hash)
                 except EventSchemaError as exc:
                     raise HistoryCorruptionError(f"Invalid history event at line {line_number} in {path}: {exc}") from exc
+                if event.session_id != session_id or event.sequence != expected_sequence:
+                    raise HistoryCorruptionError("Canonical history source is mixed, missing or reordered")
+                expected_sequence += 1
                 if event.id in seen_ids:
                     raise HistoryCorruptionError(f"Duplicate history event id at line {line_number} in {path}: {event.id}")
                 seen_ids.add(event.id)
@@ -2270,6 +2274,45 @@ class HistoryStore:
     def list_archived_sessions(self) -> list[dict[str, Any]]:
         return [asdict(item) for item in HistoryArchiveStore(self.root).list_entries()]
 
+    def _verify_history_search_candidates(self, session_id: str,
+                                          candidates: list[HistoryEvent]) -> None:
+        if not candidates:
+            return
+        path, stamp, archive, archive_count = self._history_source(session_id)
+        sequences = {event.sequence for event in candidates}
+        cached = self._verified_jsonl_stats.source_snapshot_get(
+            session_id, stamp, archive_count)
+        if cached is not None:
+            refs = {seq: cached[seq - 1] for seq in sequences
+                    if 1 <= seq <= len(cached)}
+        else:
+            refs = {}
+            cache: list[_SourceEventRef] | None = []
+            weight = 0
+            for event in self._iter_verified_source_events(
+                session_id, path=path, stamp=stamp, archive=archive,
+                archive_count=archive_count
+            ):
+                ref = _source_event_ref(event)
+                if event.sequence in sequences:
+                    refs[event.sequence] = ref
+                weight += 1 + len(ref.receipt_keys)
+                if cache is not None:
+                    if weight <= _SOURCE_IDENTITY_CACHE_LIMIT:
+                        cache.append(ref)
+                    else:
+                        cache = None
+            self._verified_jsonl_stats.source_index_put(session_id, stamp, cache)
+        for event in candidates:
+            ref = refs.get(event.sequence)
+            if (ref is None or event.session_id != session_id
+                    or event.hash != ref.hash or event.event_type != ref.event_type):
+                raise HistoryCorruptionError("History search candidate differs from canonical source")
+            try:
+                verify_event_integrity(event, event.prev_hash)
+            except EventSchemaError as exc:
+                raise HistoryCorruptionError("History search candidate payload integrity failed") from exc
+
     def query_history_details(
         self,
         session_ref: str | None,
@@ -2300,7 +2343,10 @@ class HistoryStore:
             result_limit_reached = candidate_limit_reached or len(hits) > max_results
             hits = hits[:max_results]
             sequences = {int(item["sequence"]) for item in hits}
-            events = {event.sequence: event for event in archive_store.read_events(session_id) if event.sequence in sequences}
+            events = {event.sequence: event for event in self.iter_history(session_id)
+                      if event.sequence in sequences}
+            if set(events) != sequences:
+                raise HistoryCorruptionError("Archived search points to missing canonical events")
             archive_tokens = [
                 token for token in re.findall(r"[A-Za-z0-9_./:-]+", query.casefold())
                 if len(token) >= 2
@@ -2406,7 +2452,9 @@ class HistoryStore:
                 ]
             except sqlite3.Error:
                 candidates = []
-        if not candidates:
+        if candidates:
+            self._verify_history_search_candidates(session_id, candidates)
+        else:
             candidates = list(self.iter_history(session_id, end_sequence=end_sequence))
         ranked: list[tuple[int, HistoryEvent, str]] = []
         for event in candidates:
