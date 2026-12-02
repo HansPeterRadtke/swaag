@@ -3,12 +3,16 @@ from __future__ import annotations
 from contextlib import AbstractContextManager
 from collections import OrderedDict
 
+import hashlib
 import json
+import struct
+import tempfile
 import os
 import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from itertools import zip_longest
 from threading import Lock
 from typing import Any, Callable, Iterable, Iterator
 from weakref import WeakValueDictionary
@@ -348,10 +352,38 @@ def _bounded_search_preview(
 _SOURCE_IDENTITY_CACHE_LIMIT = 65536
 
 
+@dataclass(frozen=True, slots=True)
+class _SourceEventRef:
+    sequence: int
+    hash: str
+    event_type: str
+    receipt_keys: frozenset[bytes]
+
+
+def _receipt_key(value: str) -> bytes:
+    return hashlib.sha256(value.encode("utf-8")).digest()
+
+
+def _source_event_ref(event: HistoryEvent) -> _SourceEventRef:
+    direct = event.payload.get("control_id")
+    terminal = event.payload.get("terminal_control_ids")
+    ids = {_receipt_key(direct)} if isinstance(direct, str) else set()
+    if isinstance(terminal, list):
+        ids.update(_receipt_key(value) for value in terminal if isinstance(value, str))
+    return _SourceEventRef(event.sequence, event.hash, event.event_type, frozenset(ids))
+
+
 @dataclass(slots=True)
 class _SourceIdentityIndex:
     stamp: tuple[int, int, int, int, int]
-    refs: list[RecoveryEventRef]
+    refs: list[_SourceEventRef]
+    weight: int
+
+
+@dataclass(frozen=True, slots=True)
+class _TrustedCheckpoint:
+    stamp: tuple[int, int, int, int, int]
+    digest: bytes
 
 
 class _VerifiedJsonlStats(dict[str, tuple[int, tuple[int, int, int, int, int]]]):
@@ -362,10 +394,34 @@ class _VerifiedJsonlStats(dict[str, tuple[int, tuple[int, int, int, int, int]]])
         self.recovery: OrderedDict[str, _RecoverySnapshot] = OrderedDict()
         self.recovery_lock = Lock()
         self.source_indexes: OrderedDict[str, _SourceIdentityIndex] = OrderedDict()
+        self.checkpoint_digests: OrderedDict[str, _TrustedCheckpoint] = OrderedDict()
+
+    def checkpoint_get(self, session_id: str) -> _TrustedCheckpoint | None:
+        with self.recovery_lock:
+            value = self.checkpoint_digests.get(session_id)
+            if value is not None:
+                self.checkpoint_digests.move_to_end(session_id)
+            return value
+
+    def checkpoint_put(self, session_id: str, value: _TrustedCheckpoint) -> None:
+        with self.recovery_lock:
+            self.checkpoint_digests[session_id] = value
+            self.checkpoint_digests.move_to_end(session_id)
+            while len(self.checkpoint_digests) > 64:
+                self.checkpoint_digests.popitem(last=False)
+
+    def source_snapshot_get(self, session_id: str, stamp, archive_count: int | None):
+        with self.recovery_lock:
+            index = self.source_indexes.get(session_id)
+            if (index is None or index.stamp != stamp or
+                    (archive_count is not None and len(index.refs) != archive_count)):
+                return None
+            self.source_indexes.move_to_end(session_id)
+            return tuple(index.refs)
 
     def _trim_source_indexes(self) -> None:
         while (len(self.source_indexes) > 64 or
-               sum(len(item.refs) for item in self.source_indexes.values())
+               sum(item.weight for item in self.source_indexes.values())
                    > _SOURCE_IDENTITY_CACHE_LIMIT):
             self.source_indexes.popitem(last=False)
 
@@ -385,27 +441,30 @@ class _VerifiedJsonlStats(dict[str, tuple[int, tuple[int, int, int, int, int]]])
             refs = index.refs[start - 1:end]
             return [ref for ref in refs if not types or ref.event_type in types], end + 1
 
-    def source_index_put(self, session_id: str, stamp, refs: list[RecoveryEventRef] | None) -> None:
+    def source_index_put(self, session_id: str, stamp, refs: list[_SourceEventRef] | None) -> None:
         with self.recovery_lock:
             self.source_indexes.pop(session_id, None)
-            if refs is not None and len(refs) <= _SOURCE_IDENTITY_CACHE_LIMIT:
-                self.source_indexes[session_id] = _SourceIdentityIndex(stamp, refs)
-                self._trim_source_indexes()
+            if refs is not None:
+                weight = sum(1 + len(ref.receipt_keys) for ref in refs)
+                if weight <= _SOURCE_IDENTITY_CACHE_LIMIT:
+                    self.source_indexes[session_id] = _SourceIdentityIndex(stamp, refs, weight)
+                    self._trim_source_indexes()
 
     def source_index_after_append(self, session_id: str, before, after,
                                   event: HistoryEvent, added_bytes: int) -> None:
         with self.recovery_lock:
             index = self.source_indexes.get(session_id)
-            ref = RecoveryEventRef(event.sequence, event.hash, event.event_type)
+            ref = _source_event_ref(event)
             if (before is None and event.sequence == 1 and event.prev_hash is None
                     and after[2] == added_bytes):
-                self.source_indexes[session_id] = _SourceIdentityIndex(after, [ref])
+                self.source_indexes[session_id] = _SourceIdentityIndex(after, [ref], 1 + len(ref.receipt_keys))
             elif (index is not None and index.stamp == before
                   and len(index.refs) == event.sequence - 1
                   and index.refs and index.refs[-1].hash == event.prev_hash
                   and before[:2] == after[:2]
                   and after[2] == before[2] + added_bytes):
                 index.refs.append(ref)
+                index.weight += 1 + len(ref.receipt_keys)
                 index.stamp = after
             else:
                 self.source_indexes.pop(session_id, None)
@@ -631,6 +690,8 @@ class HistoryStore:
         start_sequence: int = 1,
         end_sequence: int | None = None,
         event_types: Iterable[str] = (),
+        reverse: bool = False,
+        receipt_control_id: str | None = None,
     ) -> Iterator[HistoryEvent]:
         sql = (
             "SELECT session_id, sequence, event_id, timestamp, event_type, payload_json, "
@@ -644,7 +705,15 @@ class HistoryStore:
         if selected_types:
             sql += " AND event_type IN (" + ",".join("?" for _ in selected_types) + ")"
             params.extend(selected_types)
-        sql += " ORDER BY sequence"
+        if receipt_control_id is not None:
+            sql += (
+                " AND (json_extract(payload_json, '$.control_id')=?"
+                " OR (json_type(payload_json, '$.terminal_control_ids')='array'"
+                " AND EXISTS (SELECT 1 FROM json_each(payload_json, '$.terminal_control_ids')"
+                " WHERE type='text' AND value=?)))"
+            )
+            params.extend((receipt_control_id, receipt_control_id))
+        sql += " ORDER BY sequence DESC" if reverse else " ORDER BY sequence"
         with self._sqlite_connect() as connection:
             for row in connection.execute(sql, params):
                 yield HistoryEvent(
@@ -1239,28 +1308,8 @@ class HistoryStore:
         start_sequence: int = 1,
         end_sequence: int | None = None,
     ) -> Iterator[HistoryEvent]:
-        if not self.history_path(session_id).exists():
-            archived = HistoryArchiveStore(self.root).resolve(session_id)
-            if archived is not None:
-                yield from HistoryArchiveStore(self.root).read_events(
-                    session_id,
-                    start_sequence=start_sequence,
-                    end_sequence=end_sequence,
-                )
-                return
-        self._ensure_session_indexed(session_id)
-        if self._sqlite_complete_through(session_id) > 0:
-            yield from self._iter_history_sqlite(
-                session_id,
-                start_sequence=start_sequence,
-                end_sequence=end_sequence,
-            )
-            return
-        yield from self._iter_history_jsonl(
-            session_id,
-            start_sequence=start_sequence,
-            end_sequence=end_sequence,
-        )
+        yield from self._iter_verified_history_range(
+            session_id, start_sequence=start_sequence, end_sequence=end_sequence)
 
     def read_history(self, session_id: str) -> list[HistoryEvent]:
         return list(self.iter_history(session_id))
@@ -1307,74 +1356,10 @@ class HistoryStore:
             not isinstance(receipt_control_id, str) or not receipt_control_id
         ):
             raise ValueError("receipt_control_id must be a nonempty string")
-
-        def matches(event: HistoryEvent) -> bool:
-            if selected_types and event.event_type not in selected_types:
-                return False
-            if receipt_control_id is None:
-                return True
-            ids = event.payload.get("terminal_control_ids")
-            return (event.payload.get("control_id") == receipt_control_id
-                    or isinstance(ids, list) and receipt_control_id in ids)
-        if not self.history_path(session_id).exists():
-            archived = HistoryArchiveStore(self.root).resolve(session_id)
-            if archived is not None:
-                events = HistoryArchiveStore(self.root).read_events(
-                    session_id,
-                    end_sequence=end_sequence,
-                )
-                for event in reversed(events):
-                    if matches(event):
-                        yield event
-                return
-        self._ensure_session_indexed(session_id)
-        if self._sqlite_complete_through(session_id) <= 0:
-            events = list(
-                self._iter_history_jsonl(
-                    session_id,
-                    end_sequence=end_sequence,
-                )
-            )
-            for event in reversed(events):
-                if matches(event):
-                    yield event
-            return
-
-        sql = (
-            "SELECT session_id, sequence, event_id, timestamp, event_type, payload_json, "
-            "metadata_json, prev_hash, event_hash FROM events WHERE session_id=?"
-        )
-        params: list[Any] = [session_id]
-        if end_sequence is not None:
-            sql += " AND sequence<=?"
-            params.append(int(end_sequence))
-        if selected_types:
-            placeholders = ",".join("?" for _ in selected_types)
-            sql += f" AND event_type IN ({placeholders})"
-            params.extend(selected_types)
-        if receipt_control_id is not None:
-            sql += (
-                " AND (json_extract(payload_json, '$.control_id')=?"
-                " OR (json_type(payload_json, '$.terminal_control_ids')='array'"
-                " AND EXISTS (SELECT 1 FROM json_each(payload_json, '$.terminal_control_ids')"
-                " WHERE type='text' AND value=?)))"
-            )
-            params.extend((receipt_control_id, receipt_control_id))
-        sql += " ORDER BY sequence DESC"
-        with self._sqlite_connect() as connection:
-            for row in connection.execute(sql, params):
-                yield HistoryEvent(
-                    id=str(row["event_id"]),
-                    session_id=str(row["session_id"]),
-                    sequence=int(row["sequence"]),
-                    timestamp=str(row["timestamp"]),
-                    type=str(row["event_type"]),
-                    version=1,
-                    payload=json.loads(str(row["payload_json"])),
-                    metadata=json.loads(str(row["metadata_json"])),
-                    prev_hash=row["prev_hash"],
-                    hash=str(row["event_hash"]),
-                )
+        yield from self._iter_verified_history_range(
+            session_id, start_sequence=1, end_sequence=end_sequence,
+            event_types=selected_types, receipt_control_id=receipt_control_id,
+            reverse=True)
 
     def _canonical_recovery_rows(self, session_id: str) -> tuple[_RecoveryRow, ...]:
         """Read a complete verified canonical source snapshot, never SQL index facts.
@@ -1596,6 +1581,48 @@ class HistoryStore:
                 )
         return latest
 
+    def _history_source(self, session_id: str):
+        path = self.history_path(session_id)
+        archive = None
+        archive_count = None
+        if path.exists():
+            self._ensure_session_indexed(session_id)
+        else:
+            archive = HistoryArchiveStore(self.root)
+            entry = archive.resolve(session_id)
+            if entry is None or entry.session_id != session_id:
+                raise FileNotFoundError(f"Unknown canonical session: {session_id}")
+            path = Path(entry.shard_path)
+            archive_count = entry.event_count
+        return path, self._jsonl_file_stamp(path), archive, archive_count
+
+    def _iter_verified_source_events(self, session_id: str, *, path: Path, stamp,
+                                     archive: HistoryArchiveStore | None,
+                                     archive_count: int | None):
+        sequence = 0
+        tail = None
+        seen_ids = set()
+        events = (self._iter_history_jsonl(session_id) if archive is None
+                  else archive.iter_events(session_id))
+        for event in events:
+            if (event.session_id != session_id or event.sequence != sequence + 1
+                    or event.id in seen_ids):
+                raise HistoryCorruptionError("Canonical history source is mixed, missing or reordered")
+            if archive is not None:
+                try:
+                    verify_event_integrity(event, tail)
+                except EventSchemaError as exc:
+                    raise HistoryCorruptionError("Archived history source integrity failed") from exc
+            sequence = event.sequence
+            tail = event.hash
+            seen_ids.add(event.id)
+            yield event
+        if (not sequence or (archive_count is not None and sequence != archive_count)
+                or (archive is None and self._sqlite_complete_through(session_id) > sequence)):
+            raise HistoryCorruptionError("Canonical history source is incomplete")
+        if self._jsonl_file_stamp(path) != stamp:
+            raise HistoryCorruptionError("Canonical history source changed during verification")
+
     def _source_page_identities(self, session_id: str, *, path: Path, stamp,
                                 start_sequence: int, limit: int,
                                 event_types: tuple[str, ...],
@@ -1605,63 +1632,112 @@ class HistoryStore:
             session_id, stamp, start_sequence, limit, event_types, archive_count)
         if cached is not None:
             return cached
-        # The authoritative source is verified once on a cold read. Retain
-        # compact identities only, not request/response bodies. Oversized
-        # sessions retain only the requested page, never an unbounded cache.
         selected = []
-        refs: list[RecoveryEventRef] | None = []
-        sequence = 0
-        tail = None
-        seen_ids = set()
-        events = (self._iter_history_jsonl(session_id) if archive is None
-                  else archive.iter_events(session_id))
-        for event in events:
-            if (event.session_id != session_id or event.sequence != sequence + 1
-                    or event.id in seen_ids):
-                raise HistoryCorruptionError("Canonical history page source is mixed, missing or reordered")
-            if archive is not None:
-                try:
-                    verify_event_integrity(event, tail)
-                except EventSchemaError as exc:
-                    raise HistoryCorruptionError("Archived history page integrity failed") from exc
+        refs: list[_SourceEventRef] | None = []
+        sequence = weight = 0
+        for event in self._iter_verified_source_events(
+            session_id, path=path, stamp=stamp, archive=archive,
+            archive_count=archive_count
+        ):
             sequence = event.sequence
-            tail = event.hash
-            seen_ids.add(event.id)
-            ref = RecoveryEventRef(sequence, event.hash, event.event_type)
+            ref = _source_event_ref(event)
+            weight += 1 + len(ref.receipt_keys)
             if refs is not None:
-                if len(refs) < _SOURCE_IDENTITY_CACHE_LIMIT:
+                if weight <= _SOURCE_IDENTITY_CACHE_LIMIT:
                     refs.append(ref)
                 else:
                     refs = None
             if (start_sequence <= sequence < start_sequence + limit
                     and (not event_types or event.event_type in event_types)):
                 selected.append(ref)
-        if (not sequence or (archive_count is not None and sequence != archive_count)
-                or (archive is None and self._sqlite_complete_through(session_id) > sequence)):
-            raise HistoryCorruptionError("Canonical history page source is incomplete")
-        if self._jsonl_file_stamp(path) != stamp:
-            raise HistoryCorruptionError("Canonical history page source changed during verification")
         self._verified_jsonl_stats.source_index_put(session_id, stamp, refs)
         end = min(sequence, start_sequence + limit - 1)
         return selected, end + 1 if end >= start_sequence else start_sequence
 
+    def _iter_verified_history_range(self, session_id: str, *,
+                                     start_sequence: int, end_sequence: int | None,
+                                     event_types: tuple[str, ...] = (),
+                                     receipt_control_id: str | None = None,
+                                     reverse: bool = False):
+        """One fixed source snapshot, checked against the selected index rows.
+
+        Cache only compact identities and receipt-membership keys. A cold
+        oversized scan spills only sequence/hash pairs, never message bodies,
+        to an automatically closed scratch file. This avoids repeated full
+        scans for reverse reads and protects callers that stop after one row
+        from forged or omitted newer matches.
+        """
+        path, stamp, archive, archive_count = self._history_source(session_id)
+        cached = self._verified_jsonl_stats.source_snapshot_get(
+            session_id, stamp, archive_count)
+        key = _receipt_key(receipt_control_id) if receipt_control_id is not None else None
+
+        def selected(ref: _SourceEventRef) -> bool:
+            return (ref.sequence >= start_sequence
+                    and (end_sequence is None or ref.sequence <= end_sequence)
+                    and (not event_types or ref.event_type in event_types)
+                    and (key is None or key in ref.receipt_keys))
+
+        # Fixed-size, content-free expected identities; spill only if needed.
+        record = struct.Struct(">Q32s")
+        with tempfile.SpooledTemporaryFile(max_size=record.size * _SOURCE_IDENTITY_CACHE_LIMIT,
+                                           dir=self.root) as scratch:
+            if cached is not None:
+                tail = len(cached)
+                order = reversed(cached) if reverse else iter(cached)
+                expected = ((ref.sequence, bytes.fromhex(ref.hash))
+                            for ref in order if selected(ref))
+            else:
+                refs: list[_SourceEventRef] | None = []
+                tail = weight = matched = 0
+                for event in self._iter_verified_source_events(
+                    session_id, path=path, stamp=stamp, archive=archive,
+                    archive_count=archive_count
+                ):
+                    tail = event.sequence
+                    ref = _source_event_ref(event)
+                    weight += 1 + len(ref.receipt_keys)
+                    if refs is not None:
+                        if weight <= _SOURCE_IDENTITY_CACHE_LIMIT:
+                            refs.append(ref)
+                        else:
+                            refs = None
+                    if selected(ref):
+                        scratch.write(record.pack(ref.sequence, bytes.fromhex(ref.hash)))
+                        matched += 1
+                self._verified_jsonl_stats.source_index_put(session_id, stamp, refs)
+
+                def read_expected():
+                    for offset in (range(matched - 1, -1, -1) if reverse else range(matched)):
+                        scratch.seek(offset * record.size)
+                        yield record.unpack(scratch.read(record.size))
+                expected = read_expected()
+
+            end = tail if end_sequence is None else min(tail, end_sequence)
+            reader = self._iter_history_sqlite if archive is None else archive.iter_events
+            # The complete canonical tail bounds the index, even on a racing
+            # valid append. A selected missing tail is an error, not EOF.
+            actual = reader(session_id, start_sequence=start_sequence,
+                            end_sequence=end, event_types=event_types,
+                            reverse=reverse, receipt_control_id=receipt_control_id)
+            try:
+                for ref, event in zip_longest(expected, actual):
+                    if (ref is None or event is None or event.session_id != session_id
+                            or event.sequence != ref[0] or event.hash != ref[1].hex()):
+                        raise HistoryCorruptionError("History range index differs from canonical source")
+                    try:
+                        verify_event_integrity(event, event.prev_hash)
+                    except EventSchemaError as exc:
+                        raise HistoryCorruptionError("History range payload integrity failed") from exc
+                    yield event
+            except (json.JSONDecodeError, sqlite3.DatabaseError) as exc:
+                raise HistoryCorruptionError("History range index could not be decoded") from exc
+            finally:
+                actual.close()
+
     def _read_verified_history_page(self, session_id: str, *, start_sequence: int,
                                     limit: int, event_types: tuple[str, ...]):
-        path = self.history_path(session_id)
-        archive = None
-        archive_count = None
-        if path.exists():
-            # Reconcile a genuine interrupted canonical append before taking
-            # the fixed source snapshot. Index cursor alone is not authority.
-            self._ensure_session_indexed(session_id)
-        else:
-            archive = HistoryArchiveStore(self.root)
-            entry = archive.resolve(session_id)
-            if entry is None or entry.session_id != session_id:
-                raise FileNotFoundError(f"Unknown canonical session: {session_id}")
-            path = Path(entry.shard_path)
-            archive_count = entry.event_count
-        stamp = self._jsonl_file_stamp(path)
+        path, stamp, archive, archive_count = self._history_source(session_id)
         expected, following = self._source_page_identities(
             session_id, path=path, stamp=stamp, start_sequence=start_sequence,
             limit=limit, event_types=event_types, archive=archive,
@@ -1886,7 +1962,10 @@ class HistoryStore:
         if chunk_size is not None and chunk_size <= 0:
             raise ValueError("chunk_size must be positive")
         use_checkpoint = prefer_checkpoint and end_sequence is None
-        state = self._load_checkpoint(session_id) if use_checkpoint else None
+        path = self.history_path(session_id)
+        initial_stamp = self._jsonl_file_stamp(path) if path.exists() else None
+        state = self._load_checkpoint(session_id, initial_stamp) if use_checkpoint else None
+        used_checkpoint = state is not None
         if state is None:
             state = SessionState(
                 session_id=session_id,
@@ -1920,6 +1999,16 @@ class HistoryStore:
                     expected_sequence += 1
         if not saw_event:
             raise HistoryCorruptionError(f"History is empty for session: {session_id}")
+        final_stamp = self._jsonl_file_stamp(path) if path.exists() else None
+        if used_checkpoint and final_stamp != initial_stamp:
+            # Do not combine a trusted old projection with a different source
+            # snapshot. Reconstruct once without any projection.
+            return self.rebuild_from_history(session_id, prefer_checkpoint=False,
+                                             end_sequence=end_sequence, chunk_size=chunk_size)
+        if (end_sequence is None and final_stamp is not None
+                and final_stamp == initial_stamp):
+            self._verified_jsonl_stats.checkpoint_put(
+                session_id, _TrustedCheckpoint(final_stamp, self._state_digest(state)))
         return state
 
     def replay_window(self, session_id: str, *, end_sequence: int, chunk_size: int | None = None) -> SessionState:
@@ -1970,6 +2059,10 @@ class HistoryStore:
         verified_before = self._verified_jsonl_stats.get(state.session_id)
         recovery_before = self._verified_jsonl_stats.recovery_get(state.session_id)
         source_before = self._jsonl_file_stamp(history_file) if history_file.exists() else None
+        checkpoint_before = self._verified_jsonl_stats.checkpoint_get(state.session_id)
+        trusted_prior = (self.write_projections and checkpoint_before is not None
+                         and checkpoint_before.stamp == source_before
+                         and checkpoint_before.digest == self._state_digest(state))
         with self._sqlite_connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
@@ -2027,6 +2120,11 @@ class HistoryStore:
         self._apply_event(state, event)
         if self.write_projections:
             self._write_projections(state)
+            if (trusted_prior and source_before is not None
+                    and source_before[:2] == now_stamp[:2]
+                    and now_stamp[2] == source_before[2] + len(encoded.encode("utf-8"))):
+                self._verified_jsonl_stats.checkpoint_put(
+                    state.session_id, _TrustedCheckpoint(now_stamp, self._state_digest(state)))
         if self.event_observer is not None:
             try:
                 self.event_observer(event)
@@ -2363,19 +2461,27 @@ class HistoryStore:
     def _state_payload(self, state: SessionState) -> dict[str, Any]:
         return to_jsonable(asdict(state))
 
-    def _load_checkpoint(self, session_id: str) -> SessionState | None:
+    def _state_digest(self, state: SessionState) -> bytes:
+        return hashlib.sha256(stable_json_dumps(self._state_payload(state), indent=2)
+                              .encode("utf-8")).digest()
+
+    def _load_checkpoint(self, session_id: str, stamp) -> SessionState | None:
+        trusted = self._verified_jsonl_stats.checkpoint_get(session_id)
+        if trusted is None or stamp is None or trusted.stamp != stamp:
+            return None
         path = self.checkpoint_path(session_id)
-        if not path.exists():
-            return None
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
-            return None
-        try:
+            original = path.read_bytes()
+            if hashlib.sha256(original).digest() != trusted.digest:
+                return None
+            payload = json.loads(original)
             if "open_questions" not in payload:
-                return None  # Older checkpoints omitted questions; rebuild canonical events.
-            return _state_from_payload(payload)
-        except Exception:
+                return None
+            state = _state_from_payload(payload)
+            if state.session_id != session_id:
+                return None
+            return state
+        except (OSError, ValueError, TypeError, KeyError):
             return None
 
     def _apply_event(self, state: SessionState, event: HistoryEvent) -> None:

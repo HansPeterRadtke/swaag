@@ -10,6 +10,12 @@ MCP Streamable HTTP is separately disabled unless `mcp.enabled` selects `streama
 
 Runtime state belongs under the configured sessions root. Session-scoped filesystem identifiers accept only bounded ASCII storage IDs, and their resolved paths must remain below that root. This check covers active history, archived shards, exact artifacts, and persistent terminals. User-facing session names remain data and are never interpreted as paths. Attachment and artifact locators are integrity-checked before reads.
 
+## History reconstruction boundary
+
+Direct and reverse history reads validate the selected index rows against the canonical event identities, including exact receipt-filter membership and sequence boundaries. A missing, altered, or unexpected selected row fails closed instead of silently substituting index contents for the original conversation. Warm reads retain compact, bounded identity metadata; oversized cold range scans can spill sequence/hash references to temporary storage without copying event payloads into that spill. Archived reads verify the stored chain and count under the archive's existing trust boundary.
+
+A persisted reconstruction checkpoint is a derived cache, not independent authority. It is reused only when its digest and canonical source stamp match a state verified within the current process. Otherwise reconstruction returns to the canonical history. These checks do not constitute protection against a malicious account that can coherently rewrite the canonical originals themselves, nor do they implement selective erasure of every derived copy.
+
 ## Capability boundary
 
 - `tools.enabled` is the capability allowlist. Discovery never grants a capability that dispatch would reject.

@@ -143,7 +143,8 @@ class HistoryArchiveStore:
 
     def iter_events(self, ref: str, *, start_sequence: int = 1,
                     end_sequence: int | None = None,
-                    event_types: Iterable[str] = ()) -> Iterator[HistoryEvent]:
+                    event_types: Iterable[str] = (), reverse: bool = False,
+                    receipt_control_id: str | None = None) -> Iterator[HistoryEvent]:
         entry = self.resolve(ref)
         if entry is None:
             raise FileNotFoundError(f"Unknown archived session: {ref}")
@@ -157,7 +158,15 @@ class HistoryArchiveStore:
         if selected:
             sql += " AND event_type IN (" + ",".join("?" for _ in selected) + ")"
             params.extend(selected)
-        sql += " ORDER BY sequence"
+        if receipt_control_id is not None:
+            sql += (
+                " AND (json_extract(payload_json, '$.control_id')=?"
+                " OR (json_type(payload_json, '$.terminal_control_ids')='array'"
+                " AND EXISTS (SELECT 1 FROM json_each(payload_json, '$.terminal_control_ids')"
+                " WHERE type='text' AND value=?)))"
+            )
+            params.extend((receipt_control_id, receipt_control_id))
+        sql += " ORDER BY sequence DESC" if reverse else " ORDER BY sequence"
         with managed_sqlite_connection(uri, uri=True) as connection:
             for row in connection.execute(sql, params):
                 yield HistoryEvent(
