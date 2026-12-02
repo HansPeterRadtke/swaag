@@ -72,3 +72,44 @@ and are not yet integrated into every restore workflow. An already in-flight
 embedding request cannot be recalled here. Application-level SQLite removal
 does not establish physical erasure of pages, WAL frames, backups or storage
 media. The full authorized deletion lifecycle is not yet implemented.
+
+### Bounded offline canonical deletion candidates (not live deletion)
+
+A separate internal compiler now accepts a fully verified, quiescent
+single-session event sequence and an externally reviewed exact hash-bound
+disposition for every original event. Explicitly selected visible messages
+and explicitly identified dependent events become content-free
+`history_entry_deleted` gaps; other event identities and payload/metadata
+remain exact, with a recalculated chain. Retaining recognized stale
+references, exact selected message text or its digest, or later unreviewed history
+projections fails closed. Selecting additional visible messages must be
+explicit. This is a conservative structural check, not proof of semantic
+or cross-session dependency closure; the compiler does not authorize or
+perform actual user deletion. It currently admits only one bounded staging
+generation (at most 20,000 events and 64 MiB of canonical JSONL). These are
+fixed safety bounds of this provisional in-memory format; increasing them
+requires an independently qualified streaming implementation, not a
+production tuning override.
+
+Staging creates a new private root exclusively, writes and synchronizes a
+content-free manifest before publishing a complete journal, and never
+overwrites an existing root. Admission requires the exact canonical JSONL and manifest encodings, including rejection of discarded duplicate JSON fields that could retain erased raw bytes. Ordinary writers cannot create deletion gaps.
+HistoryStore permits exact read/search of a locally consistent candidate
+but blocks state reconstruction, receipt recovery, controls and normal
+writes into the quarantined root. History analysis returns a deterministic
+uncertainty notice instead of sending missing-history questions to a
+model. Semantic embedding indexing is disabled there. A candidate copied
+without its quarantine marker is not an executable history. The caller
+must retain the resulting generation fence independently and use it to
+verify a proposed artifact; a self-consistent manifest from the same
+snapshot is not independent freshness evidence.
+
+This staging workflow does **not** replace the original journal or remove
+its real copies, does not support activation/restore of a staged session,
+and does not certify deletion of existing projections, caches, controls,
+worker histories, attachments, archives or backups. The ordinary archive
+writer rejects candidate gaps. There is deliberately no model tool or
+public deletion CLI. The tests use disposable originals and staging roots
+only. Complete authorization, dependency closure, interruption-safe
+multi-store transition, physical residual-copy verification, and
+post-deletion executable context semantics remain separate acceptance work.

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+import re
 from typing import Any
 
 from swaag.types import HistoryEvent
 from swaag.utils import new_id, sha256_text, stable_json_dumps, to_jsonable, utc_now_iso
 
 EVENT_SCHEMA_VERSION = 1
+HISTORY_DELETION_GAP = 'history_entry_deleted'
+DELETION_CANDIDATE_MANIFEST = 'history_deletion_candidate.json'
 
 ALLOWED_EVENT_TYPES = frozenset(
     {
@@ -298,7 +301,7 @@ LEGACY_EVENT_TYPES = frozenset(
         'working_memory_updated',
     }
 )
-READABLE_EVENT_TYPES = ALLOWED_EVENT_TYPES
+READABLE_EVENT_TYPES = ALLOWED_EVENT_TYPES | {HISTORY_DELETION_GAP}
 CURRENT_EVENT_TYPES = ALLOWED_EVENT_TYPES - LEGACY_EVENT_TYPES
 ALLOWED_EVENT_TYPES = CURRENT_EVENT_TYPES
 
@@ -307,6 +310,7 @@ REQUIRED_PAYLOAD_KEYS: dict[str, frozenset[str]] = {
     "session_created": frozenset({"session_id", "config_fingerprint", "model_base_url", "created_at"}),
     "session_renamed": frozenset({"session_id", "old_name", "new_name", "reason"}),
     "message_added": frozenset({"message"}),
+    HISTORY_DELETION_GAP: frozenset({"deletion_id"}),
     "turn_started": frozenset({"turn_index", "user_text"}),
     "turn_cancelled": frozenset({"run_id", "reason"}),
     "turn_finished": frozenset({"turn_index", "assistant_text", "tool_steps", "budget_reports"}),
@@ -904,6 +908,11 @@ def validate_event_payload(event_type: str, payload: dict[str, Any], metadata: d
         raise EventSchemaError(f"Event payload for {event_type} must be a dict")
     if not isinstance(metadata, dict):
         raise EventSchemaError(f"Event metadata for {event_type} must be a dict")
+    if event_type == HISTORY_DELETION_GAP:
+        if (set(payload) != {"deletion_id"} or metadata
+                or not isinstance(payload["deletion_id"], str)
+                or re.fullmatch(r"deletion_[0-9a-f]{32}", payload["deletion_id"]) is None):
+            raise EventSchemaError("Deletion gap must contain only an opaque deletion identity")
     missing = REQUIRED_PAYLOAD_KEYS[event_type] - set(payload)
     if missing:
         missing_text = ", ".join(sorted(missing))

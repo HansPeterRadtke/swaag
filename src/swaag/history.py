@@ -25,7 +25,14 @@ from swaag.environment.state import EnvironmentState, ProcessRecord, ShellSessio
 from swaag.heartbeat import validate_worker_phase, validate_worker_substate
 from swaag.history_archive import HistoryArchiveStore
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
-from swaag.events import ALLOWED_EVENT_TYPES, READABLE_EVENT_TYPES, EventSchemaError, create_event, verify_event_integrity
+from swaag.events import (
+    ALLOWED_EVENT_TYPES, READABLE_EVENT_TYPES, EventSchemaError, create_event, verify_event_integrity,
+    DELETION_CANDIDATE_MANIFEST, HISTORY_DELETION_GAP,
+)
+from swaag.history_deletion_candidate import (
+    CanonicalDeletionFence, DeletionCandidateError,
+    read_local_candidate_fence, require_canonical_deletion_candidate,
+)
 from swaag.types import (
     AttachmentReference,
     CodeCheckpoint,
@@ -57,6 +64,10 @@ class HistoryCorruptionError(RuntimeError):
 
 class HistoryInvariantError(RuntimeError):
     pass
+
+
+class HistoryDeletionGapError(HistoryInvariantError):
+    """A quarantined or unsupported gapped history cannot authorize execution."""
 
 
 def model_failure_requires_reconciliation(payload: dict[str, Any]) -> bool:
@@ -391,6 +402,7 @@ class _VerifiedSourceTail:
     sequence: int
     stamp: tuple[int, int, int, int, int]
     hash: str
+    contains_deletion_gap: bool = False
 
 
 class _VerifiedJsonlStats(dict[str, _VerifiedSourceTail]):
@@ -538,9 +550,65 @@ class HistoryStore:
         # File identity includes mtime_ns, inode, size and device. External
         # edits invalidate this cache and trigger full integrity validation.
         self._verified_jsonl_stats = _verified_jsonl_stats_for(self.root)
+        self._candidate_observation = None
         _ensure_directory(self.root)
         self._init_sqlite_history()
 
+
+    def is_deletion_candidate(self) -> bool:
+        path = self.root / DELETION_CANDIDATE_MANIFEST
+        return path.exists() or path.is_symlink()
+
+    def _require_not_deletion_candidate(self) -> None:
+        if self.is_deletion_candidate():
+            raise HistoryDeletionGapError(
+                "Staged history deletion candidate is read-only; execution and recovery are refused")
+
+    def _candidate_fence(self) -> CanonicalDeletionFence:
+        """Check local staging consistency, never confer independent restore authority."""
+        try:
+            expected = read_local_candidate_fence(self.root)
+            manifest = self.root / DELETION_CANDIDATE_MANIFEST
+            session = self.root / expected.session_id
+            source = session / "complete_history.jsonl"
+            if self.root.is_symlink() or session.is_symlink() or source.is_symlink():
+                raise DeletionCandidateError("staged source paths are unsafe")
+            before = (self._jsonl_file_stamp(manifest), self._jsonl_file_stamp(source))
+            observed = (expected, before)
+            # A staging file still present means publication was interrupted.
+            # Do not let a cached observation hide such a transition.
+            staging = source.with_name(".candidate-history-staging")
+            if (self._candidate_observation != observed or staging.exists()
+                    or staging.is_symlink() or source.is_symlink() or manifest.is_symlink()):
+                require_canonical_deletion_candidate(self.root, expected)
+                if before != (self._jsonl_file_stamp(manifest), self._jsonl_file_stamp(source)):
+                    raise DeletionCandidateError("staged source changed during validation")
+                self._candidate_observation = observed
+            return expected
+        except (DeletionCandidateError, OSError, ValueError, TypeError) as exc:
+            self._candidate_observation = None
+            raise HistoryCorruptionError("Staged history deletion candidate is unverified") from None
+
+    def _require_candidate_session(self, session_id: str) -> CanonicalDeletionFence | None:
+        if not self.is_deletion_candidate():
+            return None
+        expected = self._candidate_fence()
+        if expected.session_id != session_id:
+            raise HistoryDeletionGapError("Staged deletion candidate contains only its verified session")
+        return expected
+
+    def _require_executable_history(self, session_id: str) -> None:
+        self._require_not_deletion_candidate()
+        # The regular source parser refuses deletion gaps outside an isolated
+        # candidate root. Reuse an exact verified file stamp for the warm
+        # control/turn path; never trust a derived projection as authority.
+        path = self.history_path(session_id)
+        if path.exists():
+            cached = self._verified_jsonl_stats.get(session_id)
+            if cached is None or cached.stamp != self._jsonl_file_stamp(path):
+                cached = self._ensure_session_indexed(session_id)
+            if cached is not None and cached.contains_deletion_gap:
+                raise HistoryDeletionGapError("Staged deletion gaps cannot authorize execution")
 
     def sqlite_history_path(self) -> Path:
         return self.root / "history.sqlite3"
@@ -626,6 +694,7 @@ class HistoryStore:
         Integrity verification remains in read_history_event_page: this query
         only chooses a starting sequence and never serves unverified content.
         """
+        self._require_not_deletion_candidate()
         if not isinstance(control_id, str) or not control_id:
             raise ValueError("control_id is required")
         if not self.history_path(session_id).exists():
@@ -657,14 +726,24 @@ class HistoryStore:
         return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
     def _ensure_session_indexed(self, session_id: str) -> _VerifiedSourceTail | None:
+        expected_candidate = self._require_candidate_session(session_id)
         path = self.history_path(session_id)
         if not path.exists():
+            if expected_candidate is not None:
+                raise HistoryCorruptionError("Staged candidate source disappeared")
             return None
         indexed_through = self._sqlite_complete_through(session_id)
         before_stamp = self._jsonl_file_stamp(path)
         cached = self._verified_jsonl_stats.get(session_id)
         if (cached is not None and cached.sequence == indexed_through
                 and cached.stamp == before_stamp):
+            if cached.contains_deletion_gap and expected_candidate is None:
+                raise HistoryDeletionGapError("Staged deletion gap has lost its quarantine marker")
+            if expected_candidate is not None and (
+                    cached.sequence != expected_candidate.event_count
+                    or cached.hash != expected_candidate.tail_hash
+                    or not cached.contains_deletion_gap):
+                raise HistoryCorruptionError("Cached history differs from the staged deletion fence")
             # Validated local appends keep the exact original tail. No full
             # journal scan is needed on the ordinary warm path.
             return cached
@@ -686,13 +765,22 @@ class HistoryStore:
             cached = self._verified_jsonl_stats.get(session_id)
             if (cached is not None and cached.sequence == indexed_through
                     and cached.stamp == stamp):
+                if cached.contains_deletion_gap and expected_candidate is None:
+                    raise HistoryDeletionGapError("Staged deletion gap has lost its quarantine marker")
+                if expected_candidate is not None and (
+                        cached.sequence != expected_candidate.event_count
+                        or cached.hash != expected_candidate.tail_hash
+                        or not cached.contains_deletion_gap):
+                    raise HistoryCorruptionError("Cached history differs from the staged deletion fence")
                 return cached
             tail = None
+            contains_gap = False
             for event in self._iter_verified_source_events(
                 session_id, path=path, stamp=stamp, archive=None,
                 archive_count=None, connection=connection
             ):
                 tail = event
+                contains_gap = contains_gap or event.event_type == HISTORY_DELETION_GAP
                 if refs is not None:
                     ref = _source_event_ref(event)
                     weight += 1 + len(ref.receipt_keys)
@@ -701,7 +789,11 @@ class HistoryStore:
                     else:
                         refs = None
             assert tail is not None  # The verified scan rejects an empty source.
-            verified = _VerifiedSourceTail(tail.sequence, stamp, tail.hash)
+            if expected_candidate is not None and (
+                    tail.sequence != expected_candidate.event_count
+                    or tail.hash != expected_candidate.tail_hash or not contains_gap):
+                raise HistoryCorruptionError("Canonical source differs from the staged deletion fence")
+            verified = _VerifiedSourceTail(tail.sequence, stamp, tail.hash, contains_gap)
         self._verified_jsonl_stats[session_id] = verified
         self._verified_jsonl_stats.source_index_put(session_id, stamp, refs)
         return verified
@@ -797,6 +889,7 @@ class HistoryStore:
         session_name: str | None = None,
         session_name_source: str = "placeholder",
     ) -> SessionState:
+        self._require_not_deletion_candidate()
         session_id = session_id or new_id("session")
         # A caller of the low-level create API is not allowed to start a new
         # history under an existing or archived identity. Archived originals
@@ -862,6 +955,8 @@ class HistoryStore:
     def list_session_entries(
         self, *, include_internal: bool = False
     ) -> list[dict[str, Any]]:
+        if self.is_deletion_candidate():
+            return [self._session_entry(self._candidate_fence().session_id)]
         if not self.root.exists():
             return []
         entries: list[dict[str, Any]] = []
@@ -890,6 +985,11 @@ class HistoryStore:
         return str(entries[0]["session_id"]) if entries else None
 
     def resolve_session_ref(self, session_ref: str | None, *, latest_if_none: bool = False) -> str | None:
+        if self.is_deletion_candidate():
+            expected = self._candidate_fence()
+            ref = session_ref.strip() if session_ref is not None else ""
+            return expected.session_id if (ref in {expected.session_id, "latest"}
+                                          or (not ref and latest_if_none)) else None
         if session_ref is None:
             return self.latest_session_id() if latest_if_none else None
         ref = session_ref.strip()
@@ -965,6 +1065,11 @@ class HistoryStore:
             "event_count": 0,
             "active": self.active_run_path(session_id).exists(),
         }
+        if self.is_deletion_candidate():
+            self._require_candidate_session(session_id)
+            expected = self._candidate_fence()
+            return {**fallback, "event_count": expected.event_count, "active": False,
+                    "deletion_candidate": True}
         index_path = self.history_index_path(session_id)
         if index_path.exists():
             try:
@@ -1009,6 +1114,7 @@ class HistoryStore:
             suffix += 1
 
     def set_active_run(self, session_id: str, *, run_id: str, user_text: str) -> None:
+        self._require_executable_history(session_id)
         now = utc_now_iso()
         payload = {
             "run_id": run_id,
@@ -1044,6 +1150,7 @@ class HistoryStore:
         active_id: str | None = None,
         operation_kind: str | None = None,
     ) -> dict[str, Any] | None:
+        self._require_executable_history(session_id)
         path = self.active_run_path(session_id)
         if not path.exists():
             return None
@@ -1105,6 +1212,7 @@ class HistoryStore:
         return payload
 
     def clear_active_run(self, session_id: str, *, run_id: str | None = None) -> None:
+        self._require_not_deletion_candidate()
         path = self.active_run_path(session_id)
         if not path.exists():
             return
@@ -1118,6 +1226,9 @@ class HistoryStore:
         path.unlink(missing_ok=True)
 
     def read_active_run(self, session_id: str) -> dict[str, Any] | None:
+        if self.is_deletion_candidate():
+            self._require_candidate_session(session_id)
+            return None
         path = self.active_run_path(session_id)
         if not path.exists():
             return None
@@ -1129,6 +1240,7 @@ class HistoryStore:
 
     @exclusive_control_mutation
     def enqueue_control_message(self, session_id: str, text: str, *, source: str = "cli", control_id: str | None = None, authority: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+        self._require_executable_history(session_id)
         control_id = control_id or new_id("control")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("control message must not be empty")
@@ -1180,6 +1292,7 @@ class HistoryStore:
         return payload
 
     def list_pending_control_messages(self, session_id: str) -> list[dict[str, Any]]:
+        self._require_executable_history(session_id)
         with self._sqlite_connect() as connection:
             rows = connection.execute(
                 """
@@ -1231,6 +1344,7 @@ class HistoryStore:
         durable worker/session. Pending-vs-processed is an execution state, not an authority
         boundary.
         """
+        self._require_executable_history(session_id)
         with self._sqlite_connect() as connection:
             rows = connection.execute(
                 """
@@ -1245,6 +1359,7 @@ class HistoryStore:
                      "authority": json.loads(row["authority_json"])} for row in rows]
 
     def mark_control_message_processed(self, session_id: str, control_id: str) -> None:
+        self._require_executable_history(session_id)
         with self._sqlite_connect() as connection:
             connection.execute(
                 "UPDATE control_messages SET status='processed', processed_at=? WHERE session_id=? AND control_id=?",
@@ -1277,6 +1392,7 @@ class HistoryStore:
         is never described as unexecuted; run/tool cancellation keeps its own
         durable outcome and the caller must not replay uncertain effects.
         """
+        self._require_executable_history(session_id)
         with self._sqlite_connect() as connection:
             cursor = connection.execute(
                 "UPDATE control_messages SET status='canceled' WHERE session_id=? AND control_id=? AND status='pending'",
@@ -1315,6 +1431,9 @@ class HistoryStore:
                     verify_event_integrity(event, prev_hash)
                 except EventSchemaError as exc:
                     raise HistoryCorruptionError(f"Invalid history event at line {line_number} in {path}: {exc}") from exc
+                if event.event_type == HISTORY_DELETION_GAP and not self.is_deletion_candidate():
+                    raise HistoryDeletionGapError(
+                        "Deletion gaps are supported only in verified read-only staging roots")
                 if event.session_id != session_id or event.sequence != expected_sequence:
                     raise HistoryCorruptionError("Canonical history source is mixed, missing or reordered")
                 expected_sequence += 1
@@ -1352,6 +1471,7 @@ class HistoryStore:
 
     def read_authoritative_messages(self, session_id: str) -> list[Message]:
         """Rebuild exact conversational source messages without derived summaries."""
+        self._require_executable_history(session_id)
 
         source_events = list(
             self.iter_history_reverse(
@@ -1396,6 +1516,7 @@ class HistoryStore:
         writer or edit invalidates it. A changed source during observation is
         an unverified recovery decision, not permission to proceed.
         """
+        self._require_not_deletion_candidate()
         path = self.history_path(session_id)
         archived_count = None
         if path.exists():
@@ -1422,6 +1543,8 @@ class HistoryStore:
             if (event.session_id != session_id or event.sequence != sequence + 1
                     or event.id in seen_ids):
                 raise HistoryCorruptionError("Canonical recovery source is mixed, missing or reordered")
+            if event.event_type == HISTORY_DELETION_GAP:
+                raise HistoryDeletionGapError("Gapped history cannot authorize recovery")
             # The active JSONL reader has already verified the full chain.
             # Immutable archive reads must also verify it, not just SQL order.
             if archived_count is not None:
@@ -1567,6 +1690,7 @@ class HistoryStore:
         Do not retain this mapping across snapshots: newly rejected statuses
         and new independent operation sessions must be observed next time.
         """
+        self._require_not_deletion_candidate()
         for entry in self.list_session_entries(include_internal=True):
             self._ensure_session_indexed(str(entry["session_id"]))
         latest: dict[str, HistoryEvent] = {}
@@ -1609,6 +1733,7 @@ class HistoryStore:
         return latest
 
     def _history_source(self, session_id: str):
+        self._require_candidate_session(session_id)
         path = self.history_path(session_id)
         archive = None
         archive_count = None
@@ -1643,6 +1768,11 @@ class HistoryStore:
                                      archive: HistoryArchiveStore | None,
                                      archive_count: int | None,
                                      connection: sqlite3.Connection | None = None):
+        candidate = self._require_candidate_session(session_id)
+        if candidate is not None and (archive is not None
+                or self._candidate_observation[1][1] != stamp):
+            raise HistoryCorruptionError("Staged candidate source changed before verification")
+        gaps = []
         indexed_through = 0
         if archive is None:
             if connection is None or not connection.in_transaction:
@@ -1662,6 +1792,8 @@ class HistoryStore:
                     or event.id in seen_ids):
                 raise HistoryCorruptionError("Canonical history source is mixed, missing or reordered")
             if archive is not None:
+                if event.event_type == HISTORY_DELETION_GAP:
+                    raise HistoryDeletionGapError("Gapped archived source requires a supported staging workflow")
                 try:
                     verify_event_integrity(event, tail)
                 except EventSchemaError as exc:
@@ -1669,6 +1801,10 @@ class HistoryStore:
             sequence = event.sequence
             tail = event.hash
             seen_ids.add(event.id)
+            if candidate is not None and event.event_type == HISTORY_DELETION_GAP:
+                gaps.append(event.sequence)
+                if event.payload != {"deletion_id": candidate.deletion_id}:
+                    raise HistoryCorruptionError("Staged gap identity changed")
             # If a writer failed after the durable JSONL append but before
             # the SQL commit, repair its exact verified tail in this same
             # transaction. A later source failure rolls back every insertion.
@@ -1680,6 +1816,11 @@ class HistoryStore:
             raise HistoryCorruptionError("Canonical history source is incomplete")
         if self._jsonl_file_stamp(path) != stamp:
             raise HistoryCorruptionError("Canonical history source changed during verification")
+        if candidate is not None and (
+                sequence != candidate.event_count or tail != candidate.tail_hash
+                or tuple(gaps) != candidate.gap_sequences
+                or self._require_candidate_session(session_id) != candidate):
+            raise HistoryCorruptionError("Staged canonical generation changed during verification")
         if archive is None and sequence > indexed_through:
             connection.execute(
                 """
@@ -1873,6 +2014,7 @@ class HistoryStore:
         max_projected_tokens: int,
     ) -> HistoryEvent | None:
         """Find a reusable durable projection without loading an entire active history."""
+        self._require_executable_history(session_id)
         if self.history_path(session_id).exists():
             self._ensure_session_indexed(session_id)
             with self._sqlite_connect() as connection:
@@ -1945,6 +2087,7 @@ class HistoryStore:
         max_projected_tokens: int,
     ) -> HistoryEvent | None:
         """Find a reusable objective-specific projection of unchanged raw state."""
+        self._require_executable_history(session_id)
 
         def reusable(event: HistoryEvent) -> bool:
             payload = event.payload
@@ -2023,6 +2166,7 @@ class HistoryStore:
         end_sequence: int | None = None,
         chunk_size: int | None = None,
     ) -> SessionState:
+        self._require_executable_history(session_id)
         if write_projections:
             raise HistoryInvariantError("rebuild_from_history does not write projections directly; record a follow-up event instead")
         if end_sequence is not None and end_sequence <= 0:
@@ -2121,6 +2265,9 @@ class HistoryStore:
         )
 
     def _append_marshaled_event(self, state: SessionState, event: HistoryEvent) -> None:
+        self._require_not_deletion_candidate()
+        if event.event_type == HISTORY_DELETION_GAP:
+            raise HistoryDeletionGapError("Ordinary history writers cannot create deletion gaps")
         _ensure_directory(self._session_dir(state.session_id))
         verified_before = self._ensure_session_indexed(state.session_id)
         history_file = self.history_path(state.session_id)
@@ -2283,10 +2430,12 @@ class HistoryStore:
         )
 
     def _write_projection(self, path: Path, payload: Any) -> None:
+        self._require_not_deletion_candidate()
         _ensure_directory(path.parent)
         self._atomic_write(path, stable_json_dumps(payload, indent=2), encoding="utf-8")
 
     def append_auxiliary_log(self, relative_path: str, payload: Any) -> Path:
+        self._require_not_deletion_candidate()
         path = self.root / relative_path
         _ensure_directory(path.parent)
         encoded = stable_json_dumps(to_jsonable(payload)) + "\n"
@@ -2294,6 +2443,7 @@ class HistoryStore:
         return path
 
     def archive_session(self, session_ref: str, *, remove_active: bool = False) -> dict[str, Any]:
+        self._require_not_deletion_candidate()
         session_id = self.resolve_session_ref(session_ref, latest_if_none=False)
         if session_id is None:
             raise FileNotFoundError(f"Unknown session: {session_ref}")
@@ -2612,6 +2762,8 @@ class HistoryStore:
             return None
 
     def _apply_event(self, state: SessionState, event: HistoryEvent) -> None:
+        if event.event_type == HISTORY_DELETION_GAP:
+            raise HistoryDeletionGapError("Deletion gap prevents executable state reconstruction")
         payload = event.payload
         state.event_count = event.sequence
         state.updated_at = event.timestamp

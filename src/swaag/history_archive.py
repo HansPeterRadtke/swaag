@@ -13,6 +13,7 @@ from typing import Iterable, Iterator
 
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.types import HistoryEvent
+from swaag.events import HISTORY_DELETION_GAP
 from swaag.utils import validate_storage_identifier
 
 
@@ -73,6 +74,8 @@ class HistoryArchiveStore:
         events = list(events)
         if not events:
             raise ValueError("Cannot archive a session with no events")
+        if any(event.event_type == HISTORY_DELETION_GAP for event in events):
+            raise ValueError("A staged deletion candidate cannot be activated as an ordinary archive")
         now = datetime.now(timezone.utc)
         month_dir = self.archive_root / now.strftime("%Y-%m")
         month_dir.mkdir(parents=True, exist_ok=True)

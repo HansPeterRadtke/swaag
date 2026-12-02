@@ -4,6 +4,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from swaag.history import HistoryStore
+from swaag.events import HISTORY_DELETION_GAP
 from swaag.embedding_index import DerivedEmbeddingIndex
 from swaag.embedding_providers import build_embedding_provider
 from swaag.grammar import history_analysis_contract, tool_result_projection_contract
@@ -269,7 +270,9 @@ class HistorySearchTool(Tool):
         semantic_result_limit = int(embedding_cfg.max_results)
         semantic_result_limit_reached = False
         semantic_index_error = ""
-        if embedding_cfg.enabled and result["search_backend"] != "archive_fts5":
+        if embedding_cfg.enabled and store.is_deletion_candidate():
+            semantic_index_error = "Semantic indexing is disabled for staged deletion candidates."
+        elif embedding_cfg.enabled and result["search_backend"] != "archive_fts5":
             try:
                 provider = build_embedding_provider(embedding_cfg)
                 index = DerivedEmbeddingIndex(context.config.sessions.root, provider)
@@ -507,6 +510,34 @@ class HistoryAnalyzeTool(Tool):
         if session_id is None:
             raise ToolValidationError(f"Unknown session: {session_ref}")
         exact_events = store.read_history(session_id)
+        gaps = [event for event in exact_events if event.event_type == HISTORY_DELETION_GAP]
+        if gaps:
+            # Mechanical conservative answer: a model cannot establish what
+            # was in a deleted event. Do not send the staged journal to a
+            # model or reconstruct missing facts from retained derivatives.
+            references = [{"session_id": event.session_id, "sequence": event.sequence,
+                           "hash": event.hash, "event_type": event.event_type,
+                           "relationship": "history_deletion_gap"} for event in gaps]
+            output = {
+                "session_id": session_id, "query": validated_input["query"],
+                "goal_constraints": [], "failure_evidence": [], "candidate_root_causes": [],
+                "source_sequences": [event.sequence for event in gaps],
+                "wrong_strategy": "",
+                "recommended_strategy": "Review only retained exact evidence; do not reconstruct deleted content.",
+                "uncertainties": ["This read-only history contains deletion gaps. Conclusions requiring missing events cannot be established."],
+                "source_event_references": references,
+            }
+            self.validate_output(output)
+            return ToolExecutionResult(
+                tool_name=self.name, output=output,
+                display_text=f"history_analyze result: {stable_json_dumps(output, indent=2)}",
+                generated_events=[ToolGeneratedEvent("history_analyzed", {
+                    "session_id": session_id, "query": output["query"],
+                    "source_sequences": output["source_sequences"],
+                    "source_event_references": references, "semantic_projections": [],
+                    "candidate_root_cause_count": 0, "deletion_gap_refusal": True,
+                })],
+            )
         if search_end_sequence is not None and session_id == context.session_state.session_id:
             exact_events = [
                 event for event in exact_events if event.sequence <= search_end_sequence
