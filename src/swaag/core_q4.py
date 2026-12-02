@@ -357,14 +357,24 @@ class CoreQ4Transport:
     def _encode(value):
         return json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
 
+    @staticmethod
+    def validate_context_properties(props):
+        from swaag.model import ModelQ4MetadataError
+        def fail(reason):
+            return ModelQ4MetadataError(method="GET", path="/props", reason_code=reason)
+        if not isinstance(props, dict):
+            raise fail("metadata_non_object")
+        if props.get("model_alias") != ALIAS:
+            raise fail("metadata_model_alias_unverified")
+        generation = props.get("default_generation_settings")
+        cap = generation.get("n_ctx") if isinstance(generation, dict) else None
+        if type(cap) is not int or cap <= 0:
+            raise fail("metadata_context_capacity_invalid")
+        return cap
+
     def context_limit(self, config):
         props = self.request(config, "GET", BASE + "/props").json()
-        generation = props.get("default_generation_settings") if isinstance(props, dict) else None
-        cap = generation.get("n_ctx") if isinstance(generation, dict) else None
-        if not isinstance(props, dict) or props.get("model_alias") != ALIAS or type(cap) is not int or cap <= 0:
-            from swaag.model import ModelClientError
-            raise ModelClientError("Booked Q4 live context capacity or alias unverified")
-        return cap
+        return self.validate_context_properties(props)
 
     def stream(self, config, url, payload, *, timeout, cancel_check=None):
         path = self._path(config, url, "POST", generation=True)

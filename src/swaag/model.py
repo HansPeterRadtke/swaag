@@ -150,6 +150,44 @@ def _tokenizer_response_count(
         raise ModelClientError(str(exc)) from exc
 
 
+def _booked_tokenizer_response_count(payload: Any, *, has_content: bool) -> int:
+    """Validate all supplied count and token-ID fields on the booked Q4 route.
+
+    A redundant count is not allowed to hide invalid IDs or disagree with the
+    actual list. Other providers retain their existing response dialects.
+    """
+    def fail(reason: str) -> ModelQ4MetadataError:
+        return ModelQ4MetadataError(method="POST", path="/tokenize", reason_code=reason)
+
+    if not isinstance(payload, dict):
+        raise fail("metadata_tokenizer_invalid")
+    counts: list[int] = []
+    ids: list[int] | None = None
+    if "n_tokens" in payload:
+        try:
+            counts.append(validated_token_count(payload["n_tokens"], has_content=has_content))
+        except ValueError:
+            raise fail("metadata_token_count_invalid") from None
+    for field in ("tokens", "token_ids"):
+        if field not in payload:
+            continue
+        value = payload[field]
+        if not isinstance(value, list) or any(type(token) is not int or token < 0 for token in value):
+            raise fail("metadata_token_ids_invalid")
+        if counts and len(value) != counts[0]:
+            raise fail("metadata_token_count_conflict")
+        try:
+            counts.append(validated_token_count(len(value), has_content=has_content))
+        except ValueError:
+            raise fail("metadata_token_count_invalid") from None
+        if ids is not None and value != ids:
+            raise fail("metadata_token_ids_conflict")
+        ids = value
+    if not counts:
+        raise fail("metadata_token_count_invalid")
+    return counts[0]
+
+
 class ModelClient(Protocol):
     def health(self) -> dict[str, Any]: ...
 
@@ -453,6 +491,9 @@ class LlamaCppClient:
         response.raise_for_status()
         payload = response.json()
         if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+            if self.booked_transport is not None:
+                raise ModelQ4MetadataError(method="GET", path="/v1/models",
+                                           reason_code="metadata_model_catalog_invalid")
             raise ModelClientError(f"Unexpected OpenAI models response: {payload!r}")
         return payload
 
@@ -466,6 +507,9 @@ class LlamaCppClient:
         matches = [item for item in models if item.get("id") == configured]
         if len(matches) == 1:
             return matches[0]
+        if self.booked_transport is not None:
+            raise ModelQ4MetadataError(method="GET", path="/v1/models",
+                                       reason_code="metadata_model_alias_unverified")
         available = sorted(str(item["id"]) for item in models)
         raise ModelClientError(
             "Configured model profile is not uniquely available from GET /models: "
@@ -597,6 +641,11 @@ class LlamaCppClient:
             self.config.model.connect_timeout_seconds,
             min(self.config.model.timeout_seconds, 30),
         )
+        def invalid(method: str, path: str, reason: str, legacy: str) -> ModelClientError:
+            if self.booked_transport is not None:
+                return ModelQ4MetadataError(method=method, path=path, reason_code=reason)
+            return ModelClientError(legacy)
+
         def request_json(method: str, path: str, data: dict[str, Any] | None = None) -> dict[str, Any]:
             call = self._get if method == "GET" else self._post
             kwargs: dict[str, Any] = {
@@ -610,7 +659,8 @@ class LlamaCppClient:
                 response.raise_for_status()
                 payload = response.json()
                 if not isinstance(payload, dict):
-                    raise ModelClientError("Native llama.cpp server returned a non-object response")
+                    raise invalid(method, path, "metadata_non_object",
+                                  "Native llama.cpp server returned a non-object response")
                 return payload
             finally:
                 close = getattr(response, "close", None)
@@ -620,12 +670,18 @@ class LlamaCppClient:
         def props_identity() -> tuple[str, int | None]:
             props = request_json("GET", "/props")
             template = props.get("chat_template")
+            if self.booked_transport is not None:
+                # The exact model identity and live per-slot capacity are
+                # mandatory on every native accounting observation.
+                self.booked_transport.validate_context_properties(props)
             if not isinstance(template, str) or not template.strip():
-                raise ModelClientError("Local llama.cpp properties lack a usable chat template")
+                raise invalid("GET", "/props", "metadata_chat_template_invalid",
+                              "Local llama.cpp properties lack a usable chat template")
             model_alias = props.get("model_alias")
             if (isinstance(model_alias, str) and model_alias.strip()
                     and model_alias != self.config.model.profile_name):
-                raise ModelClientError("Native tokenization model alias differs from configured model")
+                raise invalid("GET", "/props", "metadata_model_alias_unverified",
+                              "Native tokenization model alias differs from configured model")
             generation = props.get("default_generation_settings")
             n_ctx = generation.get("n_ctx") if isinstance(generation, dict) else None
             if not isinstance(n_ctx, int) or isinstance(n_ctx, bool) or n_ctx <= 0:
@@ -646,7 +702,8 @@ class LlamaCppClient:
             **self._chat_template_options(),
         }).get("prompt")
         if not isinstance(rendered, str) or not rendered:
-            raise ModelClientError("Local llama.cpp did not render a native chat template")
+            raise invalid("POST", "/apply-template", "metadata_chat_template_invalid",
+                          "Local llama.cpp did not render a native chat template")
         cursor = 0
         for message in messages:
             # If a provider normalizes, truncates or rewrites actual message
@@ -654,21 +711,21 @@ class LlamaCppClient:
             content = message["content"]
             offset = rendered.find(content, cursor)
             if offset < cursor:
-                raise ModelClientError("Native model template did not preserve original message content")
+                raise invalid("POST", "/apply-template", "metadata_message_content_changed",
+                              "Native model template did not preserve original message content")
             cursor = offset + len(content)
         token_payload = request_json("POST", "/tokenize", {
             "content": rendered,
             "add_special": False,
         })
-        count = _tokenizer_response_count(
-            token_payload,
-            count_field="n_tokens",
-            token_fields=("tokens",),
-            has_content=True,
-        )
+        count = (_booked_tokenizer_response_count(token_payload, has_content=True)
+                 if self.booked_transport is not None else _tokenizer_response_count(
+                     token_payload, count_field="n_tokens", token_fields=("tokens",),
+                     has_content=True))
         identity_after, capacity_after = props_identity()
         if identity_after != identity_before or capacity_after != capacity:
-            raise ModelClientError("Native llama.cpp chat template changed during token counting")
+            raise invalid("GET", "/props", "metadata_chat_identity_changed",
+                          "Native llama.cpp chat template changed during token counting")
         return count, capacity
 
     def _remote_tokenize_messages(
@@ -981,6 +1038,9 @@ class LlamaCppClient:
                 token_strategy = counted_via
             after = self._prompt_protocol_identity()
             if before != after:
+                if self.booked_transport is not None:
+                    raise ModelQ4MetadataError(method="GET", path="/v1/models",
+                                               reason_code="metadata_model_identity_changed")
                 raise ModelClientError(
                     "Model metadata changed while serializing the request"
                 )
@@ -1034,6 +1094,9 @@ class LlamaCppClient:
             stable_json_dumps(self._prompt_protocol_identity(), indent=None)
         )
         if current != prompt_protocol_sha256:
+            if self.booked_transport is not None:
+                raise ModelQ4MetadataError(method="GET", path="/v1/models",
+                                           reason_code="metadata_model_identity_changed")
             raise ModelClientError(
                 "Model or chat template changed after context compilation"
             )
@@ -1129,9 +1192,8 @@ class LlamaCppClient:
                                        self.config.model.timeout_seconds))
         try:
             response.raise_for_status()
-            return _tokenizer_response_count(
-                response.json(), count_field="n_tokens",
-                token_fields=("tokens", "token_ids"), has_content=bool(text.strip()))
+            return _booked_tokenizer_response_count(
+                response.json(), has_content=bool(text))
         finally:
             response.close()
 

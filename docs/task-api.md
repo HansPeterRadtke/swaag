@@ -165,7 +165,15 @@ A missing stream terminator is not completion. Booked metadata failures
 carry only an allowlisted reason and, where observed, the HTTP status.
 Duplicate fields, nonfinite values, invalid encodings and malformed
 metadata are refused; raw errors, credentials and response bodies are
-not exposed. This error is not a verdict about any previous generation.
+not exposed. Successful HTTP status alone is not evidence of valid
+metadata: every booked native chat accounting observation requires the
+expected model alias and a positive integer live context limit. Explicit
+token counts and all supplied token-ID lists must agree; invalid or
+conflicting values are refused before budget admission. A changed
+template, message content or catalog identity also produces a typed
+metadata failure. These checks are scoped to the booked core transport,
+not the generic or Voice provider dialects. This error is not a verdict
+about any previous generation.
 If metadata preparation fails after a turn has started, the journal
 records a failed terminal outcome with actual committed tool-result
 count, admitted budgets and the sanitized diagnostic, but no invented

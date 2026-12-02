@@ -176,7 +176,7 @@ def test_reject_routes_and_changed_live_alias(make_config):
             client.send_completion({"model":"other","messages":[]})
         assert not t.booking.calls
         t.booking.alias = "different"
-        with pytest.raises(ModelClientError, match="capacity or alias"):
+        with pytest.raises(ModelClientError, match="metadata_model_alias_unverified"):
             client.context_limit_resolution()
         cfg.communication.model_routes = {"worker":"http://10.8.0.7:14835/v1"}
         with pytest.raises(ModelBackendSlotAdmissionError):
@@ -274,7 +274,7 @@ def test_booked_boundary_encoding_preserves_roles_and_exact_content(make_config)
         assert actual == wire
         assert messages == original
         t.booking.rewrite_messages = True
-        with pytest.raises(ModelClientError, match="did not preserve"):
+        with pytest.raises(ModelClientError, match="metadata_message_content_changed"):
             c.render_chat_prompt(messages)
         assert len([1 for _, path, _ in t.booking.calls if path == "/v1/chat/completions"]) == 1
 
@@ -349,8 +349,8 @@ def test_booked_metadata_invalid_payload_remains_fail_closed(make_config,monkeyp
         assert t.booking.calls==[("GET","/props",None)]
 
 
-@pytest.mark.parametrize("fail_after_first", [False, True])
-def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, tmp_path, monkeypatch, fail_after_first):
+@pytest.mark.parametrize("failure_mode", [None, "http_refusal", "template_rewrite", "count_conflict"])
+def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, tmp_path, monkeypatch, failure_mode):
     """Actual controller, tools and journal; deterministic provider responses only."""
     from swaag.runtime import AgentRuntime
     from swaag.workers import WorkerManager
@@ -388,11 +388,18 @@ def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, t
             self.calls.append((method, path, data))
             if path == "/tokenize":
                 content = data["content"]
-                raw = json.dumps({"tokens": [1] * self.count(content)}).encode()
+                payload = {"tokens": [1] * self.count(content)}
+                if (failure_mode == "count_conflict" and len(self.generations) == 1
+                        and content in self.rendered_counts and "test_two" in content):
+                    payload["n_tokens"] = 1
+                raw = json.dumps(payload).encode()
             elif path == "/apply-template":
                 prompt = self.render(data["messages"])
-                if fail_after_first and len(self.generations) == 1 and "test_two" in prompt:
-                    raise RuntimeError("service_http_403")
+                if len(self.generations) == 1 and "test_two" in prompt:
+                    if failure_mode == "http_refusal":
+                        raise RuntimeError("service_http_403")
+                    if failure_mode == "template_rewrite":
+                        prompt = prompt.replace("test_two", "other_test_name")
                 self.rendered_counts[prompt] = self.count(prompt)
                 raw = json.dumps({"prompt": prompt}).encode()
             else:
@@ -456,9 +463,13 @@ def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, t
             manager.start(worker.worker_id)
             record = manager.wait(worker.worker_id, timeout_seconds=30)
             rows = runtime.history.read_history(worker.session_id)
-            if fail_after_first:
+            if failure_mode:
                 assert record.status == "failed", record.error
-                assert "service_http_refused" in record.error and "HTTP 403" in record.error
+                reason, route, status = {
+                    "http_refusal": ("service_http_refused", "/apply-template", 403),
+                    "template_rewrite": ("metadata_message_content_changed", "/apply-template", None),
+                    "count_conflict": ("metadata_token_count_conflict", "/tokenize", None),
+                }[failure_mode]
                 assert manager.structured_output(worker.worker_id) is None
                 assert len(transport.booking.generations) == 1
                 results = [e for e in rows if e.event_type == "tool_result"]
@@ -472,8 +483,9 @@ def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, t
                 assert failed["assistant_text"] == "" and failed["tool_steps"] == 1
                 assert failed["termination_reason"] == "booked_metadata_failure"
                 assert failed["terminal_error"] == {
-                    "type":"ModelQ4MetadataError","method":"POST","path":"/apply-template",
-                    "reason_code":"service_http_refused","http_status":403}
+                    "type":"ModelQ4MetadataError","method":"POST","path":route,
+                    "reason_code":reason,"http_status":status}
+                assert reason in record.error
                 assert failed["budget_reports"] == [
                     e.payload["budget_report"] for e in rows if e.event_type=="model_request_sent"]
                 assert "caller_terminal_output" not in failed
@@ -564,5 +576,84 @@ def test_booked_preflight_failure_fences_exact_orchestrator_receipt(make_config)
             assert t.booking.calls==before
             assert len([e for e in runtime.history.read_history(state.session_id)
                         if e.event_type=="turn_finished"])==1
+        finally:
+            service.close()
+
+
+@pytest.mark.parametrize("payload,reason", [
+    ({"n_tokens": 1, "tokens": [1, 2, 3]}, "metadata_token_count_conflict"),
+    ({"n_tokens": 3, "tokens": [1, -2, 3]}, "metadata_token_ids_invalid"),
+    ({"tokens": [1, 2, 3], "token_ids": [1, 2]}, "metadata_token_count_conflict"),
+    ({"tokens": [1, 2, 3], "token_ids": [1, 4, 3]}, "metadata_token_ids_conflict"),
+    ({"n_tokens": True}, "metadata_token_count_invalid"),
+    ({"tokens": []}, "metadata_token_count_invalid"),
+])
+def test_booked_tokenizer_rejects_contradictory_or_invalid_payload(make_config, payload, reason):
+    from swaag.model import ModelQ4MetadataError
+
+    class BadTokens(FakeBooking):
+        @contextmanager
+        def response(self, path, body=None, *, method, timeout):
+            assert path == "/tokenize"
+            self.calls.append((method, path, None))
+            yield Reply(json.dumps(payload).encode())
+
+    with CoreQ4Transport(factory=BadTokens) as t:
+        c = LlamaCppClient(profile(make_config))
+        with pytest.raises(ModelQ4MetadataError) as err:
+            c.count_text("Nonempty exact source.")
+        assert (err.value.method, err.value.path, err.value.reason_code) == (
+            "POST", "/tokenize", reason)
+        assert not hasattr(err.value, "network_request_sent")
+        assert t.booking.calls == [("POST", "/tokenize", None)]
+
+
+@pytest.mark.parametrize("payload,reason", [
+    ({"model_alias": ALIAS, "default_generation_settings": {"n_ctx": True}}, "metadata_context_capacity_invalid"),
+    ({"model_alias": ALIAS, "default_generation_settings": {"n_ctx": 0}}, "metadata_context_capacity_invalid"),
+    ({"default_generation_settings": {"n_ctx": 16384}}, "metadata_model_alias_unverified"),
+    ({"model_alias": "unverified other model", "default_generation_settings": {"n_ctx": 16384}}, "metadata_model_alias_unverified"),
+])
+def test_booked_invalid_context_metadata_is_durable_and_fences_receipt(make_config, payload, reason):
+    from swaag.communication import CommunicationService
+    from swaag.model import ModelQ4MetadataError
+    from swaag.runtime import AgentRuntime
+
+    class InvalidProps(FakeBooking):
+        @contextmanager
+        def response(self, path, body=None, *, method, timeout):
+            if path != "/props":
+                with super().response(path, body, method=method, timeout=timeout) as response:
+                    yield response
+                return
+            self.calls.append((method, path, None))
+            yield Reply(json.dumps(payload).encode())
+
+    cfg = profile(make_config)
+    cfg.communication.fast_initial_reply = False
+    cfg.communication.early_tool_acknowledgement = False
+    with CoreQ4Transport(factory=InvalidProps) as t:
+        runtime = AgentRuntime(cfg)
+        service = CommunicationService(runtime, orchestrator_runtime=runtime)
+        try:
+            receipt = service._receive_orchestrator_message("Inspect the permitted source.",
+                control_id="q4_invalid_context_metadata")
+            with pytest.raises(ModelQ4MetadataError) as err:
+                service._process_orchestrator_receipt(receipt)
+            assert (err.value.method, err.value.path, err.value.reason_code) == (
+                "GET", "/props", reason)
+            state = runtime.history.rebuild_from_history(receipt["session_id"], write_projections=False)
+            rows = runtime.history.read_history(state.session_id)
+            terminal = [e for e in rows if e.event_type == "turn_finished"]
+            assert len(terminal) == 1
+            assert terminal[0].payload["status"] == "failed"
+            assert terminal[0].payload["terminal_control_ids"] == ["q4_invalid_context_metadata"]
+            assert terminal[0].payload["terminal_error"]["reason_code"] == reason
+            assert state.metrics.failed_turns == 1 and state.metrics.successful_turns == 0
+            assert not any(e.event_type == "model_request_sent" for e in rows)
+            before = list(t.booking.calls)
+            with pytest.raises(RuntimeError, match="automatic replay refused"):
+                service._process_orchestrator_receipt(receipt)
+            assert t.booking.calls == before
         finally:
             service.close()
