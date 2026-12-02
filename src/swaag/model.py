@@ -301,12 +301,11 @@ def model_inference_transport_effect_uncertain(error: BaseException) -> bool:
     """
     if isinstance(error, (requests.ConnectTimeout, ModelBackendSlotAdmissionError)):
         return False
-    if isinstance(error, (requests.RequestException, OSError, ModelClientError, ValueError)):
-        # Raw socket errors, decoding/stream-protocol failures and unexpected
-        # client protocol errors may surface AFTER the original POST, too.
-        # Avoid silently replaying them under a generic semantic retry.
-        return True
-    return getattr(error, "network_request_sent", None) is True
+    # This classifier is called after the write-ahead dispatch boundary.
+    # An unexpected client/decoder/callback exception is no proof that a
+    # request was never sent. Only the explicit pre-send exceptions above
+    # are eligible for the controller's separate bounded recovery paths.
+    return isinstance(error, Exception) or getattr(error, "network_request_sent", None) is True
 
 
 class ModelHTTPError(requests.HTTPError):

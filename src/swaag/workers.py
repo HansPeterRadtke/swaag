@@ -755,7 +755,8 @@ class WorkerManager:
                     outstanding.discard(call_id)
                 elif model_failure_requires_reconciliation(payload):
                     uncertain.add(call_id)
-        if outstanding or uncertain or missing_id:
+        if (outstanding or uncertain or missing_id
+                or self.runtime.history.has_unresolved_model_request(session_id)):
             raise ValueError(
                 "Worker has an unverified or uncertain original model request; "
                 "no automatic retry or resume is permitted without independent "

@@ -191,6 +191,26 @@ The durable orchestrator failure fence remains active after a model-profile
 change, including an unconsumed receipt. Look up exact receipt-linked
 failure rows rather than loading unrelated model responses.
 
+For all model profiles, a sent or uncertain inference failure binds the
+exact active receipt. Neither quick-to-deep fallback, a reconnect, a
+worker resume nor a direct automatic session continuation may regenerate
+that original. An explicit admission refusal bound to a receipt also
+blocks automatic fallback, without relabeling it as a sent request.
+An unclassified client, callback or decoder exception after the write-ahead
+dispatch boundary is also uncertain: it must not enter a generic semantic
+retry loop. Only explicit pre-send evidence permits bounded connection
+recovery. Exhausted pre-connection attempts record that no HTTP request was
+sent, preserving recovery of pending user controls without guessing that an
+unverified request was harmless.
+A write-ahead dispatch record left by an interrupted process must have a
+matching durable call-and-attempt resolution. A response for another
+attempt or a completed local scheduler slot cannot discharge it. An
+explicit pre-send result or the existing exact coordinated preemption
+resolution can close its own attempt; missing legacy evidence is not
+guessed safe. The indexed recovery scan reads lifecycle metadata rather
+than full request/response bodies. An independent newly authorized
+session is not a replay of the failed original.
+
 If metadata preparation fails after a turn has started, the journal
 records a failed terminal outcome with actual committed tool-result
 count, admitted budgets and the sanitized diagnostic, but no invented

@@ -621,14 +621,16 @@ class AgentRuntime:
         )
 
     def _require_recorded_model_recovery_safe(self, state: SessionState) -> None:
-        if recorded_model_replay_failure(self.history, state.session_id) is not None:
+        if (recorded_model_replay_failure(self.history, state.session_id) is not None
+                or self.history.has_unresolved_model_request(state.session_id)):
             raise ValueError(
                 "Session has an unverified, rejected or uncertain original model request; "
                 "no automatic replay or continuation without independent reconciliation"
             )
 
     def _require_pending_receipts_replay_safe(
-        self, state: SessionState, control_id: str | None = None,
+        self, state: SessionState, control_id: str | None = None, *,
+        check_unresolved: bool = True,
     ) -> None:
         # A lower-level new-turn API must not consume a rejected foreground
         # receipt that remains pending for explicit resolution.
@@ -636,6 +638,8 @@ class AgentRuntime:
         ids.update(item["control_id"] for item in
                    self.history.list_pending_control_messages(state.session_id)
                    if item.get("source") == "orchestrator_user")
+        if ids and check_unresolved and self.history.has_unresolved_model_request(state.session_id):
+            raise ValueError("Session has an unverified original model request; automatic replay refused.")
         for exact in ids:
             if recorded_model_replay_failure(
                     self.history, state.session_id, control_id=exact) is not None:
@@ -730,7 +734,7 @@ class AgentRuntime:
         if not objective.strip():
             raise ValueError("original_request must not be empty")
         self._require_recorded_model_recovery_safe(state)
-        self._require_pending_receipts_replay_safe(state)
+        self._require_pending_receipts_replay_safe(state, check_unresolved=False)
         run_id = f"{state.session_id}:{new_id('run')}"
         self.history.set_active_run(state.session_id, run_id=run_id, user_text=objective)
         self._heartbeat(
@@ -802,7 +806,7 @@ class AgentRuntime:
         if not original_request:
             return None
         self._require_recorded_model_recovery_safe(state)
-        self._require_pending_receipts_replay_safe(state)
+        self._require_pending_receipts_replay_safe(state, check_unresolved=False)
         run_id = f"{state.session_id}:{new_id('run')}"
         self.history.set_active_run(state.session_id, run_id=run_id, user_text=original_request)
         self._heartbeat(
@@ -10246,7 +10250,6 @@ class AgentRuntime:
             },
         )
         transient_attempts = 0
-        semantic_attempt = 0
         total_attempt = 0
         while True:
             total_attempt += 1
@@ -10300,14 +10303,16 @@ class AgentRuntime:
                 )
                 self.preemption.clear_active(state.session_id, call_id)
                 raise
+            dispatch_receipts = self._model_failure_control_ids(state)
             guard.record(
                 "model_request_sent",
                 {
                     "call_id": call_id,
+                    "receipt_control_ids": dispatch_receipts,
                     "kind": prepared.assembly.kind,
                     "prompt_mode": prepared.prompt_mode,
                     "attempt": total_attempt,
-                    "semantic_attempt": semantic_attempt + 1,
+                    "semantic_attempt": 1,
                     "request": frozen_request,
                     "budget_report": asdict(prepared.report),
                     "policy": asdict(policy),
@@ -10653,6 +10658,10 @@ class AgentRuntime:
                         {
                             "call_id": call_id,
                             "operation": "model_unavailable",
+                            # Reached only after the inference uncertainty
+                            # classifier excludes a possible sent request.
+                            "model_http_request_sent": False,
+                            "dispatch_attempt": total_attempt,
                             "reason": str(exc),
                             "attempt": transient_attempts,
                             "next_attempt": transient_attempts + 1,
@@ -10672,6 +10681,7 @@ class AgentRuntime:
                                 "attempt": total_attempt,
                                 "error": "model_unavailable",
                                 "error_type": type(exc).__name__,
+                                "model_http_request_sent": False,
                                 "evidence": failure_evidence,
                             },
                         )
@@ -10682,6 +10692,7 @@ class AgentRuntime:
                             status="failed",
                             error="model_unavailable",
                         )
+                        self.preemption.clear_active(state.session_id, call_id)
                         raise ModelClientError("model_unavailable") from exc
                     self._requeue_inference(
                         state,
@@ -10694,45 +10705,7 @@ class AgentRuntime:
                     )
                     self._raise_if_run_cancelled(state)
                     continue
-                guard.record(
-                    "model_call_failed",
-                    {
-                        "call_id": call_id,
-                        "kind": prepared.assembly.kind,
-                        "prompt_mode": prepared.prompt_mode,
-                        "attempt": total_attempt,
-                        "error": str(exc),
-                        "error_type": exc.__class__.__name__,
-                        "evidence": failure_evidence,
-                    },
-                )
-                guard.require_all("model_request_sent", "model_call_failed")
-                if semantic_attempt < self.config.model.max_retries:
-                    semantic_attempt += 1
-                    telemetry_operation.record_retry()
-                    guard.record(
-                        "model_retry_scheduled",
-                        {
-                            "call_id": call_id,
-                            "kind": prepared.assembly.kind,
-                            "prompt_mode": prepared.prompt_mode,
-                            "next_attempt": semantic_attempt + 1,
-                        },
-                    )
-                    self._requeue_inference(
-                        state,
-                        inference_request.request_id,
-                        reason="semantic_model_retry",
-                    )
-                    continue
-                self._finish_inference(
-                    state,
-                    inference_request.request_id,
-                    status="failed",
-                    error=f"{type(exc).__name__}: {exc}",
-                )
-                self.preemption.clear_active(state.session_id, call_id)
-                raise
+                raise AssertionError("Unhandled model dispatch failure classification") from exc
 
             self._finish_inference(
                 state,
@@ -10744,6 +10717,7 @@ class AgentRuntime:
                 "model_response_received",
                 {
                     "call_id": call_id,
+                    "receipt_control_ids": dispatch_receipts,
                     "kind": prepared.assembly.kind,
                     "prompt_mode": prepared.prompt_mode,
                     "attempt": total_attempt,

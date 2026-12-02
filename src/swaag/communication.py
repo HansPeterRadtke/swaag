@@ -2526,7 +2526,12 @@ class CommunicationService:
         runtime = self.orchestrator_runtime
         with session_execution_lock(runtime.history, str(receipt["session_id"])):
             while True:
-                state = self._orchestrator_state()
+                # Read durable recovery evidence before adding role instructions
+                # or advancing plans. A refused original must not mutate its
+                # journal merely because a new service opened it.
+                state = self._load_orchestrator_state()
+                if state.session_id != str(receipt["session_id"]):
+                    raise RuntimeError("The receipt belongs to a different orchestrator session.")
                 self._reject_recorded_model_failure(
                     runtime.history, state.session_id, str(receipt["control_id"]))
                 pending = [item for item in runtime.history.list_pending_control_messages(state.session_id)
@@ -2571,6 +2576,7 @@ class CommunicationService:
                     # We own the cross-process session lock. Continue the exact
                     # interrupted objective with its committed evidence, without
                     # adding user authority or reissuing the selected tool batch.
+                    runtime._require_recorded_model_recovery_safe(state)
                     return self._orchestrator_message_locked(
                         receipt, resume_request=str(turn.payload["user_text"]),
                         resumed_control_ids=tuple(sorted(controls)),
@@ -2580,6 +2586,11 @@ class CommunicationService:
                 if pending[0]["control_id"] != receipt["control_id"]:
                     self._reject_recorded_model_failure(
                         runtime.history, state.session_id, str(pending[0]["control_id"]))
+                # A crash can leave a write-ahead dispatch without a failure
+                # or a result. Even an unlinked legacy record is not proof
+                # that its original request was never sent.
+                if runtime.history.has_unresolved_model_request(state.session_id):
+                    raise RuntimeError("Session has an unverified original model request; automatic replay refused.")
                 result = self._orchestrator_message_locked(pending[0])
                 if pending[0]["control_id"] == receipt["control_id"]:
                     return result

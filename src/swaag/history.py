@@ -1223,6 +1223,88 @@ class HistoryStore:
                     hash=str(row["event_hash"]),
                 )
 
+    def _model_recovery_metadata(self, session_id: str) -> Iterator[tuple[str, dict[str, Any]]]:
+        """Project only lifecycle metadata, not model prompts or response bodies."""
+        types = ("model_request_sent", "model_response_received", "model_call_failed",
+                 "retry", "model_call_preempted", "model_call_replayed",
+                 "model_call_replay_invalidated")
+        keys = ("call_id", "attempt", "dispatch_attempt", "preemption_id", "request_sha256", "operation",
+                "model_http_request_sent", "provider_effect_uncertain",
+                "automatic_retry_suppressed")
+        if self.history_path(session_id).exists():
+            self._ensure_session_indexed(session_id)
+            if self._sqlite_complete_through(session_id) > 0:
+                fields = ", ".join(f"'{key}', payload_json -> '$.{key}'" for key in keys)
+                placeholders = ",".join("?" for _ in types)
+                sql = (
+                    f"SELECT event_type, json_object({fields}) AS recovery_payload "
+                    "FROM events WHERE session_id=? "
+                    f"AND event_type IN ({placeholders}) ORDER BY sequence"
+                )
+                with self._sqlite_connect() as connection:
+                    for row in connection.execute(sql, (session_id, *types)):
+                        yield str(row["event_type"]), json.loads(row["recovery_payload"])
+                return
+        # The canonical archived/JSONL reader remains the fallback.
+        for event in self.iter_history(session_id):
+            if event.event_type in types:
+                yield event.event_type, {key: event.payload.get(key) for key in keys}
+
+    def has_unresolved_model_request(self, session_id: str) -> bool:
+        """An original dispatch must have an exact, durable resolution.
+
+        Pair calls AND attempts, not just model name, a later answer, or a
+        finished local inference slot. A write-ahead send record without a
+        matching result is uncertain after a process exit. Explicit no-send
+        failures may resolve their own attempt. A coordinated preemption
+        resolution abandons exactly the recorded stale attempt under the
+        existing cancellation protocol; it is not proof the provider never
+        received that request. Explicit uncertain/rejected effects stay
+        blocked even if later rows claim a response. Older retries without
+        sufficient resolution evidence are deliberately not guessed safe.
+        """
+        outstanding: set[tuple[str, int]] = set()
+        seen: set[tuple[str, int]] = set()
+        preempted: dict[tuple[str, str, str], tuple[str, int]] = {}
+        for kind, payload in self._model_recovery_metadata(session_id):
+            call_id = payload.get("call_id")
+            attempt = payload.get("dispatch_attempt" if kind == "retry" else "attempt")
+            valid = (isinstance(call_id, str) and bool(call_id)
+                     and type(attempt) is int and attempt > 0)
+            key = (call_id, attempt) if valid else None
+            if kind == "model_request_sent":
+                if key is None or key in seen:
+                    return True
+                seen.add(key)
+                outstanding.add(key)
+            elif kind == "model_response_received" and key is not None:
+                outstanding.discard(key)
+            elif kind == "model_call_failed":
+                if model_failure_requires_reconciliation(payload):
+                    return True
+                if key is not None and payload.get("model_http_request_sent") is False:
+                    outstanding.discard(key)
+            elif (kind == "retry" and key is not None
+                  and payload.get("operation") == "model_unavailable"
+                  and payload.get("model_http_request_sent") is False):
+                outstanding.discard(key)
+            elif kind in {"model_call_preempted", "model_call_replayed",
+                          "model_call_replay_invalidated"}:
+                preemption_id = payload.get("preemption_id")
+                digest = payload.get("request_sha256")
+                if not all(isinstance(value, str) and value
+                           for value in (call_id, preemption_id, digest)):
+                    continue
+                token = (call_id, preemption_id, digest)
+                if kind == "model_call_preempted":
+                    if key is not None and key in outstanding:
+                        preempted[token] = key
+                else:
+                    previous = preempted.pop(token, None)
+                    if previous is not None:
+                        outstanding.discard(previous)
+        return bool(outstanding)
+
     def latest_communication_status(
         self, target_session_id: str
     ) -> HistoryEvent | None:

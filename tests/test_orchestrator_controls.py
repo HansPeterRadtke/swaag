@@ -2,6 +2,8 @@
 import threading
 import time
 import pytest
+import requests
+from swaag.model import ModelClientError
 from swaag.communication import CommunicationService
 from swaag.runtime import AgentRuntime
 from tests.test_agent_action_loop import FakeModelClient, _action
@@ -116,12 +118,19 @@ def test_final_message_survives_action_failure_and_reconciles_after_service_recr
     c=make_config(model__context_limit=32000,tools__enabled=['calculator'],runtime__completion_evaluation_enabled=False)
     exact='\n  Calculate six times seven.  \n'
     correction='Cancel that calculation; do not run it.'
-    def fail(payload):raise RuntimeError('injected connection loss')
-    runtime=AgentRuntime(c,model_client=FakeModelClient([fail] * 20))
+    def fail(payload):raise requests.ConnectTimeout("injected failure before connection")
+    runtime=AgentRuntime(c,model_client=FakeModelClient([fail]))
+    runtime._max_model_unavailable_attempts=0
     service=CommunicationService(runtime,orchestrator_runtime=runtime)
     try:
-        with pytest.raises(RuntimeError,match='injected connection loss'):
+        with pytest.raises(ModelClientError,match="model_unavailable"):
             service.orchestrator_message(exact)
+        state=service._load_orchestrator_state()
+        assert len(runtime.client.requests)==1
+        events=runtime.history.read_history(state.session_id)
+        failures=[e for e in events if e.event_type=="model_call_failed"]
+        assert len(failures)==1 and failures[0].payload["model_http_request_sent"] is False
+        assert not runtime.history.has_unresolved_model_request(state.session_id)
         session=service._load_orchestrator_state().session_id
         assert [x['message'] for x in service.runtime.history.list_pending_control_messages(session)]==[exact]
     finally:service.close()
@@ -145,12 +154,19 @@ def test_final_message_is_not_duplicated_after_action_connection_failure(make_co
     c=make_config(model__context_limit=32000,model__max_retries=0,tools__enabled=['calculator'],runtime__completion_evaluation_enabled=False)
     exact='Calculate six times seven with the calculator.'
     correction='Cancel that calculation without running it.'
-    def fail(payload):raise RuntimeError('injected action connection loss')
+    def fail(payload):raise requests.ConnectTimeout("injected action failure before connection")
     runtime=AgentRuntime(c,model_client=FakeModelClient([fail]))
+    runtime._max_model_unavailable_attempts=0
     service=CommunicationService(runtime,orchestrator_runtime=runtime)
     try:
-        with pytest.raises(RuntimeError,match='injected action connection loss'):
+        with pytest.raises(ModelClientError,match="model_unavailable"):
             service.orchestrator_message(exact)
+        state=service._load_orchestrator_state()
+        assert len(runtime.client.requests)==1
+        events=runtime.history.read_history(state.session_id)
+        failures=[e for e in events if e.event_type=="model_call_failed"]
+        assert len(failures)==1 and failures[0].payload["model_http_request_sent"] is False
+        assert not runtime.history.has_unresolved_model_request(state.session_id)
     finally:service.close()
     def reconcile(payload):
         assert exact in payload['prompt'] and correction in payload['prompt']
