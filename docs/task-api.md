@@ -174,6 +174,20 @@ template, message content or catalog identity also produces a typed
 metadata failure. These checks are scoped to the booked core transport,
 not the generic or Voice provider dialects. This error is not a verdict
 about any previous generation.
+After an actual completed booked response, aggregate provider prompt and
+completion counts must be present, positive integers and consistent with
+the normalized response. An optional total must equal their sum. The
+prompt count must equal the exact admitted input; the completion count
+must not exceed the reserved output or total context allowance. A streamed
+event count cannot substitute for missing provider usage. Reject a
+contradictory response before decoding or authorizing its proposed action;
+record the actual received response as rejected evidence, not an accepted
+model decision. This is a conservative booked-core contract, not proof
+that every backend reports usage under the same counting convention.
+The rejection is neither a pre-send denial nor an uncertain delivery.
+The exact failed worker or orchestrator receipt must not regenerate it,
+including fast-stage fallback or interruption before the terminal record.
+
 If metadata preparation fails after a turn has started, the journal
 records a failed terminal outcome with actual committed tool-result
 count, admitted budgets and the sanitized diagnostic, but no invented

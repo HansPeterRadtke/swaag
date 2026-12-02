@@ -25,7 +25,7 @@ from swaag.schema_portability import PortableSchemaError, assert_portable_json_s
 from swaag.preemption import ModelCallPreempted
 from swaag.telemetry import inject_trace_context
 from swaag.tokens import ConservativeEstimator, CountResult, validated_token_count
-from swaag.types import CompletionResult, ContractSpec
+from swaag.types import BudgetReport, CompletionResult, ContractSpec
 from swaag.utils import sha256_text, stable_json_dumps
 
 
@@ -47,6 +47,57 @@ class ModelQ4MetadataError(ModelClientError):
         self.http_status = http_status
         status = f"; HTTP {http_status}" if http_status is not None else ""
         super().__init__(f"Booked Q4 metadata {method} {path} failed: {reason_code}{status}")
+
+
+class ModelQ4UsageError(ModelClientError):
+    """Completed booked response rejected before any semantic action.
+
+    A received response is not an uncertain delivery, but its accounting is
+    unverified. Keep the actual result for the private failure journal; never
+    authorize or automatically regenerate its proposed action.
+    """
+    network_request_sent = True
+
+    def __init__(self, reason_code: str, completion: CompletionResult) -> None:
+        self.reason_code = reason_code
+        self.completion = completion
+        super().__init__(f"Booked Q4 response usage rejected: {reason_code}")
+
+
+def validate_booked_completion_usage(completion: CompletionResult, report: BudgetReport) -> None:
+    """Compare final provider usage to the exact admitted chat budget.
+
+    The booked chat route requests aggregate usage. A streamed event count
+    is not a token count, and a missing provider field must not silently be
+    replaced by it. This check is deliberately limited to the enrolled Q4
+    controller; other provider accounting dialects are unchanged.
+    """
+    def reject(reason: str) -> None:
+        raise ModelQ4UsageError(reason, completion)
+
+    usage = completion.raw_response.get("usage")
+    if not isinstance(usage, dict):
+        reject("usage_prompt_count_invalid")
+    prompt = usage.get("prompt_tokens")
+    generated = usage.get("completion_tokens")
+    if type(prompt) is not int or prompt <= 0:
+        reject("usage_prompt_count_invalid")
+    if type(generated) is not int or generated <= 0:
+        reject("usage_completion_count_invalid")
+    if (type(completion.prompt_tokens) is not int or completion.prompt_tokens != prompt
+            or type(completion.completion_tokens) is not int or completion.completion_tokens != generated):
+        reject("usage_normalized_count_conflict")
+    if "total_tokens" in usage and (
+        type(usage["total_tokens"]) is not int or usage["total_tokens"] != prompt + generated
+    ):
+        reject("usage_total_count_conflict")
+    if not report.exact or not report.fits:
+        reject("usage_admitted_budget_unverified")
+    if prompt != report.input_tokens:
+        reject("usage_prompt_count_mismatch")
+    if (generated > report.reserved_response_tokens
+            or prompt + generated + report.safety_margin_tokens > report.context_limit):
+        reject("usage_completion_budget_exceeded")
 
 
 class ModelInferenceEffectUncertainError(ModelClientError):

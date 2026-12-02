@@ -60,7 +60,7 @@ from swaag.protocol_adapters import (
     OpenWebUiProjectionAdapter,
 )
 from swaag.runtime import AgentRuntime, BudgetExceededError
-from swaag.model import ModelClientError
+from swaag.model import ModelClientError, ModelQ4MetadataError, ModelQ4UsageError
 from swaag.foreground_fast import generate_fast_foreground_response
 from swaag.action import AgentAction, AgentStatus
 from swaag.session_lock import session_execution_lock, session_control_lock
@@ -2515,17 +2515,30 @@ class CommunicationService:
         return reversed(recorded)
 
     @staticmethod
-    def _reject_recorded_metadata_failure(history, session_id: str, control_id: str) -> None:
+    def _reject_recorded_booked_failure(history, session_id: str, control_id: str) -> None:
         """Fence the exact failed receipt, including an unconsumed preflight.
 
         Only terminal lifecycle rows are read; no model, tool or user action
         is repeated. A pending failed receipt stays visible rather than being
         silently discarded or relabeled as an accepted model decision.
         """
-        for event in history.iter_history_reverse(session_id, event_types=("turn_finished",)):
-            if (event.payload.get("termination_reason") == "booked_metadata_failure"
-                    and control_id in event.payload.get("terminal_control_ids", [])):
-                raise RuntimeError("The original receipt ended in a recorded Q4 metadata failure; automatic replay refused.")
+        for event in history.iter_history_reverse(
+            session_id, event_types=("turn_finished", "model_call_failed",
+                                     "orchestrator_interaction_unavailable")
+        ):
+            payload = event.payload
+            terminal = (event.event_type == "turn_finished"
+                        and payload.get("termination_reason") in
+                            {"booked_metadata_failure", "booked_usage_failure"})
+            rejected_response = (event.event_type == "model_call_failed"
+                                 and payload.get("error_type") == "ModelQ4UsageError"
+                                 and payload.get("automatic_retry_suppressed") is True)
+            fast_failure = (event.event_type == "orchestrator_interaction_unavailable"
+                            and payload.get("booked_failure_no_replay") is True)
+            if ((terminal or rejected_response)
+                    and control_id in payload.get("terminal_control_ids", [])
+                    or fast_failure and payload.get("control_id") == control_id):
+                raise RuntimeError("The original receipt has a recorded Q4 failure; automatic replay refused.")
 
     def _process_orchestrator_receipt(self, receipt: dict[str, Any], *, allow_resume: bool = True) -> dict[str, str]:
         runtime = self.orchestrator_runtime
@@ -2533,7 +2546,7 @@ class CommunicationService:
             while True:
                 state = self._orchestrator_state()
                 if runtime.config.model.core_q4_required:
-                    self._reject_recorded_metadata_failure(
+                    self._reject_recorded_booked_failure(
                         runtime.history, state.session_id, str(receipt["control_id"]))
                 pending = [item for item in runtime.history.list_pending_control_messages(state.session_id)
                            if item.get("source") == "orchestrator_user"]
@@ -2558,8 +2571,8 @@ class CommunicationService:
                             if event.payload.get("control_id") == receipt["control_id"]:
                                 seen = True
                         elif seen and event.event_type == "turn_finished":
-                            if event.payload.get("termination_reason") == "booked_metadata_failure":
-                                raise RuntimeError("The original receipt ended in a recorded Q4 metadata failure; automatic replay refused.")
+                            if event.payload.get("termination_reason") in {"booked_metadata_failure", "booked_usage_failure"}:
+                                raise RuntimeError("The original receipt has a recorded Q4 failure; automatic replay refused.")
                             return self._deliver_orchestrator_reply(
                                 state, str(event.payload["assistant_text"]),
                                 turn_finished_sequence=event.sequence,
@@ -2584,7 +2597,7 @@ class CommunicationService:
                 # File-lock acquisition is not FIFO. Drain durable receipt order,
                 # including requests left pending after a failed connection/run.
                 if runtime.config.model.core_q4_required:
-                    self._reject_recorded_metadata_failure(
+                    self._reject_recorded_booked_failure(
                         runtime.history, state.session_id, str(pending[0]["control_id"]))
                 result = self._orchestrator_message_locked(pending[0])
                 if pending[0]["control_id"] == receipt["control_id"]:
@@ -2639,6 +2652,15 @@ class CommunicationService:
             candidate = generate_fast_foreground_response(
                 runtime, state, str(receipt["message"]), observed_world=observed,
             )
+        except (ModelQ4MetadataError, ModelQ4UsageError) as exc:
+            # A booked refusal or rejected received response is not an
+            # invitation to regenerate the same receipt in the deeper stage.
+            runtime.history.record_event(state, "orchestrator_interaction_unavailable", {
+                "message": str(receipt["message"]), "error": str(exc),
+                "error_type": type(exc).__name__, "control_id": str(receipt["control_id"]),
+                "booked_failure_no_replay": True,
+            })
+            raise
         except (ValueError, ModelClientError, BudgetExceededError,
                 sqlite3.Error, OSError, PromptInstructionStoreError) as exc:
             # A failed optional fast layer never loses the original request.
@@ -2759,9 +2781,12 @@ class CommunicationService:
                 if request is not None:
                     preemptions.append((runtime, request))
             try:
+                receipt_scope = (self.orchestrator_runtime.booked_receipt_scope(
+                    state.session_id, (str(receipt["control_id"]), *resumed_control_ids)
+                ) if self.orchestrator_runtime.config.model.core_q4_required else nullcontext())
                 with self.orchestrator_runtime.inference_priority(
                     self.runtime.config.communication.orchestrator_priority, source="user_orchestrator"
-                ):
+                ), receipt_scope:
                     fast_result = (
                         self._try_fast_foreground_reply(state, receipt)
                         if resume_request is None else None

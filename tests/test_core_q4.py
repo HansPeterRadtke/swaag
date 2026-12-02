@@ -349,7 +349,11 @@ def test_booked_metadata_invalid_payload_remains_fail_closed(make_config,monkeyp
         assert t.booking.calls==[("GET","/props",None)]
 
 
-@pytest.mark.parametrize("failure_mode", [None, "http_refusal", "template_rewrite", "count_conflict"])
+@pytest.mark.parametrize("failure_mode", [
+    None, "http_refusal", "template_rewrite", "count_conflict",
+    "usage_prompt_mismatch", "usage_prompt_missing", "usage_output_missing",
+    "usage_output_overrun", "usage_total_conflict", "usage_output_bool",
+])
 def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, tmp_path, monkeypatch, failure_mode):
     """Actual controller, tools and journal; deterministic provider responses only."""
     from swaag.runtime import AgentRuntime
@@ -426,11 +430,25 @@ def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, t
                     assert "test_two" in prompt and "2 * 3 + 7" in prompt
                     answer = {"decision": {"complete": True, "result": expected}}
                 payload = json.dumps(answer)
+                usage = {"prompt_tokens": self.count(prompt),
+                         "completion_tokens": self.count(payload)}
+                if index == 1:
+                    if failure_mode == "usage_prompt_mismatch":
+                        usage["prompt_tokens"] += 1
+                    elif failure_mode == "usage_prompt_missing":
+                        del usage["prompt_tokens"]
+                    elif failure_mode == "usage_output_missing":
+                        del usage["completion_tokens"]
+                    elif failure_mode == "usage_output_overrun":
+                        usage["completion_tokens"] = data["max_tokens"] + 1
+                    elif failure_mode == "usage_total_conflict":
+                        usage["total_tokens"] = 1
+                    elif failure_mode == "usage_output_bool":
+                        usage["completion_tokens"] = True
                 raw = b"".join(b"data: " + json.dumps(x).encode() + b"\n\n" for x in [
                     {"choices": [{"index": 0, "delta": {"content": payload}, "finish_reason": None}]},
                     {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
-                    {"choices": [], "usage": {"prompt_tokens": self.count(prompt),
-                                              "completion_tokens": self.count(payload)}},
+                    {"choices": [], "usage": usage},
                 ]) + b"data: [DONE]\n\n"
             self.active_responses += 1
             try:
@@ -463,6 +481,55 @@ def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, t
             manager.start(worker.worker_id)
             record = manager.wait(worker.worker_id, timeout_seconds=30)
             rows = runtime.history.read_history(worker.session_id)
+            if failure_mode and failure_mode.startswith("usage_"):
+                assert record.status == "failed", "Contradictory provider usage must not authorize the calculator or terminal result"
+                assert manager.structured_output(worker.worker_id) is None
+                assert len(transport.booking.generations) == 2
+                assert [e.payload["tool_name"] for e in rows if e.event_type == "tool_called"] == ["python_source_structure"]
+                assert [e.payload["tool_name"] for e in rows if e.event_type == "tool_result"] == ["python_source_structure"]
+                sent = [e for e in rows if e.event_type == "model_request_sent"]
+                failures = [e for e in rows if e.event_type == "model_call_failed"]
+                assert len(sent) == 2 and len(failures) == 1
+                failure = failures[0].payload
+                assert failure["call_id"] == sent[-1].payload["call_id"]
+                assert failure["model_http_request_sent"] is True
+                assert failure["provider_response_received"] is True
+                assert failure["completion_result_verified"] is False
+                assert failure["automatic_retry_suppressed"] is True
+                expected_reason = {
+                    "usage_prompt_mismatch": "usage_prompt_count_mismatch",
+                    "usage_prompt_missing": "usage_prompt_count_invalid",
+                    "usage_output_missing": "usage_completion_count_invalid",
+                    "usage_output_overrun": "usage_completion_budget_exceeded",
+                    "usage_total_conflict": "usage_total_count_conflict",
+                    "usage_output_bool": "usage_completion_count_invalid",
+                }[failure_mode]
+                assert failure["reason_code"] == expected_reason
+                rejected = failure["rejected_completion"]
+                assert json.loads(rejected["text"]) == {"tool_calls": [
+                    {"tool_name": "calculator", "arguments": {"expression": "2 * 3 + 7"}}]}
+                assert len([e for e in rows if e.event_type == "model_response_received"]) == 1
+                assert not any(e.event_type == "model_retry_scheduled" for e in rows)
+                terminal = [e for e in rows if e.event_type == "turn_finished"]
+                assert len(terminal) == 1 and terminal[0].payload["status"] == "failed"
+                assert terminal[0].payload["termination_reason"] == "booked_usage_failure"
+                assert terminal[0].payload["terminal_error"]["reason_code"] == expected_reason
+                assert terminal[0].payload["tool_steps"] == 1
+                assert terminal[0].payload["assistant_text"] == ""
+                assert "caller_terminal_output" not in terminal[0].payload
+                rebuilt = runtime.history.rebuild_from_history(worker.session_id,write_projections=False)
+                assert rebuilt.metrics.failed_turns == 1 and rebuilt.metrics.successful_turns == 0
+                assert runtime.history.read_active_run(worker.session_id) is None
+                manager.shutdown(wait=True)
+                fresh = WorkerManager(runtime,max_workers=1)
+                try:
+                    assert fresh.wait(worker.worker_id,timeout_seconds=1).status == "failed"
+                    with pytest.raises(ValueError,match="uncertain|unverified|replay"):
+                        fresh.resume(worker.worker_id)
+                finally:
+                    fresh.shutdown(wait=True)
+                assert len(transport.booking.generations) == 2
+                return
             if failure_mode:
                 assert record.status == "failed", record.error
                 reason, route, status = {
@@ -655,5 +722,74 @@ def test_booked_invalid_context_metadata_is_durable_and_fences_receipt(make_conf
             with pytest.raises(RuntimeError, match="automatic replay refused"):
                 service._process_orchestrator_receipt(receipt)
             assert t.booking.calls == before
+        finally:
+            service.close()
+
+
+@pytest.mark.parametrize("fast_stage", [False, True])
+def test_booked_usage_rejection_fences_exact_orchestrator_receipt(make_config, fast_stage):
+    """Neither fast fallback nor reconnect may regenerate a rejected response."""
+    from swaag.communication import CommunicationService
+    from swaag.model import ModelQ4UsageError
+    from swaag.runtime import AgentRuntime
+
+    class ContradictoryUsage(FakeBooking):
+        @contextmanager
+        def response(self, path, body=None, *, method, timeout):
+            if path != "/v1/chat/completions":
+                with super().response(path,body,method=method,timeout=timeout) as response:
+                    yield response
+                return
+            data = json.loads(body)
+            self.calls.append((method,path,data))
+            content = json.dumps({"mode":"answer","reply":"Unverified reply"})
+            chunks = [
+                {"choices":[{"index":0,"delta":{"content":content},"finish_reason":None}]},
+                {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]},
+                {"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":9}},
+            ]
+            raw = b"".join(b"data: " + json.dumps(x).encode() + b"\n\n" for x in chunks)
+            yield Reply(raw+b"data: [DONE]\n\n")
+
+    cfg=profile(make_config)
+    cfg.communication.fast_initial_reply=fast_stage
+    cfg.communication.early_tool_acknowledgement=False
+    cfg.runtime.completion_evaluation_enabled=False
+    with CoreQ4Transport(factory=ContradictoryUsage) as t:
+        runtime=AgentRuntime(cfg)
+        service=CommunicationService(runtime,orchestrator_runtime=runtime)
+        try:
+            receipt=service._receive_orchestrator_message("Who are you?",control_id="usage_refusal")
+            with pytest.raises(ModelQ4UsageError,match="usage_prompt_count_mismatch"):
+                service._process_orchestrator_receipt(receipt)
+            rows=runtime.history.read_history(receipt["session_id"])
+            failure=[e for e in rows if e.event_type=="model_call_failed"]
+            assert len(failure)==1
+            assert failure[0].payload["terminal_control_ids"]==["usage_refusal"]
+            assert failure[0].payload["provider_response_received"] is True
+            assert not any(e.event_type in ("model_response_received","tool_called","assistant_progress") for e in rows)
+            sent=[call for call in t.booking.calls if call[1]=="/v1/chat/completions"]
+            assert len(sent)==1
+            assert sent[0][2]["response_format"]["json_schema"]["name"] == (
+                "fast_foreground_response" if fast_stage else "agent_action")
+            terminal=[e for e in rows if e.event_type=="turn_finished"]
+            if fast_stage:
+                assert not terminal
+                fast_error=next(e for e in rows if e.event_type=="orchestrator_interaction_unavailable")
+                assert fast_error.payload["control_id"]=="usage_refusal" and fast_error.payload["booked_failure_no_replay"]
+            else:
+                assert len(terminal)==1 and terminal[0].payload["termination_reason"]=="booked_usage_failure"
+            before=list(t.booking.calls)
+            with pytest.raises(RuntimeError,match="automatic replay refused"):
+                service._process_orchestrator_receipt(receipt)
+            assert t.booking.calls==before
+            # A crash can leave only the durable model failure, before the
+            # terminal-turn or fast-stage exception handler has run.
+            class BeforeTerminalHistory:
+                def iter_history_reverse(self, *args, **kwargs):
+                    yield failure[0]
+            with pytest.raises(RuntimeError,match="automatic replay refused"):
+                service._reject_recorded_booked_failure(BeforeTerminalHistory(), receipt["session_id"],"usage_refusal")
+            service._reject_recorded_booked_failure(BeforeTerminalHistory(), receipt["session_id"],"another_receipt")
         finally:
             service.close()

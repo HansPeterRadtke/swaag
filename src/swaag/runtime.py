@@ -84,6 +84,8 @@ from swaag.model import (
     ModelClient,
     ModelClientError,
     ModelQ4MetadataError,
+    ModelQ4UsageError,
+    validate_booked_completion_usage,
     ModelBackendSlotAdmissionError,
     ModelGenerationWallTimeout,
     ModelNativeToolResponseUnsupported,
@@ -406,6 +408,44 @@ class AgentRuntime:
             else:
                 self._inference_context.value = previous
 
+    @contextmanager
+    def booked_receipt_scope(self, session_id: str, control_ids: tuple[str, ...]) -> Iterator[None]:
+        """Bind exact caller receipts to booked response rejection evidence.
+
+        This thread-local scope carries no model prompt content or authority.
+        Only the orchestrator's current session can use the binding.
+        """
+        previous = getattr(self._inference_context, "booked_receipt", None)
+        self._inference_context.booked_receipt = (session_id, tuple(control_ids))
+        try:
+            yield
+        finally:
+            self._inference_context.booked_receipt = previous
+
+    def _booked_failure_control_ids(self, state: SessionState) -> list[str]:
+        bound = getattr(self._inference_context, "booked_receipt", None)
+        controls = set(bound[1]) if bound and bound[0] == state.session_id else set()
+        # A long authoritative turn may have accepted further user controls.
+        # Only controls since its exact active turn boundary belong here.
+        active = self._active_run_id(state)
+        processed = set()
+        for event in self.history.iter_history_reverse(
+            state.session_id, event_types=("turn_started", "turn_finished",
+                                           "turn_cancelled", "control_message_processed")
+        ):
+            if event.event_type == "control_message_processed":
+                control = event.payload.get("control_id")
+                if isinstance(control, str) and control:
+                    processed.add(control)
+                continue
+            if (event.event_type == "turn_started" and active
+                    and event.payload.get("run_id") == active):
+                controls.update(processed)
+                controls.update(x for x in event.payload.get("resumed_control_ids", [])
+                                if isinstance(x, str) and x)
+            break
+        return sorted(controls)
+
     def _current_inference_priority(self) -> tuple[int, str, float]:
         value = getattr(self._inference_context, "value", None)
         if isinstance(value, tuple) and len(value) == 3:
@@ -637,8 +677,8 @@ class AgentRuntime:
                 self.preemption.complete_run_cancellation(state.session_id, run_id)
                 self._heartbeat(state, run_id=run_id, phase="cancelled", detail=str(exc))
                 raise
-            except ModelQ4MetadataError as exc:
-                self._record_booked_metadata_failure(state, run_id, exc,
+            except (ModelQ4MetadataError, ModelQ4UsageError) as exc:
+                self._record_booked_failure(state, run_id, exc,
                     control_ids=(user_control_id,) if user_control_id else ())
                 self._heartbeat(state, run_id=run_id, phase="failed", detail=str(exc))
                 raise
@@ -706,8 +746,8 @@ class AgentRuntime:
                 self.preemption.complete_run_cancellation(state.session_id, run_id)
                 self._heartbeat(state, run_id=run_id, phase="cancelled", detail=str(exc))
                 raise
-            except ModelQ4MetadataError as exc:
-                self._record_booked_metadata_failure(state, run_id, exc,
+            except (ModelQ4MetadataError, ModelQ4UsageError) as exc:
+                self._record_booked_failure(state, run_id, exc,
                     control_ids=resumed_control_ids)
                 self._heartbeat(state, run_id=run_id, phase="failed", detail=str(exc))
                 raise
@@ -768,8 +808,8 @@ class AgentRuntime:
                 self.preemption.complete_run_cancellation(state.session_id, run_id)
                 self._heartbeat(state, run_id=run_id, phase="cancelled", detail=str(exc))
                 raise
-            except ModelQ4MetadataError as exc:
-                self._record_booked_metadata_failure(state, run_id, exc)
+            except (ModelQ4MetadataError, ModelQ4UsageError) as exc:
+                self._record_booked_failure(state, run_id, exc)
                 self._heartbeat(state, run_id=run_id, phase="failed", detail=str(exc))
                 raise
             except Exception as exc:
@@ -4003,7 +4043,7 @@ class AgentRuntime:
             fragment.contract.json_schema["properties"]["selected_line_ids"]["items"]["enum"] = chunk
             try:
                 payload = self._execute_tool_semantic_call(state, fragment)
-            except (ModelCallStateChanged, RunCancellationRequested):
+            except (ModelCallStateChanged, RunCancellationRequested, ModelQ4UsageError):
                 raise
             except (SemanticCallContextOverflow, OutputBudgetExhaustedError):
                 if len(chunk) < 2:
@@ -5557,7 +5597,7 @@ class AgentRuntime:
                     source_answer=source_answer,
                     candidate_answer=candidate,
                 )
-            except (RunCancellationRequested, ModelCallStateChanged):
+            except (RunCancellationRequested, ModelCallStateChanged, ModelQ4UsageError):
                 raise
             except Exception as exc:
                 last_error = str(exc)
@@ -6619,7 +6659,7 @@ class AgentRuntime:
             return []
         try:
             payload = self._execute_tool_semantic_call(state, request)
-        except (ModelCallStateChanged, RunCancellationRequested):
+        except (ModelCallStateChanged, RunCancellationRequested, ModelQ4UsageError):
             raise
         except (SemanticCallContextOverflow, BudgetExceededError, OutputBudgetExhaustedError):
             return []
@@ -6695,7 +6735,7 @@ class AgentRuntime:
             if not isinstance(count, int) or isinstance(count, bool) or count < 0:
                 raise ModelClientError("Invalid output token count")
             measured = CountResult(count, True, "provider_output_tokenizer")
-        except (ModelCallStateChanged, RunCancellationRequested):
+        except (ModelCallStateChanged, RunCancellationRequested, ModelQ4UsageError):
             raise
         except Exception:
             measured = self._counter(state).count_text(text)
@@ -6869,7 +6909,7 @@ class AgentRuntime:
                         fragment_id = str(raw_id)
                         if fragment_id in ids and fragment_id not in selected_ids:
                             selected_ids.append(fragment_id)
-            except (ModelCallStateChanged, RunCancellationRequested):
+            except (ModelCallStateChanged, RunCancellationRequested, ModelQ4UsageError):
                 raise
             except ModelClientError as exc:
                 if str(exc) == "model_unavailable":
@@ -8469,7 +8509,7 @@ class AgentRuntime:
                             (content[midpoint:], depth + 1),
                         ]
                         continue
-                    except (ModelCallStateChanged, RunCancellationRequested):
+                    except (ModelCallStateChanged, RunCancellationRequested, ModelQ4UsageError):
                         raise
                     except Exception as exc:
                         fragment_results.append(
@@ -8552,7 +8592,7 @@ class AgentRuntime:
                     )
                     else ""
                 )
-            except (ModelCallStateChanged, RunCancellationRequested):
+            except (ModelCallStateChanged, RunCancellationRequested, ModelQ4UsageError):
                 raise
             except Exception as exc:
                 # A single selector failure must not erase successful semantic
@@ -8804,7 +8844,7 @@ class AgentRuntime:
             return []
         try:
             payload = self._execute_tool_semantic_call(state, request)
-        except (ModelCallStateChanged, RunCancellationRequested):
+        except (ModelCallStateChanged, RunCancellationRequested, ModelQ4UsageError):
             raise
         except ModelClientError as exc:
             if str(exc) == "model_unavailable":
@@ -8921,7 +8961,7 @@ class AgentRuntime:
                     line_id = str(raw_id)
                     if line_id in ids and line_id not in selected_ids:
                         selected_ids.append(line_id)
-            except (ModelCallStateChanged, RunCancellationRequested):
+            except (ModelCallStateChanged, RunCancellationRequested, ModelQ4UsageError):
                 raise
             except SemanticCallContextOverflow:
                 if len(chunk) > 1:
@@ -10362,6 +10402,33 @@ class AgentRuntime:
                     ),
                 ):
                     completion = send(frozen_request, **kwargs)
+                if self.config.model.core_q4_required:
+                    validate_booked_completion_usage(completion, prepared.report)
+            except ModelQ4UsageError as exc:
+                # The response was received but failed its admitted budget
+                # contract. Preserve it as rejected evidence, never as an
+                # accepted model decision, and never retry this original.
+                guard.record("model_call_failed", {
+                    "call_id": call_id,
+                    "kind": prepared.assembly.kind,
+                    "prompt_mode": prepared.prompt_mode,
+                    "attempt": total_attempt,
+                    "error": str(exc),
+                    "error_type": type(exc).__name__,
+                    "reason_code": exc.reason_code,
+                    "model_http_request_sent": True,
+                    "provider_response_received": True,
+                    "completion_result_verified": False,
+                    "automatic_retry_suppressed": True,
+                    "terminal_control_ids": self._booked_failure_control_ids(state),
+                    "rejected_completion": to_jsonable(exc.completion),
+                })
+                guard.require_all("model_request_sent", "model_call_failed")
+                self._finish_inference(
+                    state, inference_request.request_id, status="failed", error=str(exc),
+                )
+                self.preemption.clear_active(state.session_id, call_id)
+                raise
             except ModelCallPreempted:
                 telemetry_operation.record_preemption()
                 telemetry_operation.record_partial_model_usage(
@@ -11338,6 +11405,8 @@ class AgentRuntime:
                     },
                 ),
             )
+            if isinstance(exc, ModelQ4UsageError):
+                raise
             return None, error_payload
 
         emitted_types: set[str] = set()
@@ -11497,15 +11566,15 @@ class AgentRuntime:
             )
         return ToolRunResult(session_id=state.session_id, tool_result=result, error=error)
 
-    def _record_booked_metadata_failure(
-        self, state: SessionState, run_id: str, error: ModelQ4MetadataError,
+    def _record_booked_failure(
+        self, state: SessionState, run_id: str, error: ModelQ4MetadataError | ModelQ4UsageError,
         *, control_ids: tuple[str, ...] = (),
     ) -> None:
         """Close a started turn honestly, without inventing a model answer.
 
         Count only committed tool results and admitted generation budgets from
         this exact run. Do not mark an unstarted or already terminal turn.
-        The metadata failure is not a verdict about any previous generation.
+        Metadata and rejected received usage remain distinct failure boundaries.
         """
         start = next(self.history.iter_history_reverse(
             state.session_id,
@@ -11530,21 +11599,27 @@ class AgentRuntime:
                 control = event.payload.get("control_id")
                 if isinstance(control, str) and control:
                     controls.add(control)
+        if isinstance(error, ModelQ4UsageError):
+            reason = "booked_usage_failure"
+            terminal_error = {"type": "ModelQ4UsageError", "reason_code": error.reason_code}
+        else:
+            reason = "booked_metadata_failure"
+            terminal_error = {
+                "type": "ModelQ4MetadataError", "method": error.method,
+                "path": error.path, "reason_code": error.reason_code,
+                "http_status": error.http_status,
+            }
         self.history.record_event(state, "turn_finished", {
             "turn_index": start.payload["turn_index"],
             "assistant_text": "",
             "tool_steps": tool_steps,
             "budget_reports": reports,
             "status": "failed",
-            "termination_reason": "booked_metadata_failure",
+            "termination_reason": reason,
             "run_id": run_id,
             "turn_started_sequence": start.sequence,
             "terminal_control_ids": sorted(controls),
-            "terminal_error": {
-                "type": "ModelQ4MetadataError", "method": error.method,
-                "path": error.path, "reason_code": error.reason_code,
-                "http_status": error.http_status,
-            },
+            "terminal_error": terminal_error,
         })
 
     def _finish_turn(
