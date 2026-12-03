@@ -30,7 +30,7 @@ from swaag.history_deletion_admission import (
     RetiredOperationRecord, _file_stamp, _checked_snapshot, _MAX_DB_BYTES,
     _MAX_RECEIPTS, _event_row, _fts_row, _require_rows, _schema,
     _CONTROL_KEYS, _OPERATION_KEYS, _receipt_digest, _strict_receipt_json,
-    RetainedReceiptCommitment, _validated_retained_row,
+    RetainedReceiptCommitment, _validated_retained_row, _check_receipt_references,
 )
 from swaag.history_deletion_candidate import (
     EventDisposition, _MAX_BYTES, _MAX_EVENTS, _encoded, _verified_events,
@@ -283,26 +283,6 @@ def _operation_records(rows, controls, sid, retained_ids=frozenset(), retained_c
         if row["operation_id"] not in retained_ids:
             result.append(record)
     return tuple(result)
-
-
-def _check_receipt_references(value, controls, operations):
-    """Known typed receipt references must not point into retired payloads."""
-    if isinstance(value, list):
-        for item in value:
-            _check_receipt_references(item, controls, operations)
-    elif isinstance(value, dict):
-        for kind, retired in (("control", controls), ("operation", operations)):
-            for key in (kind + "_id", "source_" + kind + "_id"):
-                identity = value.get(key)
-                if isinstance(identity, str) and identity in retired:
-                    raise CompositeDeletionError("retained data refers to a retired receipt")
-            for key in (kind + "_ids", "source_" + kind + "_ids"):
-                identities = value.get(key)
-                if isinstance(identities, list) and any(
-                        isinstance(identity, str) and identity in retired for identity in identities):
-                    raise CompositeDeletionError("retained data refers to retired receipts")
-        for item in value.values():
-            _check_receipt_references(item, controls, operations)
 
 
 def _retired_receipt_lineage(original, retired, selected, controls, operations,

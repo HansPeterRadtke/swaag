@@ -25,7 +25,7 @@ from typing import Any, Iterator, Sequence
 from swaag.control_retirement import RetiredControl
 from swaag.embedding_index import _EMBEDDING_INDEX_MIGRATIONS
 from swaag.events import DELETION_CANDIDATE_MANIFEST
-from swaag.history import _HISTORY_INDEX_MIGRATIONS, HistoryStore
+from swaag.history import _HISTORY_INDEX_MIGRATIONS, _CONTROL_ACCEPTANCE_EVENT_TYPES, HistoryStore
 from swaag.history_deletion_candidate import (
     CanonicalDeletionFence, DeletionCandidateError, _read_verified_candidate_events,
     stage_canonical_deletion_candidate, verify_canonical_deletion_candidate,
@@ -389,6 +389,87 @@ def _retained_input(rows, commitments, keys, sid):
     return tuple(sorted(result, key=lambda row:row[0]))
 
 
+def _check_receipt_references(value, controls, operations):
+    """Known typed receipt references must not point into retired payloads."""
+    if isinstance(value, list):
+        for item in value:
+            _check_receipt_references(item, controls, operations)
+    elif isinstance(value, dict):
+        for kind, retired in (("control", controls), ("operation", operations)):
+            for key in (kind + "_id", "source_" + kind + "_id"):
+                identity = value.get(key)
+                if isinstance(identity, str) and identity in retired:
+                    raise CompositeDeletionError("retained data refers to a retired receipt")
+            for key in (kind + "_ids", "source_" + kind + "_ids"):
+                identities = value.get(key)
+                if isinstance(identities, list) and any(
+                        isinstance(identity, str) and identity in retired for identity in identities):
+                    raise CompositeDeletionError("retained data refers to retired receipts")
+        for item in value.values():
+            _check_receipt_references(item, controls, operations)
+
+
+def _validate_mixed_receipt_relationships(events, expected, controls, operations):
+    """Check relationships independently of individual row commitments.
+
+    The legacy all-retired v1 format remains an exact independently reviewed
+    terminal inventory. In v2, surviving acceptance events and linked
+    operations must agree with the retained and retired receipt dispositions.
+    This checks known internal relationships, not the completeness of the
+    original review or semantic copy closure outside the candidate.
+    """
+    if not (expected.retained_controls or expected.retained_operations):
+        return
+    sid = expected.canonical.session_id
+    kept_controls = {row[0]:dict(zip(_CONTROL_KEYS,row)) for row in controls}
+    kept_operations = {row[0]:dict(zip(_OPERATION_KEYS,row)) for row in operations}
+    retired_controls = {row.receipt.control_id:row.receipt.status for row in expected.controls}
+    retired_operations = {row.receipt.operation_id:row.receipt.status for row in expected.operations}
+    accepted = set()
+
+    for event in events:
+        _check_receipt_references(event.payload, retired_controls, retired_operations)
+        _check_receipt_references(event.metadata, retired_controls, retired_operations)
+        if event.event_type not in _CONTROL_ACCEPTANCE_EVENT_TYPES:
+            continue
+        identity = event.payload.get("control_id")
+        row = kept_controls.get(identity) if isinstance(identity,str) else None
+        if (row is None or identity in accepted or row["status"]!="processed"
+                or event.event_type!="control_message_processed"
+                or event.payload.get("session_id")!=sid
+                or event.payload.get("message")!=row["message"]):
+            raise CompositeDeletionError("surviving control acceptance conflicts with reviewed receipts")
+        accepted.add(identity)
+    if accepted != {identity for identity,row in kept_controls.items() if row["status"]=="processed"}:
+        raise CompositeDeletionError("retained processed control lacks surviving exact acceptance")
+
+    for rows,field in ((kept_controls,"authority_json"),(kept_operations,"result_json")):
+        for row in rows.values():
+            _check_receipt_references(row, retired_controls, retired_operations)
+            if row[field] is not None:
+                _check_receipt_references(_strict_receipt_json(row[field]),
+                                          retired_controls, retired_operations)
+
+    def linked_control(operation_id):
+        return "voiceop-"+hashlib.sha256(operation_id.encode("utf-8")).hexdigest()
+
+    for identity,row in kept_operations.items():
+        linked = linked_control(identity)
+        if linked in retired_controls:
+            raise CompositeDeletionError("retained operation links to retired control")
+        control = kept_controls.get(linked)
+        if control is not None and control["message"]!=row["message"]:
+            raise CompositeDeletionError("retained operation and linked control payload differ")
+        if row["status"]=="completed" and (control is None or control["status"]!="processed"):
+            raise CompositeDeletionError("retained completed operation lacks processed control")
+    for identity,status in retired_operations.items():
+        linked = linked_control(identity)
+        if linked in kept_controls:
+            raise CompositeDeletionError("retired operation links to retained control")
+        if status=="completed" and retired_controls.get(linked)!="processed":
+            raise CompositeDeletionError("retired completed operation lacks retired processed control")
+
+
 def stage_composite_deletion_candidate(
     destination: Path, events: Sequence[HistoryEvent], expected: CompositeDeletionFence,
     *, retained_controls: Sequence[dict] = (), retained_operations: Sequence[dict] = (),
@@ -408,6 +489,10 @@ def stage_composite_deletion_candidate(
                                _CONTROL_KEYS, expected.canonical.session_id)
     operations = _retained_input(retained_operations, expected.retained_operations,
                                  _OPERATION_KEYS, expected.canonical.session_id)
+    try:
+        _validate_mixed_receipt_relationships(events, expected, controls, operations)
+    except (ValueError,TypeError,KeyError,RecursionError):
+        raise CompositeDeletionError("candidate receipt relationships are unverified") from None
     root = Path(destination).absolute()
     if root.parent.resolve() != root.parent or root.parent.is_symlink():
         raise CompositeDeletionError("candidate parent is indirect")
@@ -530,6 +615,7 @@ def _require_receipt_rows(db, table, keys, retired_rows, commitments, sid):
     retired = {row[0]:row for row in retired_rows}
     retained = {row.receipt_id:row.row_sha256 for row in commitments}
     total = 0
+    verified = []
     sql = "SELECT " + ",".join(keys) + " FROM " + table + " ORDER BY " + keys[0]
     for actual in db.execute(sql):
         actual = tuple(actual)
@@ -546,10 +632,12 @@ def _require_receipt_rows(db, table, keys, retired_rows, commitments, sid):
             if (len(encoded) > _MAX_RECEIPT_BYTES or total > _MAX_BYTES
                     or hashlib.sha256(encoded).hexdigest() != retained.pop(identity)):
                 raise CompositeDeletionError("candidate retained receipt differs from trusted fence")
+            verified.append(actual)
         else:
             raise CompositeDeletionError("candidate contains unreviewed receipt")
     if retired or retained:
         raise CompositeDeletionError("candidate receipt inventory is incomplete")
+    return tuple(verified)
 
 
 def require_composite_deletion_candidate(root: Path, expected: CompositeDeletionFence) -> None:
@@ -573,16 +661,17 @@ def require_composite_deletion_candidate(root: Path, expected: CompositeDeletion
                           map(_fts_row, events), "lexical index")
             _require_rows(db, "SELECT * FROM indexed_sessions ORDER BY session_id",
                           [(expected.canonical.session_id, expected.canonical.event_count)], "history cursor")
-            _require_receipt_rows(db, "control_messages", _CONTROL_KEYS, _control_rows(expected),
-                                  expected.retained_controls, expected.canonical.session_id)
+            controls = _require_receipt_rows(db, "control_messages", _CONTROL_KEYS, _control_rows(expected),
+                                             expected.retained_controls, expected.canonical.session_id)
         with _checked_snapshot(root / "derived_embeddings.sqlite3") as db:
             _require_rows(db, "SELECT * FROM excluded_history_sequences ORDER BY session_id,sequence",
                           _exclusion_rows(expected), "embedding exclusions")
             _require_rows(db, "SELECT * FROM embeddings", (), "embedding payloads")
             _require_rows(db, "SELECT * FROM indexed_sessions", (), "embedding cursor")
         with _checked_snapshot(root / "orchestrator_operations.sqlite3") as db:
-            _require_receipt_rows(db, "operations", _OPERATION_KEYS, _operation_rows(expected),
-                                  expected.retained_operations, expected.canonical.session_id)
+            operations = _require_receipt_rows(db, "operations", _OPERATION_KEYS, _operation_rows(expected),
+                                               expected.retained_operations, expected.canonical.session_id)
+        _validate_mixed_receipt_relationships(events, expected, controls, operations)
         if before != _snapshot_tree(root, expected):
             raise CompositeDeletionError("candidate changed during verification")
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError) as exc:

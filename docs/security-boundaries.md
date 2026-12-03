@@ -179,7 +179,14 @@ canonical event/index/FTS row and exact cursor, validates the complete
 supported SQLite schema and retirement write fences, checks database and
 FTS integrity (the FTS command runs on an in-memory copy), and compares all
 terminal receipt metadata and the exact retained row commitments, including
-raw JSON encodings. It refuses extra root/session files, legacy
+raw JSON encodings. For v2 it also checks the surviving exact canonical
+acceptance event for each retained processed control, no orphan or duplicate
+acceptance, and the known operation-to-control payload and disposition
+relationships. These checks occur before creating a candidate and again at
+read-only admission; an internally inconsistent independently supplied row
+commitment cannot override them. The all-retired v1 inventory interface
+remains compatible and requires its separate original-source review.
+It refuses extra root/session files, legacy
 projections, SQLite sidecars, symlinks, hardlinks, mixed-session stores and
 missing or conflicting rows rather than repairing them during admission.
 The candidate is a closed quiescent snapshot, with bounded journal, receipt
