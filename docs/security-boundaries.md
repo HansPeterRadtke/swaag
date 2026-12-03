@@ -113,3 +113,15 @@ public deletion CLI. The tests use disposable originals and staging roots
 only. Complete authorization, dependency closure, interruption-safe
 multi-store transition, physical residual-copy verification, and
 post-deletion executable context semantics remain separate acceptance work.
+
+### Reuse of objective-specific stored projections
+
+Tool-result and runtime-context projection reuse goes through the verified
+reverse history reader for both active and archived sources. A lookup checks
+canonical membership and payload integrity before evaluating objective, source
+identity and token bounds. A missing, retyped or modified newer projection
+cannot silently cause an older record to be reused. Warm lookups filter event
+types before decoding unrelated large payloads and close the read iterator
+even on an early match. This protects the retrieval of recorded projections;
+it does not certify their semantic correctness or replace the separate
+source and deletion-authority checks.

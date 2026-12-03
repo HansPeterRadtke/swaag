@@ -2004,6 +2004,25 @@ class HistoryStore:
         self._ensure_session_indexed(session_id)
         return self._sqlite_complete_through(session_id) >= sequence
 
+    def _latest_verified_projection(
+        self, session_id: str, event_type: str, reusable: Callable[[HistoryEvent], bool],
+    ) -> HistoryEvent | None:
+        """Check exact canonical membership and payload before reusing a reduction.
+
+        The verified reverse reader checks even omitted/retyped newer events
+        before an older match can be accepted. Filter by event type before
+        decoding payloads and close the read transaction on an early match.
+        """
+        self._require_executable_history(session_id)
+        events = self.iter_history_reverse(session_id, event_types=(event_type,))
+        try:
+            for event in events:
+                if reusable(event):
+                    return event
+            return None
+        finally:
+            events.close()
+
     def latest_tool_result_projection(
         self,
         session_id: str,
@@ -2013,69 +2032,20 @@ class HistoryStore:
         source_event_hash: str,
         max_projected_tokens: int,
     ) -> HistoryEvent | None:
-        """Find a reusable durable projection without loading an entire active history."""
-        self._require_executable_history(session_id)
-        if self.history_path(session_id).exists():
-            self._ensure_session_indexed(session_id)
-            with self._sqlite_connect() as connection:
-                rows = connection.execute(
-                    """
-                    SELECT session_id, sequence, event_id, timestamp, event_type,
-                           payload_json, metadata_json, prev_hash, event_hash
-                    FROM events
-                    WHERE session_id=? AND event_type='tool_result_projected'
-                    ORDER BY sequence DESC
-                    """,
-                    (session_id,),
-                )
-                for row in rows:
-                    payload = json.loads(str(row["payload_json"]))
-                    if payload.get("objective_sha256") != objective_sha256:
-                        continue
-                    if payload.get("source_event_sequence") != source_event_sequence:
-                        continue
-                    if source_event_hash and str(payload.get("source_event_hash", "")) != source_event_hash:
-                        continue
-                    projected_tokens = payload.get("projected_tokens")
-                    if (
-                        not isinstance(projected_tokens, int)
-                        or isinstance(projected_tokens, bool)
-                        or not 0 < projected_tokens <= max_projected_tokens
-                    ):
-                        continue
-                    return HistoryEvent(
-                        id=str(row["event_id"]),
-                        session_id=str(row["session_id"]),
-                        sequence=int(row["sequence"]),
-                        timestamp=str(row["timestamp"]),
-                        type=str(row["event_type"]),
-                        version=1,
-                        payload=payload,
-                        metadata=json.loads(str(row["metadata_json"])),
-                        prev_hash=row["prev_hash"],
-                        hash=str(row["event_hash"]),
-                    )
-            return None
-
-        # Archived histories are immutable and already read in bounded shards.
-        for event in reversed(HistoryArchiveStore(self.root).read_events(session_id)):
-            if event.event_type != "tool_result_projected":
-                continue
+        """Find a canonical objective/source-bound durable tool reduction."""
+        def reusable(event: HistoryEvent) -> bool:
             payload = event.payload
-            if payload.get("objective_sha256") != objective_sha256:
-                continue
-            if payload.get("source_event_sequence") != source_event_sequence:
-                continue
-            if source_event_hash and str(payload.get("source_event_hash", "")) != source_event_hash:
-                continue
             projected_tokens = payload.get("projected_tokens")
-            if (
-                isinstance(projected_tokens, int)
+            return (
+                payload.get("objective_sha256") == objective_sha256
+                and payload.get("source_event_sequence") == source_event_sequence
+                and (not source_event_hash
+                     or str(payload.get("source_event_hash", "")) == source_event_hash)
+                and isinstance(projected_tokens, int)
                 and not isinstance(projected_tokens, bool)
                 and 0 < projected_tokens <= max_projected_tokens
-            ):
-                return event
-        return None
+            )
+        return self._latest_verified_projection(session_id, "tool_result_projected", reusable)
 
     def latest_runtime_context_projection(
         self,
@@ -2086,15 +2056,12 @@ class HistoryStore:
         objective_sha256: str,
         max_projected_tokens: int,
     ) -> HistoryEvent | None:
-        """Find a reusable objective-specific projection of unchanged raw state."""
-        self._require_executable_history(session_id)
-
+        """Find a canonical objective-specific projection of unchanged raw state."""
         def reusable(event: HistoryEvent) -> bool:
             payload = event.payload
             projected_tokens = payload.get("projected_tokens")
             return (
-                event.event_type == "runtime_context_projected"
-                and payload.get("source_name") == source_name
+                payload.get("source_name") == source_name
                 and payload.get("source_sha256") == source_sha256
                 and payload.get("objective_sha256") == objective_sha256
                 and isinstance(projected_tokens, int)
@@ -2102,41 +2069,7 @@ class HistoryStore:
                 and 0 < projected_tokens <= max_projected_tokens
                 and bool(str(payload.get("projection", "")).strip())
             )
-
-        if self.history_path(session_id).exists():
-            self._ensure_session_indexed(session_id)
-            with self._sqlite_connect() as connection:
-                rows = connection.execute(
-                    """
-                    SELECT session_id, sequence, event_id, timestamp, event_type,
-                           payload_json, metadata_json, prev_hash, event_hash
-                    FROM events
-                    WHERE session_id=? AND event_type='runtime_context_projected'
-                    ORDER BY sequence DESC
-                    """,
-                    (session_id,),
-                )
-                for row in rows:
-                    event = HistoryEvent(
-                        id=str(row["event_id"]),
-                        session_id=str(row["session_id"]),
-                        sequence=int(row["sequence"]),
-                        timestamp=str(row["timestamp"]),
-                        type=str(row["event_type"]),
-                        version=1,
-                        payload=json.loads(str(row["payload_json"])),
-                        metadata=json.loads(str(row["metadata_json"])),
-                        prev_hash=row["prev_hash"],
-                        hash=str(row["event_hash"]),
-                    )
-                    if reusable(event):
-                        return event
-            return None
-
-        for event in reversed(HistoryArchiveStore(self.root).read_events(session_id)):
-            if reusable(event):
-                return event
-        return None
+        return self._latest_verified_projection(session_id, "runtime_context_projected", reusable)
 
     def iter_history_chunks(
         self,

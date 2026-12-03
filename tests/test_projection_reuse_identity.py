@@ -53,15 +53,16 @@ def test_failed_identical_tool_reduction_is_not_repeated_during_one_preparation(
     assert calls==[(12,64)], 'Unchanged source/objective/target must not pay the same failed semantic selection each round'
 
 
-def test_archived_projection_reuse_requires_the_same_objective(make_config, monkeypatch, tmp_path):
-    from swaag.history_archive import HistoryArchiveStore
+def test_archived_projection_reuse_requires_the_same_objective(make_config, tmp_path):
     runtime=AgentRuntime(make_config(),model_client=object());state=runtime.create_or_load_session()
     event=runtime.history.record_event(state,'tool_result_projected',{
         'source_event_sequence':12,'source_event_hash':'source','tool_name':'read_file',
         'target_tokens':80,'original_tokens':200,'projected_tokens':40,'overflow_tokens':100,
         'objective_sha256':sha256_text('Alpha'),'projection':'Alpha is green.'})
-    monkeypatch.setattr(runtime.history,'history_path',lambda _sid:tmp_path/'absent-history.jsonl')
-    monkeypatch.setattr(HistoryArchiveStore,'read_events',lambda self,_sid:[event])
+    original = runtime.history.read_history(state.session_id)
+    runtime.history.archive_session(state.session_id, remove_active=True)
+    assert not runtime.history.history_path(state.session_id).exists()
+    assert runtime.history.read_history(state.session_id) == original
     for objective,expected in [('Alpha',True),('Beta',False)]:
         found=runtime._stored_tool_result_projection(state,original_request=objective,
             source_event_sequence=12,source_event_hash='source',target_tokens=80)
