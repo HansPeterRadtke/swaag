@@ -15,7 +15,11 @@ from pathlib import Path
 import re
 from typing import Any, Iterator
 
+from swaag.control_retirement import (
+    RetiredControl, ControlRetirementIncomplete, require_no_control_projections,
+)
 from swaag.embedding_index import _EMBEDDING_INDEX_MIGRATIONS
+from swaag.history import _HISTORY_INDEX_MIGRATIONS
 from swaag.orchestrator_operations import _OPERATION_MIGRATIONS, _TERMINAL_STATUSES
 from swaag.utils import validate_storage_identifier
 
@@ -182,3 +186,75 @@ def require_history_privacy_fence(root: Path, expected: HistoryPrivacyFence) -> 
         raise PrivacyRestoreError("candidate would restore excluded history derivatives")
     if not set(expected.retired_operations) <= set(candidate.retired_operations):
         raise PrivacyRestoreError("candidate would restore retired operation payloads or outcomes")
+
+
+@dataclass(frozen=True, slots=True)
+class ControlRetirementFence:
+    """Independent content-free receipt fence for the history/control store."""
+    retired_controls: tuple[RetiredControl, ...]
+
+    def __post_init__(self):
+        if (type(self.retired_controls) is not tuple
+                or any(not isinstance(item, RetiredControl) for item in self.retired_controls)
+                or len({item.control_id for item in self.retired_controls})
+                   != len(self.retired_controls)):
+            raise ValueError("invalid retired control identities")
+
+    def to_payload(self) -> dict[str, Any]:
+        return {"version": 1, "retired_controls": [
+            {"session_id": row.session_id, "control_id": row.control_id, "status": row.status}
+            for row in sorted(self.retired_controls)]}
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> ControlRetirementFence:
+        if (not isinstance(payload, dict) or set(payload) != {"version", "retired_controls"}
+                or type(payload["version"]) is not int or payload["version"] != 1
+                or not isinstance(payload["retired_controls"], list)):
+            raise ValueError("invalid control retirement manifest")
+        try:
+            return cls(tuple(RetiredControl(**row) for row in payload["retired_controls"]))
+        except (TypeError, ValueError):
+            raise ValueError("invalid control retirement manifest") from None
+
+
+def capture_control_retirement_fence(root: Path) -> ControlRetirementFence:
+    """Verify quiescent receipt rows and absence of their known legacy copies.
+
+    This checks the control ledger and two exact projection locations only.
+    It does not admit a restored conversation for execution, erase storage
+    media, or verify canonical and other cross-store deletion closure.
+    """
+    root = Path(root).absolute()
+    if root.resolve() != root or root.is_symlink() or not root.is_dir():
+        raise PrivacyRestoreError("control retirement candidate root is unavailable or indirect")
+    try:
+        with _snapshot(root / "history.sqlite3", _HISTORY_INDEX_MIGRATIONS) as db:
+            if db.execute("""SELECT 1 FROM control_messages WHERE payload_retired=1 AND (
+                message<>'' OR source<>'' OR authority_json<>'[]'
+                OR status NOT IN ('processed','canceled')
+                OR (status='processed' AND (processed_at IS NULL OR processed_at=''))
+                OR (status='canceled' AND processed_at IS NOT NULL)) LIMIT 1""").fetchone():
+                raise PrivacyRestoreError("retired control retains payload or invalid outcome")
+            controls = tuple(RetiredControl(row["session_id"], row["control_id"], row["status"])
+                             for row in db.execute(
+                                 "SELECT session_id,control_id,status FROM control_messages "
+                                 "WHERE payload_retired=1 ORDER BY control_id"))
+            for receipt in controls:
+                require_no_control_projections(root, receipt)
+        return ControlRetirementFence(controls)
+    except (ValueError, TypeError, ControlRetirementIncomplete, OSError):
+        raise PrivacyRestoreError("candidate terminal control retirement is incomplete") from None
+
+
+def require_control_retirement_fence(root: Path, expected: ControlRetirementFence) -> None:
+    """Reject rollback of known retired receipt identities and outcomes.
+
+    Use this in addition to the embedding/operation and canonical fences,
+    with an independently retained trusted current manifest, never the
+    candidate's own potentially obsolete copy.
+    """
+    if not isinstance(expected, ControlRetirementFence):
+        raise TypeError("independently trusted control retirement fence required")
+    actual = capture_control_retirement_fence(root)
+    if not set(expected.retired_controls) <= set(actual.retired_controls):
+        raise PrivacyRestoreError("candidate would restore retired controls or change their outcomes")

@@ -18,7 +18,12 @@ from typing import Any, Callable, Iterable, Iterator
 from weakref import WeakValueDictionary
 
 from swaag.capacity import positive_capacity, require_capacity
-from swaag.session_lock import exclusive_control_mutation
+from swaag.session_lock import exclusive_control_mutation, session_execution_lock, session_control_lock
+from swaag.control_retirement import (
+    CONTROL_RETIREMENT_MIGRATION, ControlPayloadRetired, ControlRetirementIncomplete,
+    RetiredControl, projection_paths, inspect_projection, remove_verified_projection,
+    require_no_control_projections, sync_control_projection_directories,
+)
 from swaag.questions import question_record, normalize_question, QUESTION_FIELDS
 from swaag.redaction import redact_for_persistence
 from swaag.environment.state import EnvironmentState, ProcessRecord, ShellSessionState, WorkspaceState
@@ -83,6 +88,10 @@ def model_failure_requires_reconciliation(payload: dict[str, Any]) -> bool:
 # Retain a compact, explicitly projected view of the canonical events. A
 # projected row is not a HistoryEvent and must never be hashed or exported
 # as though it were the original. The source hash identifies that original.
+_CONTROL_ACCEPTANCE_EVENT_TYPES = (
+    "control_message_processed", "agent_question_revised", "agent_question_revision_rejected",
+)
+
 _RECOVERY_EVENT_TYPES = frozenset({
     "model_request_sent", "model_response_received", "model_call_failed",
     "retry", "model_call_preempted", "model_call_replayed",
@@ -285,6 +294,7 @@ _HISTORY_INDEX_MIGRATIONS = (
         """,
     ),
     ("ALTER TABLE control_messages ADD COLUMN authority_json TEXT NOT NULL DEFAULT '[]'",),
+    CONTROL_RETIREMENT_MIGRATION,
 )
 
 
@@ -697,6 +707,7 @@ class HistoryStore:
         self._require_not_deletion_candidate()
         if not isinstance(control_id, str) or not control_id:
             raise ValueError("control_id is required")
+        self.require_control_payload_available(session_id, control_id)
         if not self.history_path(session_id).exists():
             return 1
         with self._sqlite_connect() as connection:
@@ -1261,8 +1272,10 @@ class HistoryStore:
         }
         with self._sqlite_connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            existing = connection.execute("SELECT session_id,message,source FROM control_messages WHERE control_id=?", (control_id,)).fetchone()
+            existing = connection.execute("SELECT session_id,payload_retired FROM control_messages WHERE control_id=?", (control_id,)).fetchone()
             if existing is not None:
+                if existing["payload_retired"]:
+                    raise ControlPayloadRetired("control payload retired; original receipt cannot be replayed")
                 if existing["session_id"] != session_id:
                     raise ValueError("control_id is already bound to a different session")
                 # Preserve the established idempotency contract: within one session,
@@ -1291,51 +1304,61 @@ class HistoryStore:
                 self._write_projection(self.control_inbox_dir(session_id) / f"{control_id}.json", payload)
         return payload
 
-    def list_pending_control_messages(self, session_id: str) -> list[dict[str, Any]]:
-        self._require_executable_history(session_id)
+    def _pending_control_snapshot(self, session_id: str) -> list[dict[str, Any]]:
         with self._sqlite_connect() as connection:
             rows = connection.execute(
                 """
                 SELECT control_id, session_id, message, source, created_at, priority, authority_json
                 FROM control_messages
-                WHERE session_id=? AND status='pending'
+                WHERE session_id=? AND status='pending' AND payload_retired=0
                 ORDER BY created_at, control_id
-                """,
-                (session_id,),
+                """, (session_id,),
             ).fetchall()
-        if rows:
-            return [{**{k: row[k] for k in row.keys() if k != "authority_json"},
-                     "authority": json.loads(row["authority_json"])} for row in rows]
-        # Compatibility import for control files created before SQLite-backed control state.
-        inbox = self.control_inbox_dir(session_id)
-        if not inbox.exists():
-            return []
-        imported: list[dict[str, Any]] = []
-        for path in sorted(inbox.glob("*.json")):
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            if not isinstance(payload, dict):
-                continue
-            control_id = str(payload.get("control_id") or path.stem)
-            with self._sqlite_connect() as connection:
-                existing = connection.execute(
-                    "SELECT status FROM control_messages WHERE control_id=?",
-                    (control_id,),
-                ).fetchone()
-            if existing is not None:
-                if str(existing["status"]) != "pending":
-                    path.unlink(missing_ok=True)
-                continue
-            restored = self.enqueue_control_message(
-                session_id,
-                str(payload.get("message", "")),
-                source=str(payload.get("source", "legacy")),
-                control_id=control_id, authority=payload.get("authority", []),
-            )
-            imported.append(restored)
-        return imported
+        return [{**{k: row[k] for k in row.keys() if k != "authority_json"},
+                 "authority": json.loads(row["authority_json"])} for row in rows]
+
+    def list_pending_control_messages(self, session_id: str) -> list[dict[str, Any]]:
+        self._require_executable_history(session_id)
+        pending = self._pending_control_snapshot(session_id)
+        if pending or not self.control_inbox_dir(session_id).exists():
+            return pending
+        with session_control_lock(self, session_id):
+            pending = self._pending_control_snapshot(session_id)
+            if pending:
+                return pending
+            # Compatibility import for control files created before SQLite-backed control state.
+            inbox = self.control_inbox_dir(session_id)
+            if not inbox.exists():
+                return []
+            imported: list[dict[str, Any]] = []
+            for path in sorted(inbox.glob("*.json")):
+                self.require_control_payload_available(session_id, path.stem)
+                try:
+                    payload = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if not isinstance(payload, dict):
+                    continue
+                control_id = str(payload.get("control_id") or path.stem)
+                with self._sqlite_connect() as connection:
+                    existing = connection.execute(
+                        "SELECT status,payload_retired FROM control_messages WHERE control_id=?",
+                        (control_id,),
+                    ).fetchone()
+                if existing is not None:
+                    if existing["payload_retired"]:
+                        raise ControlPayloadRetired("retired control has an unreviewed legacy copy")
+                    if str(existing["status"]) != "pending":
+                        path.unlink(missing_ok=True)
+                    continue
+                restored = self.enqueue_control_message(
+                    session_id,
+                    str(payload.get("message", "")),
+                    source=str(payload.get("source", "legacy")),
+                    control_id=control_id, authority=payload.get("authority", []),
+                )
+                imported.append(restored)
+            return imported
 
     def list_authoritative_control_messages(self, session_id: str) -> list[dict[str, Any]]:
         """Return durable user controls in delivery order, including already-processed controls.
@@ -1350,7 +1373,7 @@ class HistoryStore:
                 """
                 SELECT control_id, session_id, message, source, created_at, priority, status, processed_at, authority_json
                 FROM control_messages
-                WHERE session_id=? AND status IN ('pending', 'processed')
+                WHERE session_id=? AND status IN ('pending', 'processed') AND payload_retired=0
                 ORDER BY created_at, control_id
                 """,
                 (session_id,),
@@ -1358,18 +1381,113 @@ class HistoryStore:
         return [{**{k: row[k] for k in row.keys() if k != "authority_json"},
                      "authority": json.loads(row["authority_json"])} for row in rows]
 
+    @exclusive_control_mutation
     def mark_control_message_processed(self, session_id: str, control_id: str) -> None:
         self._require_executable_history(session_id)
         with self._sqlite_connect() as connection:
-            connection.execute(
-                "UPDATE control_messages SET status='processed', processed_at=? WHERE session_id=? AND control_id=?",
-                (utc_now_iso(), session_id, control_id),
-            )
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT status,payload_retired FROM control_messages WHERE session_id=? AND control_id=?",
+                (session_id, control_id),
+            ).fetchone()
+            if row is None:
+                raise HistoryInvariantError("unknown control receipt cannot be acknowledged")
+            if row["payload_retired"]:
+                raise ControlPayloadRetired("retired control cannot be acknowledged again")
+            if row["status"] == "canceled":
+                raise HistoryInvariantError("canceled control cannot become processed")
+            if row["status"] == "pending":
+                connection.execute(
+                    "UPDATE control_messages SET status='processed', processed_at=? WHERE session_id=? AND control_id=?",
+                    (utc_now_iso(), session_id, control_id),
+                )
+            elif row["status"] != "processed":
+                raise HistoryInvariantError("unsupported control receipt state")
+        # A retry may reconcile a file left by a crash but must preserve
+        # the original terminal outcome and acknowledgement timestamp.
         inbox_path = self.control_inbox_dir(session_id) / f"{control_id}.json"
         processed_path = self.control_processed_dir(session_id) / f"{control_id}.json"
         if inbox_path.exists():
             _ensure_directory(processed_path.parent)
             os.replace(inbox_path, processed_path)
+
+    def require_control_payload_available(self, session_id: str, control_id: str) -> None:
+        """Reject exact retired receipt reuse, including pre-retirement caller snapshots."""
+        self._require_not_deletion_candidate()
+        with self._sqlite_connect() as connection:
+            row = connection.execute(
+                "SELECT session_id,payload_retired FROM control_messages WHERE control_id=?",
+                (control_id,),
+            ).fetchone()
+        if row is not None and row["payload_retired"]:
+            raise ControlPayloadRetired("control payload retired; original receipt cannot be replayed")
+        if row is not None and row["session_id"] != session_id:
+            raise HistoryInvariantError("control identity belongs to a different session")
+
+    def retire_terminal_control_payload(self, session_id: str, control_id: str, *,
+                                        expected_status: str) -> RetiredControl:
+        """Internal component only; not a deletion API or full erasure.
+
+        The operator must independently establish authorization, exact copy
+        closure and quiescence of all consumers. The execution/control locks
+        fence cooperating turn/queue writers. Commit the immutable content-free
+        identity BEFORE removing the exact legacy file copies. A later retry
+        reconciles an interrupted file cleanup without recovering old text.
+        """
+        receipt = RetiredControl(session_id, control_id, expected_status)
+        # Reject indirect paths before any session lock or file mutation.
+        tuple(projection_paths(self.root, receipt))
+        self._require_executable_history(session_id)
+        with session_execution_lock(self, session_id, blocking=False) as acquired:
+            if not acquired:
+                raise ControlRetirementIncomplete("session execution is not quiescent")
+            with session_control_lock(self, session_id):
+                if os.path.lexists(self.active_run_path(session_id)):
+                    raise ControlRetirementIncomplete("session retains an active run marker")
+                with self._sqlite_connect() as connection:
+                    row = connection.execute(
+                        "SELECT * FROM control_messages WHERE control_id=?", (control_id,)
+                    ).fetchone()
+                if (row is None or row["session_id"] != session_id
+                        or row["status"] != expected_status):
+                    raise HistoryInvariantError("terminal control identity or outcome is unverified")
+                original = None if row["payload_retired"] else dict(row)
+                if original is not None:
+                    # A processed queue flag alone is not evidence that the
+                    # original was accepted. Do not infer completion of tools.
+                    matches = list(self._verified_control_acceptance_events(session_id, control_id))
+                    if expected_status == "processed":
+                        if original["source"] == "question_revision":
+                            valid = (len(matches) == 1 and matches[0].event_type in {
+                                "agent_question_revised", "agent_question_revision_rejected"})
+                        else:
+                            valid = (len(matches) == 1
+                                     and matches[0].event_type == "control_message_processed"
+                                     and matches[0].payload.get("session_id") == session_id
+                                     and matches[0].payload.get("message") == original["message"])
+                        if not valid or not original["processed_at"]:
+                            raise HistoryInvariantError("processed control lacks exact original acceptance evidence")
+                    elif matches or original["processed_at"] is not None:
+                        raise HistoryInvariantError("canceled control conflicts with original acceptance evidence")
+                copies = [(path, inspect_projection(path, receipt, original))
+                          for path in projection_paths(self.root, receipt)]
+                with self._sqlite_connect() as connection:
+                    connection.execute("PRAGMA secure_delete=ON")
+                    connection.execute("BEGIN IMMEDIATE")
+                    current = connection.execute(
+                        "SELECT * FROM control_messages WHERE control_id=?", (control_id,)
+                    ).fetchone()
+                    if current is None or dict(current) != dict(row):
+                        raise HistoryInvariantError("terminal control changed before retirement")
+                    if not current["payload_retired"]:
+                        connection.execute(
+                            "UPDATE control_messages SET message='',source='',authority_json='[]',payload_retired=1 "
+                            "WHERE control_id=?", (control_id,))
+                for path, identity in copies:
+                    remove_verified_projection(path, receipt, identity)
+                sync_control_projection_directories(self.root, receipt)
+                require_no_control_projections(self.root, receipt)
+                return receipt
 
     def control_message_status(self, session_id: str, control_id: str) -> str | None:
         """Read the exact durable receipt state, including withdrawn controls.
@@ -1384,15 +1502,49 @@ class HistoryStore:
             ).fetchone()
         return str(row["status"]) if row is not None else None
 
+    def _verified_control_acceptance_events(self, session_id: str, control_id: str):
+        """Check exact original receipt evidence, including typed question controls."""
+        path = self.history_path(session_id)
+        if not path.exists():
+            archived = HistoryArchiveStore(self.root).resolve(session_id)
+            if archived is None or archived.session_id != session_id:
+                # A queue can exist before its original journal is created.
+                # Previously indexed data is evidence of a missing source,
+                # never proof that no acceptance took place.
+                if self._sqlite_complete_through(session_id):
+                    raise HistoryCorruptionError("original control acceptance source is missing")
+                with self._sqlite_connect() as connection:
+                    if connection.execute(
+                        "SELECT 1 FROM events WHERE session_id=? LIMIT 1", (session_id,)
+                    ).fetchone():
+                        raise HistoryCorruptionError("original control acceptance source is missing")
+                return
+            # A cataloged but missing archive is not an unstarted session.
+        try:
+            for event in self.iter_history_reverse(
+                session_id, event_types=_CONTROL_ACCEPTANCE_EVENT_TYPES,
+                receipt_control_id=control_id,
+            ):
+                if event.payload.get("control_id") == control_id:
+                    yield event
+        except FileNotFoundError:
+            raise HistoryCorruptionError("original control acceptance source is missing") from None
+
     @exclusive_control_mutation
     def cancel_pending_control_message(self, session_id: str, control_id: str) -> bool:
-        """Withdraw an unconsumed receipt atomically with action acceptance.
-
-        The canonical row retains the exact accepted input. A consumed receipt
-        is never described as unexecuted; run/tool cancellation keeps its own
-        durable outcome and the caller must not replay uncertain effects.
-        """
+        """Withdraw only a receipt that has not been accepted in its original journal."""
         self._require_executable_history(session_id)
+        if self.control_message_status(session_id, control_id) != "pending":
+            return False
+        # The same control lock protects appending acceptance events. A crash
+        # before queue acknowledgement must not allow a false cancellation.
+        accepted = self._verified_control_acceptance_events(session_id, control_id)
+        try:
+            if next(accepted, None) is not None:
+                raise HistoryInvariantError(
+                    "pending receipt has original acceptance evidence; cancellation outcome requires reconciliation")
+        finally:
+            accepted.close()
         with self._sqlite_connect() as connection:
             cursor = connection.execute(
                 "UPDATE control_messages SET status='canceled' WHERE session_id=? AND control_id=? AND status='pending'",
@@ -1581,6 +1733,12 @@ class HistoryStore:
         wanted = set(control_ids)
         if not wanted:
             return
+        with self._sqlite_connect() as connection:
+            retired = {row[0] for row in connection.execute(
+                "SELECT control_id FROM control_messages WHERE session_id=? AND payload_retired=1",
+                (session_id,))}
+        if wanted & retired:
+            raise ControlPayloadRetired("retired control cannot authorize execution")
         for row in self._canonical_recovery_rows(session_id):
             if (row.ref.event_type == "control_message_processed"
                     and row.payload().get("control_id") in wanted):
@@ -2198,6 +2356,15 @@ class HistoryStore:
         )
 
     def _append_marshaled_event(self, state: SessionState, event: HistoryEvent) -> None:
+        if (event.event_type in _CONTROL_ACCEPTANCE_EVENT_TYPES
+                and isinstance(event.payload.get("control_id"), str)
+                and event.payload["control_id"]):
+            with session_control_lock(self, state.session_id):
+                self._append_event(state, event)
+        else:
+            self._append_event(state, event)
+
+    def _append_event(self, state: SessionState, event: HistoryEvent) -> None:
         self._require_not_deletion_candidate()
         if event.event_type == HISTORY_DELETION_GAP:
             raise HistoryDeletionGapError("Ordinary history writers cannot create deletion gaps")
@@ -2212,6 +2379,18 @@ class HistoryStore:
                          and checkpoint_before.digest == self._state_digest(state))
         with self._sqlite_connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            if event.event_type in _CONTROL_ACCEPTANCE_EVENT_TYPES:
+                control = event.payload.get("control_id")
+                if isinstance(control, str) and control:
+                    receipt = connection.execute(
+                        "SELECT session_id,status,payload_retired FROM control_messages WHERE control_id=?",
+                        (control,),
+                    ).fetchone()
+                    if receipt is not None:
+                        if receipt["payload_retired"]:
+                            raise ControlPayloadRetired("retired control cannot append an acknowledgement")
+                        if receipt["session_id"] != state.session_id or receipt["status"] == "canceled":
+                            raise HistoryInvariantError("control acknowledgement conflicts with durable receipt")
             actual_stamp = self._jsonl_file_stamp(history_file) if history_file.exists() else None
             if actual_stamp != source_before:
                 raise HistoryInvariantError("Canonical history changed after writer verification")

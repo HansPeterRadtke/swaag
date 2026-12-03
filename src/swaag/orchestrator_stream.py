@@ -27,6 +27,7 @@ class OrchestratorEventCursor:
         self.final_sequence = None
 
     def poll(self):
+        self.history.require_control_payload_available(self.session_id, self.control_id)
         if self.finished:
             return []
         visible = []
@@ -67,4 +68,5 @@ class OrchestratorEventCursor:
         return visible
 
     def caught_up(self):
+        self.history.require_control_payload_available(self.session_id, self.control_id)
         return self.finished or not self.history.has_history_at_or_after(self.session_id, self.next_sequence)

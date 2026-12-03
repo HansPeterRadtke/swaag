@@ -125,3 +125,34 @@ types before decoding unrelated large payloads and close the read iterator
 even on an early match. This protects the retrieval of recorded projections;
 it does not certify their semantic correctness or replace the separate
 source and deletion-authority checks.
+
+### Terminal control receipt retirement
+
+A separate internal deletion-coordinator component retires the content of
+a processed or canceled control while preserving its exact receipt and
+session identity, terminal outcome and original acceptance timestamps. A
+processed flag alone is insufficient: the component verifies the original
+canonical acceptance evidence before retirement. A canceled receipt cannot
+subsequently become processed through a delayed acknowledgement. Repeated
+processing acknowledgements preserve the original terminal timestamp. Cancellation and canonical acceptance share the same control lock. A pending queue flag cannot authorize cancellation when the original journal already contains acceptance evidence; reconciliation is required.
+
+The caller must independently verify authorization, copy closure and
+quiescence of all consumers. Cooperating session execution and control
+locks fence retirement against ordinary writers. The immutable SQL marker
+is committed before removing recognized, exact owned inbox and processed
+file projections. If cleanup is interrupted, the retired identity still
+refuses duplicate submission, acknowledgement and receipt-specific recovery;
+the same reviewed request can reconcile the remaining legacy copies. Unsafe,
+conflicting, multiply linked or unsupported file projections fail closed.
+The legacy JSON reader has a fixed provisional 16 MiB safety envelope;
+larger records require qualified handling, not truncation. No real history
+is deleted by these tests.
+
+An independent control retirement manifest checks the durable receipt rows,
+write fences and absence of both known file projections before offline
+restore admission. It must be used together with the canonical and other
+derivative fences, from a current trusted source outside the candidate.
+It does not certify canonical deletion, every controlled copy, physical
+erasure, live restore activation or resumption of a partially retired
+session. Existing in-memory consumers and cross-store copies must be
+quiesced and handled by the future full deletion coordinator.

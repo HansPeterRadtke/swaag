@@ -1854,7 +1854,7 @@ class CommunicationService:
                 groups[key] = (history, [])
             groups[key][1].append(str(row["session_id"]))
         through: list[tuple[str, int]] = []
-        worker_controls_revision: list[tuple[str, str, str, str]] = []
+        worker_controls_revision: list[tuple[str, str, str, str, bool]] = []
         # These are the events that alter the fast worker progress/report or
         # question inventory. Model token telemetry and tool bookkeeping are
         # not semantic status changes and must not starve quick speech.
@@ -1878,7 +1878,7 @@ class CommunicationService:
                 # WorkerStore.updated_at. Cache invalidation must cover the
                 # exact durable receipt revisions too, not just event cursors.
                 controls = connection.execute(
-                    "SELECT session_id, control_id, status, processed_at "
+                    "SELECT session_id, control_id, status, processed_at, payload_retired "
                     "FROM control_messages WHERE session_id IN ("
                     + placeholders + ") ORDER BY session_id, control_id", sessions
                 ).fetchall()
@@ -1900,7 +1900,7 @@ class CommunicationService:
                            for sid in sessions)
             worker_controls_revision.extend((
                 f"{root}:{row['session_id']}", str(row["control_id"]),
-                str(row["status"]), str(row["processed_at"])
+                str(row["status"]), str(row["processed_at"]), bool(row["payload_retired"])
             ) for row in controls)
             semantic_revision.extend((
                 f"{root}:{row['session_id']}", str(row["event_type"]),
@@ -2210,6 +2210,7 @@ class CommunicationService:
         self.orchestrator_operations.bind_session(operation_id, state.session_id)
         control_id = self._voice_control_id(operation_id)
         with session_control_lock(runtime.history, state.session_id):
+            runtime.history.require_control_payload_available(state.session_id, control_id)
             record = self.orchestrator_operations.get(operation_id)
             if record["cancel_requested"]:
                 # A consumed message may already have committed effects in the
@@ -2294,6 +2295,8 @@ class CommunicationService:
             existing = self._orchestrator_stream_jobs.get(key)
             if existing is not None:
                 receipt, future = existing
+                self.orchestrator_runtime.history.require_control_payload_available(
+                    receipt["session_id"], receipt["control_id"])
                 if receipt["message"] != message:
                     raise ValueError("operation_id content conflict")
                 return receipt, future
@@ -2363,6 +2366,8 @@ class CommunicationService:
             existing = self._orchestrator_stream_jobs.get(control_id)
             if existing is not None:
                 receipt, future = existing
+                self.orchestrator_runtime.history.require_control_payload_available(
+                    receipt["session_id"], receipt["control_id"])
                 if receipt["message"] != message:
                     raise ValueError("control_id is already bound to a different finalized message")
                 return receipt, future
@@ -2498,6 +2503,7 @@ class CommunicationService:
         in chronological order. Do not impose a recency cutoff on durable user
         receipts: an old recorded request must remain recoverable.
         """
+        history.require_control_payload_available(session_id, control_id)
         recorded = []
         found = False
         for event in history.iter_verified_receipt_events_reverse(session_id):
@@ -2521,6 +2527,8 @@ class CommunicationService:
     def _process_orchestrator_receipt(self, receipt: dict[str, Any], *, allow_resume: bool = True) -> dict[str, str]:
         runtime = self.orchestrator_runtime
         with session_execution_lock(runtime.history, str(receipt["session_id"])):
+            runtime.history.require_control_payload_available(
+                str(receipt["session_id"]), str(receipt["control_id"]))
             while True:
                 # Read durable recovery evidence before adding role instructions
                 # or advancing plans. A refused original must not mutate its
