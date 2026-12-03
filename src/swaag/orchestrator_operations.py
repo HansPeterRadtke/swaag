@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import time
 from pathlib import Path
 
+from swaag.events import DELETION_CANDIDATE_MANIFEST
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 
 
@@ -78,6 +80,8 @@ class OrchestratorOperations:
                 db, store_name="orchestrator operations", migrations=_OPERATION_MIGRATIONS)
 
     def connect(self):
+        if os.path.lexists(self.path.parent / DELETION_CANDIDATE_MANIFEST):
+            raise RuntimeError("Staged history deletion candidate is quarantined")
         return managed_sqlite_connection(
             self.path, pragmas=("PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL"))
 

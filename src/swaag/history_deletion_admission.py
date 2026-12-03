@@ -1,17 +1,19 @@
 """Bounded, quarantined single-session deletion bundle staging/admission.
 
 This deliberately supports only a fresh canonical journal and fresh index,
-gap exclusions, and reviewed *terminal retired* receipts. It never imports
-an old database or activates execution. The caller must determine exact
-authorization and copy closure, including all controls and operations;
-retained payload-bearing receipts, embeddings, other sessions and other
-stores are outside this narrow format. No physical erasure claim follows.
+gap exclusions, and reviewed terminal retired or explicitly retained
+receipts. It never imports an old database or activates execution. The
+caller must determine exact authorization and copy closure; other sessions,
+embedding payloads and unsupported stores remain outside this format.
+No physical erasure claim follows.
 """
 from __future__ import annotations
 
 from contextlib import contextmanager, closing
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
+import json
 import math
 import os
 import re
@@ -27,13 +29,13 @@ from swaag.history import _HISTORY_INDEX_MIGRATIONS, HistoryStore
 from swaag.history_deletion_candidate import (
     CanonicalDeletionFence, DeletionCandidateError, _read_verified_candidate_events,
     stage_canonical_deletion_candidate, verify_canonical_deletion_candidate,
-    _sync_directory,
+    _sync_directory, _MAX_BYTES,
 )
 from swaag.history_privacy import RetiredOperation
 from swaag.orchestrator_operations import _OPERATION_MIGRATIONS
 from swaag.sqlite_schema import apply_sqlite_migrations
 from swaag.types import HistoryEvent
-from swaag.utils import stable_json_dumps
+from swaag.utils import stable_json_dumps, validate_storage_identifier
 
 _STORES = {
     "history.sqlite3": _HISTORY_INDEX_MIGRATIONS,
@@ -42,6 +44,17 @@ _STORES = {
 }
 _MAX_DB_BYTES = 192 * 1024 * 1024
 _MAX_RECEIPTS = 20_000
+_MAX_RECEIPT_BYTES = 16 * 1024 * 1024
+_CONTROL_KEYS = (
+    "control_id","session_id","message","source","created_at","priority",
+    "status","processed_at","authority_json","payload_retired",
+)
+_OPERATION_KEYS = (
+    "operation_id","content_sha256","message","status","session_id",
+    "result_json","cancel_requested","created","updated","payload_retired",
+)
+_RECEIPT_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}")
+_ROW_HASH = re.compile(r"[0-9a-f]{64}")
 
 
 class CompositeDeletionError(DeletionCandidateError):
@@ -120,6 +133,104 @@ class RetiredOperationRecord:
                                    row["cancel_requested"]), row["created"], row["updated"])
 
 
+def _receipt_digest(row: dict) -> str:
+    return hashlib.sha256(stable_json_dumps(row).encode("utf-8")).hexdigest()
+
+
+def _strict_receipt_json(raw):
+    if not isinstance(raw, str):
+        raise ValueError("receipt JSON must be stored as text")
+
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate receipt JSON field")
+            result[key] = value
+        return result
+
+    def finite(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError("nonfinite receipt JSON number")
+        return result
+
+    def invalid_constant(value):
+        raise ValueError("nonfinite receipt JSON constant")
+
+    return json.loads(raw, object_pairs_hook=unique, parse_float=finite,
+                      parse_constant=invalid_constant)
+
+
+@dataclass(frozen=True, slots=True)
+class RetainedReceiptCommitment:
+    """An exact digest of an explicitly unrelated, retained original row.
+
+    Never construct this commitment for a retired row. Raw payloads are
+    carried separately as transient staging input and stored only in their
+    normal ledger columns, not in the independently trusted manifest.
+    """
+    receipt_id: str
+    row_sha256: str
+
+    def __post_init__(self):
+        if (not isinstance(self.receipt_id, str)
+                or _RECEIPT_ID.fullmatch(self.receipt_id) is None
+                or not isinstance(self.row_sha256, str)
+                or _ROW_HASH.fullmatch(self.row_sha256) is None):
+            raise ValueError("invalid retained receipt commitment")
+
+    def to_payload(self):
+        return {"receipt_id": self.receipt_id, "row_sha256": self.row_sha256}
+
+    @classmethod
+    def from_payload(cls, row):
+        if not isinstance(row, dict) or set(row) != {"receipt_id", "row_sha256"}:
+            raise ValueError("invalid retained receipt commitment")
+        return cls(**row)
+
+
+def _validated_retained_row(row, keys, sid):
+    """Check exact ordinary terminal schema; return immutable SQL values.
+
+    A digest alone is insufficient if a malformed or executable row was
+    mistakenly reviewed. Preserve raw JSON encodings; do not normalize them.
+    """
+    if (type(row) is not dict or set(row) != set(keys) or row["session_id"] != sid
+            or type(row["payload_retired"]) is not int or row["payload_retired"] != 0
+            or not isinstance(row["message"], str)):
+        raise ValueError("invalid retained terminal row")
+    if keys == _CONTROL_KEYS:
+        RetiredControlRecord(RetiredControl(sid, row["control_id"], row["status"]),
+                                      row["created_at"], row["processed_at"], row["priority"])
+        authority = _strict_receipt_json(row["authority_json"])
+        if (not isinstance(row["source"], str) or not isinstance(authority, list)
+                or any(not isinstance(item, dict)
+                       or not isinstance(item.get("message"), str)
+                       or item.get("source_session_id") != sid for item in authority)):
+            raise ValueError("retained control authority is invalid or outside the reviewed session")
+        # Typed revision requests have their own acceptance representation;
+        # until exact revision equivalence is qualified, refuse retention.
+        if row["source"] == "question_revision":
+            raise ValueError("retained typed revision controls are unsupported")
+    elif keys == _OPERATION_KEYS:
+        if type(row["cancel_requested"]) is not int or row["cancel_requested"] not in (0, 1):
+            raise ValueError("invalid retained operation cancellation")
+        RetiredOperationRecord(
+            RetiredOperation(row["operation_id"], sid, row["status"], bool(row["cancel_requested"])),
+            row["created"], row["updated"])
+        if (type(row["created"]) is not float or type(row["updated"]) is not float
+                or row["content_sha256"] != hashlib.sha256(row["message"].encode()).hexdigest()):
+            raise ValueError("invalid retained operation content identity")
+        if row["result_json"] is not None:
+            _strict_receipt_json(row["result_json"])
+        elif row["status"] == "completed":
+            raise ValueError("retained completed operation lacks result")
+    else:
+        raise ValueError("unsupported receipt table")
+    return tuple(row[key] for key in keys)
+
+
 @dataclass(frozen=True, slots=True)
 class CompositeDeletionFence:
     """Independent reviewed generation and exact content-free terminal records.
@@ -131,6 +242,8 @@ class CompositeDeletionFence:
     canonical: CanonicalDeletionFence
     controls: tuple[RetiredControlRecord, ...]
     operations: tuple[RetiredOperationRecord, ...]
+    retained_controls: tuple[RetainedReceiptCommitment, ...] = ()
+    retained_operations: tuple[RetainedReceiptCommitment, ...] = ()
 
     def __post_init__(self):
         if not isinstance(self.canonical, CanonicalDeletionFence):
@@ -150,26 +263,58 @@ class CompositeDeletionFence:
             self.controls, key=lambda x:x.receipt.control_id)))
         object.__setattr__(self, "operations", tuple(sorted(
             self.operations, key=lambda x:x.receipt.operation_id)))
+        for name, retired, key in (
+            ("retained_controls", self.controls, "control_id"),
+            ("retained_operations", self.operations, "operation_id"),
+        ):
+            values = getattr(self, name)
+            if (type(values) is not tuple or len(values) + len(retired) > _MAX_RECEIPTS
+                    or any(not isinstance(item, RetainedReceiptCommitment) for item in values)):
+                raise ValueError("invalid retained receipt inventory")
+            ids = [row.receipt_id for row in values]
+            if (len(ids) != len(set(ids)) or set(ids) & {
+                    getattr(row.receipt, key) for row in retired}):
+                raise ValueError("duplicate or conflicting receipt disposition")
+            for identity in ids:
+                if key == "control_id":
+                    validate_storage_identifier(identity, label=key)
+                elif re.fullmatch(r"[A-Za-z0-9_-]{1,160}", identity) is None:
+                    raise ValueError("invalid retained operation identity")
+            object.__setattr__(self, name, tuple(sorted(values, key=lambda row:row.receipt_id)))
 
     def to_payload(self) -> dict[str, Any]:
-        return {"version": 1, "canonical": self.canonical.to_payload(),
-                "controls": [row.to_payload() for row in sorted(
-                    self.controls, key=lambda x:x.receipt.control_id)],
-                "operations": [row.to_payload() for row in sorted(
-                    self.operations, key=lambda x:x.receipt.operation_id)]}
+        payload = {"version": 1, "canonical": self.canonical.to_payload(),
+                   "controls": [row.to_payload() for row in self.controls],
+                   "operations": [row.to_payload() for row in self.operations]}
+        if self.retained_controls or self.retained_operations:
+            payload.update(version=2,
+                           retained_controls=[row.to_payload() for row in self.retained_controls],
+                           retained_operations=[row.to_payload() for row in self.retained_operations])
+        return payload
 
     @classmethod
     def from_payload(cls, payload: dict[str, Any]) -> CompositeDeletionFence:
-        if (not isinstance(payload, dict) or set(payload) != {
-                "version", "canonical", "controls", "operations"}
-                or type(payload["version"]) is not int or payload["version"] != 1
+        if not isinstance(payload, dict) or type(payload.get("version")) is not int:
+            raise ValueError("invalid combined deletion manifest")
+        version = payload["version"]
+        fields = {"version", "canonical", "controls", "operations"}
+        lists = ("controls", "operations")
+        if version == 2:
+            lists += ("retained_controls", "retained_operations")
+            fields.update(lists)
+        if (version not in (1, 2) or set(payload) != fields
                 or any(not isinstance(payload[key], list) or len(payload[key]) > _MAX_RECEIPTS
-                       for key in ("controls","operations"))):
+                       for key in lists)
+                or (version == 2 and not (payload["retained_controls"] or payload["retained_operations"]))):
             raise ValueError("invalid combined deletion manifest")
         try:
             return cls(CanonicalDeletionFence.from_payload(payload["canonical"]),
                        tuple(RetiredControlRecord.from_payload(row) for row in payload["controls"]),
-                       tuple(RetiredOperationRecord.from_payload(row) for row in payload["operations"]))
+                       tuple(RetiredOperationRecord.from_payload(row) for row in payload["operations"]),
+                       tuple(RetainedReceiptCommitment.from_payload(row)
+                             for row in payload.get("retained_controls", ())),
+                       tuple(RetainedReceiptCommitment.from_payload(row)
+                             for row in payload.get("retained_operations", ())))
         except (ValueError, TypeError, KeyError, OverflowError):
             raise ValueError("invalid combined deletion manifest") from None
 
@@ -219,8 +364,34 @@ def _new_database(path: Path):
     _sync_directory(path.parent)
 
 
+def _retained_input(rows, commitments, keys, sid):
+    """Validate all retained input before writing any destination bytes."""
+    if len(rows) != len(commitments) or len(rows) > _MAX_RECEIPTS:
+        raise CompositeDeletionError("retained input inventory is incomplete")
+    wanted = {item.receipt_id: item.row_sha256 for item in commitments}
+    result = []
+    total = 0
+    try:
+        for row in rows:
+            values = _validated_retained_row(row, keys, sid)
+            # Copy immutable scalar values before hashing to avoid retaining
+            # any caller-owned mutable mapping in the staged SQL input.
+            encoded = stable_json_dumps(dict(zip(keys, values))).encode("utf-8")
+            total += len(encoded)
+            if (len(encoded) > _MAX_RECEIPT_BYTES or total > _MAX_BYTES
+                    or wanted.pop(values[0], None) != hashlib.sha256(encoded).hexdigest()):
+                raise CompositeDeletionError("retained input differs from its reviewed commitment")
+            result.append(values)
+    except (ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        raise CompositeDeletionError("retained input is invalid") from None
+    if wanted:
+        raise CompositeDeletionError("retained input inventory is incomplete")
+    return tuple(sorted(result, key=lambda row:row[0]))
+
+
 def stage_composite_deletion_candidate(
     destination: Path, events: Sequence[HistoryEvent], expected: CompositeDeletionFence,
+    *, retained_controls: Sequence[dict] = (), retained_operations: Sequence[dict] = (),
 ) -> None:
     """Build fresh, bounded stores from reviewed *sanitized* input only.
 
@@ -233,6 +404,10 @@ def stage_composite_deletion_candidate(
     if not isinstance(expected, CompositeDeletionFence):
         raise TypeError("independently reviewed composite deletion fence required")
     verify_canonical_deletion_candidate(events, expected.canonical)
+    controls = _retained_input(retained_controls, expected.retained_controls,
+                               _CONTROL_KEYS, expected.canonical.session_id)
+    operations = _retained_input(retained_operations, expected.retained_operations,
+                                 _OPERATION_KEYS, expected.canonical.session_id)
     root = Path(destination).absolute()
     if root.parent.resolve() != root.parent or root.parent.is_symlink():
         raise CompositeDeletionError("candidate parent is indirect")
@@ -248,6 +423,7 @@ def stage_composite_deletion_candidate(
         db.executemany("INSERT INTO control_messages VALUES (?,?,?,?,?,?,?,?,?,0)",
                        (row[:-1] for row in _control_rows(expected)))
         db.execute("UPDATE control_messages SET payload_retired=1")
+        db.executemany("INSERT INTO control_messages VALUES (?,?,?,?,?,?,?,?,?,?)", controls)
     with _new_database(root / "derived_embeddings.sqlite3") as db:
         db.executemany("INSERT INTO excluded_history_sequences VALUES (?,?)",
                        _exclusion_rows(expected))
@@ -255,6 +431,7 @@ def stage_composite_deletion_candidate(
         db.executemany("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,0)",
                        (row[:-1] for row in _operation_rows(expected)))
         db.execute("UPDATE operations SET payload_retired=1")
+        db.executemany("INSERT INTO operations VALUES (?,?,?,?,?,?,?,?,?,?)", operations)
     require_composite_deletion_candidate(root, expected)
 
 
@@ -348,6 +525,33 @@ def _require_rows(db, sql, expected, label):
             raise CompositeDeletionError("candidate " + label + " differs from the trusted fence")
 
 
+def _require_receipt_rows(db, table, keys, retired_rows, commitments, sid):
+    """Verify every retired and retained row exactly, without repair."""
+    retired = {row[0]:row for row in retired_rows}
+    retained = {row.receipt_id:row.row_sha256 for row in commitments}
+    total = 0
+    sql = "SELECT " + ",".join(keys) + " FROM " + table + " ORDER BY " + keys[0]
+    for actual in db.execute(sql):
+        actual = tuple(actual)
+        identity = actual[0]
+        if identity in retired:
+            wanted = retired.pop(identity)
+            if actual != wanted or any(type(a) is not type(b) for a,b in zip(actual,wanted)):
+                raise CompositeDeletionError("candidate retired receipt differs from trusted fence")
+        elif identity in retained:
+            row = dict(zip(keys, actual))
+            _validated_retained_row(row, keys, sid)
+            encoded = stable_json_dumps(row).encode("utf-8")
+            total += len(encoded)
+            if (len(encoded) > _MAX_RECEIPT_BYTES or total > _MAX_BYTES
+                    or hashlib.sha256(encoded).hexdigest() != retained.pop(identity)):
+                raise CompositeDeletionError("candidate retained receipt differs from trusted fence")
+        else:
+            raise CompositeDeletionError("candidate contains unreviewed receipt")
+    if retired or retained:
+        raise CompositeDeletionError("candidate receipt inventory is incomplete")
+
+
 def require_composite_deletion_candidate(root: Path, expected: CompositeDeletionFence) -> None:
     """Admit only the exact reviewed offline bundle; no repair or activation.
 
@@ -369,16 +573,16 @@ def require_composite_deletion_candidate(root: Path, expected: CompositeDeletion
                           map(_fts_row, events), "lexical index")
             _require_rows(db, "SELECT * FROM indexed_sessions ORDER BY session_id",
                           [(expected.canonical.session_id, expected.canonical.event_count)], "history cursor")
-            _require_rows(db, "SELECT * FROM control_messages ORDER BY control_id",
-                          _control_rows(expected), "control receipt inventory")
+            _require_receipt_rows(db, "control_messages", _CONTROL_KEYS, _control_rows(expected),
+                                  expected.retained_controls, expected.canonical.session_id)
         with _checked_snapshot(root / "derived_embeddings.sqlite3") as db:
             _require_rows(db, "SELECT * FROM excluded_history_sequences ORDER BY session_id,sequence",
                           _exclusion_rows(expected), "embedding exclusions")
             _require_rows(db, "SELECT * FROM embeddings", (), "embedding payloads")
             _require_rows(db, "SELECT * FROM indexed_sessions", (), "embedding cursor")
         with _checked_snapshot(root / "orchestrator_operations.sqlite3") as db:
-            _require_rows(db, "SELECT * FROM operations ORDER BY operation_id",
-                          _operation_rows(expected), "operation receipt inventory")
+            _require_receipt_rows(db, "operations", _OPERATION_KEYS, _operation_rows(expected),
+                                  expected.retained_operations, expected.canonical.session_id)
         if before != _snapshot_tree(root, expected):
             raise CompositeDeletionError("candidate changed during verification")
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError, RecursionError) as exc:

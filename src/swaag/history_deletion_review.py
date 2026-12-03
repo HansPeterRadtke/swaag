@@ -5,7 +5,7 @@ receipt inventory. This compiler checks a closed, separately quiesced
 single-session snapshot against exact caller-reviewed original event and
 receipt dispositions. It does not authorize or perform deletion. It is
 restricted to first-generation candidates whose entire supported receipt
-inventory is terminal and explicitly reviewed for retirement.
+inventory is terminal and explicitly reviewed for retirement or retention.
 """
 from __future__ import annotations
 
@@ -29,10 +29,12 @@ from swaag.history_deletion_admission import (
     CompositeDeletionFence, CompositeDeletionError, RetiredControlRecord,
     RetiredOperationRecord, _file_stamp, _checked_snapshot, _MAX_DB_BYTES,
     _MAX_RECEIPTS, _event_row, _fts_row, _require_rows, _schema,
+    _CONTROL_KEYS, _OPERATION_KEYS, _receipt_digest, _strict_receipt_json,
+    RetainedReceiptCommitment, _validated_retained_row,
 )
 from swaag.history_deletion_candidate import (
     EventDisposition, _MAX_BYTES, _MAX_EVENTS, _encoded, _verified_events,
-    compile_canonical_deletion_candidate,
+    compile_canonical_deletion_candidate, _check_retained,
 )
 from swaag.history_privacy import RetiredOperation
 from swaag.history_archive import _ARCHIVE_CATALOG_MIGRATIONS
@@ -42,14 +44,6 @@ from swaag.utils import stable_json_dumps, validate_storage_identifier
 
 _HASH = re.compile(r"[0-9a-f]{64}")
 _RECEIPT_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}")
-_CONTROL_KEYS = (
-    "control_id","session_id","message","source","created_at","priority",
-    "status","processed_at","authority_json","payload_retired",
-)
-_OPERATION_KEYS = (
-    "operation_id","content_sha256","message","status","session_id",
-    "result_json","cancel_requested","created","updated","payload_retired",
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,8 +51,8 @@ class ReceiptDisposition:
     """Transient exact original-row review; never part of a retained fence.
 
     The digest binds all original fields, including content. It must not be
-    kept as a post-deletion commitment to erased content. Only the explicit
-    retirement disposition is supported by this restricted compiler.
+    kept as a post-deletion commitment to erased content. The explicit
+    retain disposition is supported only by the mixed review entrypoint.
     """
     receipt_id: str
     expected_row_sha256: str
@@ -74,7 +68,7 @@ class ReceiptDisposition:
 
 def original_receipt_digest(row: dict) -> str:
     """Bind the exact reviewed row, not a decoded subset of its payload."""
-    return hashlib.sha256(stable_json_dumps(row).encode("utf-8")).hexdigest()
+    return _receipt_digest(row)
 
 
 def _read_original_events(path: Path, session_id: str):
@@ -183,10 +177,12 @@ def _check_legacy_projections(root,sid,controls,stamps):
 
 
 def _reviewed_rows(root: Path, name: str, table: str, keys: tuple[str,...],
-                   reviewed: Sequence[ReceiptDisposition], sid: str, original=None):
+                   reviewed: Sequence[ReceiptDisposition], sid: str, original=None,
+                   *, allow_retention=False):
     if (len(reviewed)>_MAX_RECEIPTS
-            or any(not isinstance(item,ReceiptDisposition) or not item.retire for item in reviewed)):
-        raise CompositeDeletionError("only explicitly retired terminal receipts are supported")
+            or any(not isinstance(item,ReceiptDisposition)
+                   or (not allow_retention and not item.retire) for item in reviewed)):
+        raise CompositeDeletionError("unsupported original receipt disposition")
     by_id={item.receipt_id:item for item in reviewed}
     if len(by_id)!=len(reviewed):
         raise CompositeDeletionError("duplicate original receipt review")
@@ -222,7 +218,7 @@ def _reviewed_rows(root: Path, name: str, table: str, keys: tuple[str,...],
     return rows
 
 
-def _control_records(rows, events, retired, sid):
+def _control_records(rows, events, retired, sid, retained_ids=frozenset()):
     by_id={}
     for event in events:
         if event.event_type not in _CONTROL_ACCEPTANCE_EVENT_TYPES:
@@ -235,7 +231,7 @@ def _control_records(rows, events, retired, sid):
         identity=row["control_id"]
         if (not isinstance(row["message"],str) or not isinstance(row["source"],str)
                 or not isinstance(row["authority_json"],str)
-                or not isinstance(json.loads(row["authority_json"]),list)):
+                or not isinstance(_strict_receipt_json(row["authority_json"]),list)):
             raise CompositeDeletionError("original control payload structure is unverified")
         receipt=RetiredControl(sid,identity,row["status"])
         record=RetiredControlRecord(receipt,row["created_at"],row["processed_at"],row["priority"])
@@ -248,17 +244,18 @@ def _control_records(rows, events, retired, sid):
                 valid=(len(matches)==1 and matches[0].event_type=="control_message_processed"
                        and matches[0].payload.get("session_id")==sid
                        and matches[0].payload.get("message")==row["message"])
-            if not valid or matches[0].sequence not in retired:
-                raise CompositeDeletionError("processed receipt lacks exact retired original acceptance")
+            if (not valid or (matches[0].sequence in retired) == (identity in retained_ids)):
+                raise CompositeDeletionError("processed receipt disposition conflicts with original acceptance")
         elif matches:
             raise CompositeDeletionError("canceled receipt conflicts with original acceptance")
-        result.append(record)
+        if identity not in retained_ids:
+            result.append(record)
     if by_id:
         raise CompositeDeletionError("original acceptance has no reviewed receipt")
     return tuple(result)
 
 
-def _operation_records(rows, controls, sid):
+def _operation_records(rows, controls, sid, retained_ids=frozenset(), retained_controls=frozenset()):
     result=[]
     controls_by_id={row["control_id"]:row for row in controls}
     for row in rows:
@@ -273,16 +270,107 @@ def _operation_records(rows, controls, sid):
                 or row["content_sha256"]!=hashlib.sha256(row["message"].encode()).hexdigest()):
             raise CompositeDeletionError("original operation content identity is unverified")
         if row["result_json"] is not None:
-            json.loads(row["result_json"])
+            _strict_receipt_json(row["result_json"])
         linked_id="voiceop-"+hashlib.sha256(row["operation_id"].encode()).hexdigest()
         linked=controls_by_id.get(linked_id)
-        if linked is not None and linked["message"]!=row["message"]:
-            raise CompositeDeletionError("operation and exact linked receipt differ")
+        if linked is not None and (
+                linked["message"]!=row["message"]
+                or (linked_id in retained_controls) != (row["operation_id"] in retained_ids)):
+            raise CompositeDeletionError("operation and exact linked receipt differ in payload or disposition")
         if record.receipt.status=="completed" and (
                 linked is None or linked["status"]!="processed" or row["result_json"] is None):
             raise CompositeDeletionError("completed operation lacks its original processed receipt/result")
-        result.append(record)
+        if row["operation_id"] not in retained_ids:
+            result.append(record)
     return tuple(result)
+
+
+def _check_receipt_references(value, controls, operations):
+    """Known typed receipt references must not point into retired payloads."""
+    if isinstance(value, list):
+        for item in value:
+            _check_receipt_references(item, controls, operations)
+    elif isinstance(value, dict):
+        for kind, retired in (("control", controls), ("operation", operations)):
+            for key in (kind + "_id", "source_" + kind + "_id"):
+                identity = value.get(key)
+                if isinstance(identity, str) and identity in retired:
+                    raise CompositeDeletionError("retained data refers to a retired receipt")
+            for key in (kind + "_ids", "source_" + kind + "_ids"):
+                identities = value.get(key)
+                if isinstance(identities, list) and any(
+                        isinstance(identity, str) and identity in retired for identity in identities):
+                    raise CompositeDeletionError("retained data refers to retired receipts")
+        for item in value.values():
+            _check_receipt_references(item, controls, operations)
+
+
+def _retired_receipt_lineage(original, retired, selected, controls, operations,
+                             kept_controls, kept_operations, retired_row_hashes):
+    """Build transient, conservative evidence of known retired payload copies.
+
+    Include the exact command messages of retired rows, not just the visible
+    selected messages. Result/authority JSON is not assumed to be arbitrary
+    semantic proof. Check exact raw payload digests and known textual result
+    fields, rather than treating every unrelated metadata string as erased.
+    """
+    texts = {original[seq-1].payload["message"]["content"] for seq in selected}
+    hashes = {event.hash for event in original[min(retired)-1:]}
+    hashes.update(retired_row_hashes)
+    retired_controls = set()
+    retired_operations = set()
+    for rows, keys, kept, identities, json_field in (
+        (controls, _CONTROL_KEYS, kept_controls, retired_controls, "authority_json"),
+        (operations, _OPERATION_KEYS, kept_operations, retired_operations, "result_json"),
+    ):
+        for row in rows:
+            identity = row[keys[0]]
+            if identity in kept:
+                continue
+            identities.add(identity)
+            if row["message"]:
+                texts.add(row["message"])
+            raw = row[json_field]
+            if raw is not None:
+                # The default empty authority is not private payload; it is
+                # also the required representation in retired control rows.
+                if raw not in ("[]", "{}", "null"):
+                    hashes.add(hashlib.sha256(raw.encode("utf-8")).hexdigest())
+                decoded = _strict_receipt_json(raw)
+                if keys == _OPERATION_KEYS and isinstance(decoded, dict):
+                    for key in ("answer", "content", "message", "text"):
+                        value = decoded.get(key)
+                        if isinstance(value, str) and value:
+                            texts.add(value)
+    hashes.update(hashlib.sha256(text.encode("utf-8")).hexdigest() for text in texts)
+    lineage = {"retired":retired, "changed_hashes":hashes,
+               "retired_ids":{original[seq-1].id for seq in retired},
+               "selected_texts":tuple(sorted(texts))}
+    return lineage, retired_controls, retired_operations
+
+
+def _check_reviewed_retention(value, lineage, retired_controls, retired_operations):
+    _check_retained(value, **lineage)
+    _check_receipt_references(value, retired_controls, retired_operations)
+
+
+def _review_retained(rows, keys, wanted, lineage, retired_controls, retired_operations):
+    """Check both raw and decoded receipt values before committing their digests."""
+    retained=[]
+    commitments=[]
+    for row in rows:
+        identity=row[keys[0]]
+        if identity not in wanted:
+            continue
+        _validated_retained_row(row,keys,row["session_id"])
+        _check_reviewed_retention(row, lineage, retired_controls, retired_operations)
+        field="authority_json" if keys==_CONTROL_KEYS else "result_json"
+        if row[field] is not None:
+            _check_reviewed_retention(_strict_receipt_json(row[field]), lineage,
+                                      retired_controls, retired_operations)
+        retained.append(dict(row))
+        commitments.append(RetainedReceiptCommitment(identity,original_receipt_digest(row)))
+    return tuple(retained),tuple(commitments)
 
 
 def compile_reviewed_composite_deletion(
@@ -292,11 +380,47 @@ def compile_reviewed_composite_deletion(
     control_dispositions: Sequence[ReceiptDisposition],
     operation_dispositions: Sequence[ReceiptDisposition],
 ) -> tuple[tuple[HistoryEvent,...],CompositeDeletionFence]:
+    """Original v1 all-retired review API, unchanged in scope."""
+    events,fence,_,_=_compile_reviewed(original_snapshot,session_id=session_id,
+        deletion_id=deletion_id,event_dispositions=event_dispositions,
+        selected_message_sequences=selected_message_sequences,
+        control_dispositions=control_dispositions,operation_dispositions=operation_dispositions,
+        allow_retention=False)
+    return events,fence
+
+
+def compile_reviewed_mixed_deletion(
+    original_snapshot: Path, *, session_id: str, deletion_id: str,
+    event_dispositions: Sequence[EventDisposition],
+    selected_message_sequences: Sequence[int],
+    control_dispositions: Sequence[ReceiptDisposition],
+    operation_dispositions: Sequence[ReceiptDisposition],
+) -> tuple[tuple[HistoryEvent,...],CompositeDeletionFence,tuple[dict,...],tuple[dict,...]]:
+    """Return exact reviewed events/fence and transient unrelated receipt rows.
+
+    The caller must protect the returned retained rows as ordinary private
+    history. No retired payload/hash is returned as manifest content.
+    """
+    return _compile_reviewed(original_snapshot,session_id=session_id,
+        deletion_id=deletion_id,event_dispositions=event_dispositions,
+        selected_message_sequences=selected_message_sequences,
+        control_dispositions=control_dispositions,operation_dispositions=operation_dispositions,
+        allow_retention=True)
+
+
+def _compile_reviewed(
+    original_snapshot: Path, *, session_id: str, deletion_id: str,
+    event_dispositions: Sequence[EventDisposition],
+    selected_message_sequences: Sequence[int],
+    control_dispositions: Sequence[ReceiptDisposition],
+    operation_dispositions: Sequence[ReceiptDisposition],
+    allow_retention: bool,
+):
     """Compile the supported bundle against its actual reviewed originals.
 
     All original canonical events and all original rows in both ledgers
     must match the independent exact review. Refuse mixed sessions,
-    unretired or missing receipts, and changed source during inspection.
+    unreviewed or missing receipts, and changed source during inspection.
     This is not a concurrent/live snapshot acquisition, semantic closure
     proof, authorization, deletion or a production restore procedure.
     """
@@ -311,14 +435,35 @@ def compile_reviewed_composite_deletion(
             selected_message_sequences=selected_message_sequences)
         _check_other_supported_stores(root,sid,before)
         controls=_reviewed_rows(root,"history.sqlite3","control_messages",_CONTROL_KEYS,
-                                control_dispositions,sid,original)
+                                control_dispositions,sid,original,allow_retention=allow_retention)
         operations=_reviewed_rows(root,"orchestrator_operations.sqlite3","operations",_OPERATION_KEYS,
-                                  operation_dispositions,sid)
-        reviewed_controls=_control_records(controls,original,set(canonical.gap_sequences),sid)
+                                  operation_dispositions,sid,allow_retention=allow_retention)
+        kept_controls={item.receipt_id for item in control_dispositions if not item.retire}
+        kept_operations={item.receipt_id for item in operation_dispositions if not item.retire}
+        retired=set(canonical.gap_sequences)
+        reviewed_controls=_control_records(controls,original,retired,sid,kept_controls)
         _check_legacy_projections(root,sid,controls,before)
-        reviewed_operations=_operation_records(operations,controls,sid)
+        reviewed_operations=_operation_records(operations,controls,sid,kept_operations,kept_controls)
+        retired_hashes={item.expected_row_sha256 for item in
+                        (*control_dispositions,*operation_dispositions) if item.retire}
+        lineage,retired_controls,retired_operations=_retired_receipt_lineage(
+            original,retired,selected_message_sequences,controls,operations,
+            kept_controls,kept_operations,retired_hashes)
+        # Exact receipt-row lineage applies to surviving canonical records
+        # as well as retained ledgers. Rebuilt event hashes are not the
+        # original identities and gap markers have no original payload.
+        for event in candidate:
+            if event.sequence not in retired:
+                _check_reviewed_retention(event.payload,lineage,retired_controls,retired_operations)
+                _check_reviewed_retention(event.metadata,lineage,retired_controls,retired_operations)
+        retained_controls,control_commitments=_review_retained(
+            controls,_CONTROL_KEYS,kept_controls,lineage,retired_controls,retired_operations)
+        retained_operations,operation_commitments=_review_retained(
+            operations,_OPERATION_KEYS,kept_operations,lineage,retired_controls,retired_operations)
         if before!=_source_stamps(root,sid):
             raise CompositeDeletionError("original snapshot changed during receipt review")
-        return candidate,CompositeDeletionFence(canonical,reviewed_controls,reviewed_operations)
+        fence=CompositeDeletionFence(canonical,reviewed_controls,reviewed_operations,
+                                     control_commitments,operation_commitments)
+        return candidate,fence,retained_controls,retained_operations
     except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,RecursionError,ControlRetirementIncomplete):
         raise CompositeDeletionError("original snapshot or receipt review is unverified") from None

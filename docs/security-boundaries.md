@@ -161,20 +161,25 @@ quiesced and handled by the future full deletion coordinator.
 
 The bounded single-session bundle component stages a new quarantined
 canonical generation and fresh SQLite stores from an independently reviewed
-canonical fence and exact sanitized terminal receipt inventory. It does not
+canonical fence and exact reviewed terminal receipt inventory. It does not
 copy an original database. Every original control/operation disposition
-must be reviewed by the caller; a payload-bearing retained receipt or
-another session is not supported by this format. The existing original
-remains untouched. The sanitized inventory preserves receipt identity,
-terminal outcome, cancellation state and original timestamps. All canonical
-gap sequences receive immutable embedding exclusions, with no vectors or
-old embedding cursor carried into the candidate.
+must be reviewed by the caller. The original v1 manifest represents only
+retired receipts. The v2 format additionally commits to every explicitly
+retained unrelated terminal row using its exact original-row digest; its raw
+payload is passed separately for staging, not placed in the manifest. The
+existing original remains untouched. Retirement preserves receipt identity,
+terminal outcome, cancellation state and original timestamps without
+retaining its old payload or content digest. All canonical gap sequences
+receive immutable embedding exclusions, with no vectors or old embedding
+cursor carried into the candidate. Another session, pending receipts and
+retained typed question-revision controls remain unsupported.
 
 The verifier requires the independent combined fence, compares every raw
 canonical event/index/FTS row and exact cursor, validates the complete
 supported SQLite schema and retirement write fences, checks database and
 FTS integrity (the FTS command runs on an in-memory copy), and compares all
-terminal receipt metadata. It refuses extra root/session files, legacy
+terminal receipt metadata and the exact retained row commitments, including
+raw JSON encodings. It refuses extra root/session files, legacy
 projections, SQLite sidecars, symlinks, hardlinks, mixed-session stores and
 missing or conflicting rows rather than repairing them during admission.
 The candidate is a closed quiescent snapshot, with bounded journal, receipt
@@ -184,9 +189,11 @@ concurrent writer protocol, a physical erasure certificate, full semantic
 copy closure, or executable restore. An independently supplied complete
 reviewed receipt inventory is still required; an internally consistent
 candidate cannot prove that the reviewer omitted no original receipts.
-Other derivative stores, retained payload-bearing receipts, cross-session
-closure, backup retirement, trusted generation transition and resumption
-remain outside this format.
+Other derivative stores, cross-session closure, backup retirement, trusted
+generation transition and resumption remain outside this format. Ordinary
+operation-ledger and embedding-index connections refuse roots carrying the
+deletion candidate marker, including its symlink presence. No ordinary
+execution or new embedding inference is authorized by staging.
 
 ### Source-bound original receipt review
 
@@ -194,14 +201,25 @@ The separate bounded original-review compiler verifies a closed,
 quiescent single-session snapshot before producing a combined candidate.
 Each original event and every row of the control and operation ledgers
 requires an exact caller-reviewed disposition, bound to its original
-identity and content. The original-row digests are transient review input
-only; they must not be stored in a post-deletion fence. The compiler refuses
-omitted, extra, duplicate, stale, pending, mixed-session, and unsupported
-retained receipts rather than silently dropping them.
+identity and content. Digests of retired original rows are transient
+review input only; they must not be stored in a post-deletion fence.
+Explicitly retained unrelated rows have their own exact digest commitments.
+The all-retired v1 compiler still refuses retain dispositions. The mixed
+compiler requires every retained processed control's original acceptance to
+survive, and the linked operation and control dispositions to agree. Known
+retired message text, original-row and payload digests, recognized retired
+source event references, and typed receipt references are checked against
+surviving canonical events and retained ledger payloads. Raw JSON and
+decoded values are checked, with duplicate fields and nonfinite numbers
+rejected. Retained control authority items must be structurally valid and
+refer to the reviewed session. These are conservative known-copy checks,
+not semantic inference. The compiler refuses omitted, extra, duplicate,
+stale, pending, mixed-session and unsupported receipts instead of silently
+dropping them.
 
 The original index must exactly match the canonical journal. Processed
-controls require exact original acceptance evidence retired by the event
-review; canceled controls must not have acceptance evidence. Completed
+controls require exact original acceptance evidence that agrees with their
+retain or retire disposition; canceled controls must not have acceptance evidence. Completed
 operations require their exact linked processed control and recorded
 result. An unverified receipt is not evidence that external effects were
 completed or undone. Exact recognized legacy projections are verified
@@ -212,8 +230,8 @@ prior-generation exclusions and unclosed SQLite sidecars fail closed.
 This is an isolated source-review component, not a way to acquire a live
 snapshot, infer owner authorization, prove semantic dependency closure,
 retire original files, or activate a candidate. The original is never
-mutated. The current supported first-generation format still cannot
-preserve payload-bearing unrelated receipts inside the new bundle;
-those cases require a separate reviewed implementation, not automatic
-retirement. All other original projections and controlled backup copies
-remain subject to the full deletion lifecycle.
+mutated. Explicit unrelated terminal rows can now be preserved exactly
+in this bounded first-generation format. Unsupported retained receipt
+types, semantic copy closure across sessions and all other original
+projections and controlled backup copies remain subject to the full
+deletion lifecycle.

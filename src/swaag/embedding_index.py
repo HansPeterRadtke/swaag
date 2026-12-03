@@ -4,6 +4,7 @@ from contextlib import AbstractContextManager
 
 import json
 import math
+import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, Future
 
 import requests
 
+from swaag.events import DELETION_CANDIDATE_MANIFEST
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.utils import validate_storage_identifier
 
@@ -122,6 +124,8 @@ class DerivedEmbeddingIndex:
         self._init()
 
     def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        if os.path.lexists(self.path.parent / DELETION_CANDIDATE_MANIFEST):
+            raise RuntimeError("Staged history deletion candidate is quarantined")
         return managed_sqlite_connection(
             self.path,
             pragmas=('PRAGMA journal_mode=WAL', 'PRAGMA synchronous=NORMAL'),
