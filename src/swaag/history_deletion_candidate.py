@@ -353,6 +353,14 @@ def require_canonical_deletion_candidate(
     root: Path, expected: CanonicalDeletionFence,
 ) -> None:
     """Read-only admission of the staged artifact against an independent fence."""
+    _read_verified_candidate_events(root, expected)
+
+
+def _read_verified_candidate_events(
+    root: Path, expected: CanonicalDeletionFence,
+) -> tuple[HistoryEvent, ...]:
+    """Return exact verified canonical events for bounded offline admission."""
+
     if not isinstance(expected, CanonicalDeletionFence):
         raise TypeError("independently trusted canonical deletion fence required")
     root = Path(root)
@@ -384,5 +392,6 @@ def require_canonical_deletion_candidate(
                     raise DeletionCandidateError("staged event is not the exact canonical encoding")
                 events.append(event)
         verify_canonical_deletion_candidate(events, expected)
+        return tuple(events)
     except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
         raise DeletionCandidateError("staged generation could not be verified") from None

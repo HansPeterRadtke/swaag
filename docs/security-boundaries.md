@@ -156,3 +156,34 @@ It does not certify canonical deletion, every controlled copy, physical
 erasure, live restore activation or resumption of a partially retired
 session. Existing in-memory consumers and cross-store copies must be
 quiesced and handled by the future full deletion coordinator.
+
+### Combined offline deletion candidate admission
+
+The bounded single-session bundle component stages a new quarantined
+canonical generation and fresh SQLite stores from an independently reviewed
+canonical fence and exact sanitized terminal receipt inventory. It does not
+copy an original database. Every original control/operation disposition
+must be reviewed by the caller; a payload-bearing retained receipt or
+another session is not supported by this format. The existing original
+remains untouched. The sanitized inventory preserves receipt identity,
+terminal outcome, cancellation state and original timestamps. All canonical
+gap sequences receive immutable embedding exclusions, with no vectors or
+old embedding cursor carried into the candidate.
+
+The verifier requires the independent combined fence, compares every raw
+canonical event/index/FTS row and exact cursor, validates the complete
+supported SQLite schema and retirement write fences, checks database and
+FTS integrity (the FTS command runs on an in-memory copy), and compares all
+terminal receipt metadata. It refuses extra root/session files, legacy
+projections, SQLite sidecars, symlinks, hardlinks, mixed-session stores and
+missing or conflicting rows rather than repairing them during admission.
+The candidate is a closed quiescent snapshot, with bounded journal, receipt
+and database sizes. Source files are opened read-only and unchanged stamps
+are checked before/after. This is a logical-storage check, not an adversarial
+concurrent writer protocol, a physical erasure certificate, full semantic
+copy closure, or executable restore. An independently supplied complete
+reviewed receipt inventory is still required; an internally consistent
+candidate cannot prove that the reviewer omitted no original receipts.
+Other derivative stores, retained payload-bearing receipts, cross-session
+closure, backup retirement, trusted generation transition and resumption
+remain outside this format.
