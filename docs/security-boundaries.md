@@ -187,3 +187,33 @@ candidate cannot prove that the reviewer omitted no original receipts.
 Other derivative stores, retained payload-bearing receipts, cross-session
 closure, backup retirement, trusted generation transition and resumption
 remain outside this format.
+
+### Source-bound original receipt review
+
+The separate bounded original-review compiler verifies a closed,
+quiescent single-session snapshot before producing a combined candidate.
+Each original event and every row of the control and operation ledgers
+requires an exact caller-reviewed disposition, bound to its original
+identity and content. The original-row digests are transient review input
+only; they must not be stored in a post-deletion fence. The compiler refuses
+omitted, extra, duplicate, stale, pending, mixed-session, and unsupported
+retained receipts rather than silently dropping them.
+
+The original index must exactly match the canonical journal. Processed
+controls require exact original acceptance evidence retired by the event
+review; canceled controls must not have acceptance evidence. Completed
+operations require their exact linked processed control and recorded
+result. An unverified receipt is not evidence that external effects were
+completed or undone. Exact recognized legacy projections are verified
+against the reviewed original row; an orphan/conflicting projection is
+not ignored. Other root stores, foreign sessions, nonempty archives,
+prior-generation exclusions and unclosed SQLite sidecars fail closed.
+
+This is an isolated source-review component, not a way to acquire a live
+snapshot, infer owner authorization, prove semantic dependency closure,
+retire original files, or activate a candidate. The original is never
+mutated. The current supported first-generation format still cannot
+preserve payload-bearing unrelated receipts inside the new bundle;
+those cases require a separate reviewed implementation, not automatic
+retirement. All other original projections and controlled backup copies
+remain subject to the full deletion lifecycle.
