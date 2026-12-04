@@ -13,7 +13,7 @@ from typing import Iterable, Iterator
 
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.types import HistoryEvent
-from swaag.events import HISTORY_DELETION_GAP
+from swaag.events import HISTORY_DELETION_GAP, DELETION_CANDIDATE_MANIFEST
 from swaag.utils import validate_storage_identifier
 
 
@@ -52,12 +52,22 @@ class HistoryArchiveStore:
         self.root = Path(root).expanduser()
         self.archive_root = self.root / "archives"
         self.catalog_path = self.archive_root / "catalog.sqlite3"
+        self._candidate_quarantined = False
+        self._require_not_deletion_candidate()
         self.archive_root.mkdir(parents=True, exist_ok=True)
         self._init_catalog()
 
+    def _require_not_deletion_candidate(self) -> None:
+        if os.path.lexists(self.root / DELETION_CANDIDATE_MANIFEST):
+            self._candidate_quarantined = True
+        if self._candidate_quarantined:
+            raise RuntimeError("Staged history deletion candidate is quarantined")
+
     def _catalog(self) -> AbstractContextManager[sqlite3.Connection]:
+        self._require_not_deletion_candidate()
         return managed_sqlite_connection(
             self.catalog_path,
+            before_open=self._require_not_deletion_candidate,
             pragmas=('PRAGMA journal_mode=WAL',),
         )
 
@@ -70,12 +80,14 @@ class HistoryArchiveStore:
             )
 
     def archive_events(self, session_id: str, session_name: str, events: Iterable[HistoryEvent]) -> ArchiveEntry:
+        self._require_not_deletion_candidate()
         session_id = validate_storage_identifier(session_id, label="session_id")
         events = list(events)
         if not events:
             raise ValueError("Cannot archive a session with no events")
         if any(event.event_type == HISTORY_DELETION_GAP for event in events):
             raise ValueError("A staged deletion candidate cannot be activated as an ordinary archive")
+        self._require_not_deletion_candidate()
         now = datetime.now(timezone.utc)
         month_dir = self.archive_root / now.strftime("%Y-%m")
         month_dir.mkdir(parents=True, exist_ok=True)

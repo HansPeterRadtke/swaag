@@ -655,6 +655,7 @@ class HistoryStore:
         self._require_not_deletion_candidate()
         return managed_sqlite_connection(
             self.sqlite_history_path(),
+            before_open=self._require_not_deletion_candidate,
             pragmas=('PRAGMA journal_mode=WAL', 'PRAGMA synchronous=FULL', 'PRAGMA foreign_keys=ON', 'PRAGMA busy_timeout=30000'),
         )
 

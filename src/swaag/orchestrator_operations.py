@@ -74,16 +74,24 @@ class OperationPayloadRetired(RuntimeError):
 class OrchestratorOperations:
     def __init__(self, root: Path):
         self.path = Path(root) / "orchestrator_operations.sqlite3"
+        self._candidate_quarantined = False
+        self._require_not_deletion_candidate()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
             apply_sqlite_migrations(
                 db, store_name="orchestrator operations", migrations=_OPERATION_MIGRATIONS)
 
-    def connect(self):
+    def _require_not_deletion_candidate(self) -> None:
         if os.path.lexists(self.path.parent / DELETION_CANDIDATE_MANIFEST):
+            self._candidate_quarantined = True
+        if self._candidate_quarantined:
             raise RuntimeError("Staged history deletion candidate is quarantined")
+
+    def connect(self):
+        self._require_not_deletion_candidate()
         return managed_sqlite_connection(
-            self.path, pragmas=("PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL"))
+            self.path, pragmas=("PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL"),
+            before_open=self._require_not_deletion_candidate)
 
     @staticmethod
     def _validate_key(key: str) -> None:

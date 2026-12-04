@@ -36,6 +36,9 @@ from swaag.history_deletion_candidate import (
     EventDisposition, _MAX_BYTES, _MAX_EVENTS, _encoded, _verified_events,
     compile_canonical_deletion_candidate, _check_retained,
 )
+from swaag.history_deletion_embeddings import (
+    EmbeddingSourceReview, require_reviewed_embedding_source, require_no_retired_vector_copy,
+)
 from swaag.history_deletion_projections import (
     ProjectionDisposition, scan_session_sources, require_reviewed_session_projections,
 )
@@ -322,12 +325,15 @@ def _retired_receipt_lineage(original, retired, selected, controls, operations,
     return lineage, retired_controls, retired_operations
 
 
-def _check_reviewed_retention(value, lineage, retired_controls, retired_operations):
+def _check_reviewed_retention(value, lineage, retired_controls, retired_operations,
+                              vector_signatures=frozenset()):
     _check_retained(value, **lineage)
     _check_receipt_references(value, retired_controls, retired_operations)
+    require_no_retired_vector_copy(value, vector_signatures)
 
 
-def _review_retained(rows, keys, wanted, lineage, retired_controls, retired_operations):
+def _review_retained(rows, keys, wanted, lineage, retired_controls, retired_operations,
+                     vector_signatures=frozenset()):
     """Check both raw and decoded receipt values before committing their digests."""
     retained=[]
     commitments=[]
@@ -336,11 +342,11 @@ def _review_retained(rows, keys, wanted, lineage, retired_controls, retired_oper
         if identity not in wanted:
             continue
         _validated_retained_row(row,keys,row["session_id"])
-        _check_reviewed_retention(row, lineage, retired_controls, retired_operations)
+        _check_reviewed_retention(row, lineage, retired_controls, retired_operations,vector_signatures)
         field="authority_json" if keys==_CONTROL_KEYS else "result_json"
         if row[field] is not None:
             _check_reviewed_retention(_strict_receipt_json(row[field]), lineage,
-                                      retired_controls, retired_operations)
+                                      retired_controls, retired_operations,vector_signatures)
         retained.append(dict(row))
         commitments.append(RetainedReceiptCommitment(identity,original_receipt_digest(row)))
     return tuple(retained),tuple(commitments)
@@ -388,10 +394,13 @@ def compile_reviewed_projected_deletion(
     control_dispositions: Sequence[ReceiptDisposition],
     operation_dispositions: Sequence[ReceiptDisposition],
     projection_dispositions: Sequence[ProjectionDisposition],
+    embedding_review: EmbeddingSourceReview | None = None,
 ) -> tuple[tuple[HistoryEvent,...],CompositeDeletionFence,tuple[dict,...],tuple[dict,...]]:
     """Mixed review with explicit complete supported per-session file proof.
 
-    The original file dispositions are transient, not post-deletion hashes.
+    A present original semantic index additionally requires an explicit
+    file/row/cursor review. Original review digests are transient, not
+    post-deletion hashes.
     The isolated result keeps canonical surviving records and exact retained
     terminal rows, not executable projections or independent external data.
     """
@@ -401,7 +410,8 @@ def compile_reviewed_projected_deletion(
         deletion_id=deletion_id,event_dispositions=event_dispositions,
         selected_message_sequences=selected_message_sequences,
         control_dispositions=control_dispositions,operation_dispositions=operation_dispositions,
-        allow_retention=True,projection_dispositions=projection_dispositions)
+        allow_retention=True,projection_dispositions=projection_dispositions,
+        embedding_review=embedding_review)
 
 
 def _compile_reviewed(
@@ -412,6 +422,7 @@ def _compile_reviewed(
     operation_dispositions: Sequence[ReceiptDisposition],
     allow_retention: bool,
     projection_dispositions: Sequence[ProjectionDisposition] | None = None,
+    embedding_review: EmbeddingSourceReview | None = None,
 ):
     """Compile the supported bundle against its actual reviewed originals.
 
@@ -448,20 +459,29 @@ def _compile_reviewed(
         retired_hashes={item.expected_row_sha256 for item in
                         (*control_dispositions,*operation_dispositions) if item.retire}
         retired_hashes.update(projection_hashes)
+        embedding_lineage=None
+        if projection_dispositions is not None:
+            embedding_lineage=require_reviewed_embedding_source(
+                root/"derived_embeddings.sqlite3",before,original,retired,embedding_review)
+            retired_hashes.update(embedding_lineage.hashes)
         lineage,retired_controls,retired_operations=_retired_receipt_lineage(
             original,retired,selected_message_sequences,controls,operations,
             kept_controls,kept_operations,retired_hashes)
+        vector_signatures=frozenset()
+        if embedding_lineage is not None:
+            lineage["selected_texts"]=tuple(sorted(set(lineage["selected_texts"])|set(embedding_lineage.texts)))
+            vector_signatures=embedding_lineage.vector_signatures
         # Exact receipt-row lineage applies to surviving canonical records
         # as well as retained ledgers. Rebuilt event hashes are not the
         # original identities and gap markers have no original payload.
         for event in candidate:
             if event.sequence not in retired:
-                _check_reviewed_retention(event.payload,lineage,retired_controls,retired_operations)
-                _check_reviewed_retention(event.metadata,lineage,retired_controls,retired_operations)
+                _check_reviewed_retention(event.payload,lineage,retired_controls,retired_operations,vector_signatures)
+                _check_reviewed_retention(event.metadata,lineage,retired_controls,retired_operations,vector_signatures)
         retained_controls,control_commitments=_review_retained(
-            controls,_CONTROL_KEYS,kept_controls,lineage,retired_controls,retired_operations)
+            controls,_CONTROL_KEYS,kept_controls,lineage,retired_controls,retired_operations,vector_signatures)
         retained_operations,operation_commitments=_review_retained(
-            operations,_OPERATION_KEYS,kept_operations,lineage,retired_controls,retired_operations)
+            operations,_OPERATION_KEYS,kept_operations,lineage,retired_controls,retired_operations,vector_signatures)
         if before!=_source_stamps(root,sid):
             raise CompositeDeletionError("original snapshot changed during receipt review")
         fence=CompositeDeletionFence(canonical,reviewed_controls,reviewed_operations,

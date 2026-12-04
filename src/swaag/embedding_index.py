@@ -120,14 +120,22 @@ class DerivedEmbeddingIndex:
         self.root = Path(root).expanduser()
         self.path = self.root / "derived_embeddings.sqlite3"
         self.provider = provider
+        self._candidate_quarantined = False
+        self._require_not_deletion_candidate()
         self.root.mkdir(parents=True, exist_ok=True)
         self._init()
 
-    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+    def _require_not_deletion_candidate(self) -> None:
         if os.path.lexists(self.path.parent / DELETION_CANDIDATE_MANIFEST):
+            self._candidate_quarantined = True
+        if self._candidate_quarantined:
             raise RuntimeError("Staged history deletion candidate is quarantined")
+
+    def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        self._require_not_deletion_candidate()
         return managed_sqlite_connection(
             self.path,
+            before_open=self._require_not_deletion_candidate,
             pragmas=('PRAGMA journal_mode=WAL', 'PRAGMA synchronous=NORMAL'),
         )
 
@@ -200,6 +208,7 @@ class DerivedEmbeddingIndex:
         with self._connect() as connection:
             if self._excluded(connection, session_id, sequence):
                 return False
+        self._require_not_deletion_candidate()
         vector = self.provider.embed([text])[0]
         if not vector:
             raise ValueError("Embedding vector must not be empty")
@@ -249,6 +258,7 @@ class DerivedEmbeddingIndex:
     def search(self, query: str, *, session_id: str | None = None, limit: int = 8) -> list[EmbeddingMatch]:
         if limit <= 0:
             return []
+        self._require_not_deletion_candidate()
         query_vector = self.provider.embed([query])[0]
         sql = (
             "SELECT e.session_id, e.sequence, e.field, e.vector_json FROM embeddings e "

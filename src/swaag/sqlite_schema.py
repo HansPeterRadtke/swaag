@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -12,12 +12,17 @@ def managed_sqlite_connection(
     *,
     pragmas: Sequence[str] = (),
     uri: bool = False,
+    before_open: Callable[[], None] | None = None,
 ) -> Iterator[sqlite3.Connection]:
     """Commit/rollback and close each owned connection, including setup failures.
 
     sqlite3.Connection's own context manager handles transactions but does not
     close the connection; relying on cyclic garbage collection exhausts handles.
     """
+    # A deferred context manager must recheck the caller's authority at
+    # actual entry, before opening a database or setting write pragmas.
+    if before_open is not None:
+        before_open()
     connection = sqlite3.connect(path, timeout=30.0, uri=uri)
     try:
         connection.row_factory = sqlite3.Row

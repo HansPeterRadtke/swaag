@@ -279,3 +279,29 @@ External reader sources, other sessions, archives, attachment storage,
 backups and semantic derivation closure require separate reviewed
 coverage. This is not a live snapshot, activation or physical erasure
 procedure; no original is modified or deleted.
+
+### Read-only staged readers and explicit semantic-index source review
+
+The staged history reader now uses the bounded, exact canonical journal
+directly, including reverse reads, filtered pages, and lexical search.
+It does not initialize or repair SQLite history or archive files while
+opening or reading a staged root. Once an instance observes quarantine,
+removing the marker cannot reopen that instance for writes. Direct archive,
+operation-ledger and embedding-index entrypoints also refuse observed
+quarantine; embedding lookup checks before calling its provider. Deferred
+SQLite context managers repeat the check at actual entry, before the file
+open and write pragmas. These checks do not claim a race-free transition
+against an external concurrent filesystem writer, recall a provider call
+already dispatched, or constitute independent restore authorization.
+
+The explicit projected-deletion review requires an exact original semantic
+index file digest, complete per-row dispositions, and an exact cursor
+disposition whenever the original index exists. Every row must refer to an
+original agent-status field with the matching text digest and a bounded
+finite numeric vector. Orphan, foreign, malformed, missing, stale or
+unsupported index rows fail closed. No vector or old cursor is carried
+into the replacement. Known original index commitments and exact retired
+vector copies are refused in surviving supported records. The review does
+not verify the old model's actual embedding fidelity or infer semantic
+similarity; it relies on separately reviewed dispositions and source
+quiescence. It does not activate or delete any live storage.
