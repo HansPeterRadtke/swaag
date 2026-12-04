@@ -7824,6 +7824,20 @@ class AgentRuntime:
             if context_limit_resolution is None
             else context_limit_resolution
         )
+        booked_accounting = None
+        booked_protocol = None
+        if self.config.model.core_q4_required:
+            booked_protocol = next((artifact.sha256 for artifact in assembly.prompt_artifacts
+                if artifact.source == "prompt_protocol:server_chat_template"), None)
+            booked_accounting = getattr(self.client, "verify_booked_prompt_accounting", None)
+            if booked_protocol is None or not callable(booked_accounting):
+                raise ModelQ4MetadataError(method="GET", path="/props",
+                                           reason_code="metadata_booked_accounting_unavailable")
+            # Full chat count was freshly observed by the renderer. Do not
+            # let the history-aware scalar cache replace it with an older
+            # count from an earlier rendering of the same visible messages.
+            with self._token_count_cache_lock:
+                self._token_count_cache.pop(sha256_text(assembly.prompt_text), None)
         tokenization_scope = getattr(self.client, "tokenization_scope", None)
         with tokenization_scope() if callable(tokenization_scope) else nullcontext():
             compilation = self.context_compiler.compile(
@@ -7835,6 +7849,8 @@ class AgentRuntime:
                 context_limit=context_limit,
                 context_limit_source=context_limit_source,
             )
+        if booked_accounting is not None:
+            booked_accounting(assembly.prompt_text, booked_protocol, compilation.report)
         activity(
             "context_fit" if compilation.report.fits else "context_overflow",
             (
@@ -10189,7 +10205,8 @@ class AgentRuntime:
             None,
         )
         verifier = getattr(self.client, "verify_prompt_protocol", None)
-        if protocol_artifact is not None and callable(verifier):
+        if (not self.config.model.core_q4_required
+                and protocol_artifact is not None and callable(verifier)):
             verifier(protocol_artifact.sha256)
         resolved_contract, policy = self.client.resolve_contract(
             prepared.contract,
@@ -10309,6 +10326,16 @@ class AgentRuntime:
                 continue
             self._record_inference_started(state, acquired)
             try:
+                if self.config.model.core_q4_required:
+                    checker = getattr(self.client, "verify_booked_dispatch", None)
+                    if protocol_artifact is None or not callable(checker):
+                        raise ModelQ4MetadataError(method="GET", path="/props",
+                                                   reason_code="metadata_booked_accounting_unavailable")
+                    # Recheck after queue acquisition and before recording a
+                    # provider dispatch. The exact frozen wire request is
+                    # bound to the measured template, count and slot budget.
+                    checker(prepared.assembly.prompt_text, protocol_artifact.sha256,
+                            prepared.report, frozen_request)
                 if self._runtime_snapshot_changed(state, prepared.runtime_snapshot):
                     raise ActionValidationError(
                         "System task state changed before action dispatch. The stale request was not sent. "

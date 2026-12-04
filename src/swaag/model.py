@@ -401,10 +401,22 @@ def stable_openai_model_metadata(model: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _BookedPromptObservation:
+    protocol_sha256: str
+    context_limit: int
+    input_tokens: int
+    wire_messages_sha256: str
+    template_options_sha256: str
+
+
 @dataclass(slots=True)
 class LlamaCppClient:
     config: AgentConfig
     _remote_prompt_tokens: dict[str, int] = field(default_factory=dict, init=False)
+    _booked_prompt_observations: dict[str, _BookedPromptObservation] = field(
+        default_factory=dict, init=False, repr=False)
+    _booked_prompt_lock: Any = field(default_factory=threading.RLock, init=False, repr=False)
     _backend_monitor: BackendActivityMonitor | None = field(default=None, init=False)
     _backend_monitor_lock: Any = field(default_factory=threading.Lock, init=False)
     _tokenization_transport: Any = field(default_factory=threading.local, init=False, repr=False)
@@ -675,11 +687,28 @@ class LlamaCppClient:
             for message in messages
         ]
 
+    def _booked_native_props_identity(self, props: dict[str, Any]) -> tuple[str, int]:
+        """Bind the native template and actual per-slot capacity, not training context."""
+        cap = self.booked_transport.validate_context_properties(props)
+        template = props.get("chat_template")
+        if not isinstance(template, str) or not template.strip():
+            raise ModelQ4MetadataError(method="GET", path="/props",
+                                       reason_code="metadata_chat_template_invalid")
+        identity = {
+            "model_alias": props.get("model_alias"), "model_path": props.get("model_path"),
+            "model_ftype": props.get("model_ftype"), "build_info": props.get("build_info"),
+            "chat_template": template, "chat_template_caps": props.get("chat_template_caps"),
+            "bos_token": props.get("bos_token"), "eos_token": props.get("eos_token"),
+            "context_limit": cap,
+        }
+        return sha256_text(stable_json_dumps(identity, indent=None)), cap
+
     def _llama_chat_template_token_count(
         self,
         messages: list[dict[str, str]],
         *,
         llama_root: str,
+        expected_booked_native_identity: str | None = None,
     ) -> tuple[int, int | None]:
         """Count the exact llama.cpp native chat serialization, with identity checks.
 
@@ -721,9 +750,7 @@ class LlamaCppClient:
             props = request_json("GET", "/props")
             template = props.get("chat_template")
             if self.booked_transport is not None:
-                # The exact model identity and live per-slot capacity are
-                # mandatory on every native accounting observation.
-                self.booked_transport.validate_context_properties(props)
+                return self._booked_native_props_identity(props)
             if not isinstance(template, str) or not template.strip():
                 raise invalid("GET", "/props", "metadata_chat_template_invalid",
                               "Local llama.cpp properties lack a usable chat template")
@@ -746,6 +773,10 @@ class LlamaCppClient:
             return identity, n_ctx
 
         identity_before, capacity = props_identity()
+        if (self.booked_transport is not None
+                and identity_before != expected_booked_native_identity):
+            raise ModelQ4MetadataError(method="GET", path="/props",
+                                       reason_code="metadata_chat_identity_changed")
         messages = self._booked_chat_messages(messages)
         rendered = request_json("POST", "/apply-template", {
             "messages": messages,
@@ -966,6 +997,22 @@ class LlamaCppClient:
         if self._uses_chat_transport:
             model = self._remote_model()
             stable_model = stable_openai_model_metadata(model)
+            if self.booked_transport is not None:
+                root = self._private_llama_chat_root()
+                if root is None:
+                    raise ModelQ4MetadataError(method="GET", path="/props",
+                                               reason_code="metadata_native_route_unverified")
+                response = self._get(root + "/props", timeout=(
+                    self.config.model.connect_timeout_seconds,
+                    min(self.config.model.timeout_seconds, 15)),
+                    **self._request_headers_kwargs())
+                try:
+                    response.raise_for_status()
+                    native_identity, capacity = self._booked_native_props_identity(response.json())
+                finally:
+                    response.close()
+                template_identity.update(booked_native_props_sha256=native_identity,
+                                         booked_context_limit=str(capacity))
             return {
                 **template_identity,
                 "serialization": "provider_opaque_openai_chat_v1",
@@ -1060,56 +1107,92 @@ class LlamaCppClient:
         ):
             raise ModelClientError("Chat-template messages are invalid")
         if self._uses_chat_transport:
-            before = self._prompt_protocol_identity()
-            prompt, message_offsets = self._remote_accounting_envelope(messages)
-            token_count = ""
-            tokenizer_context_limit = ""
-            token_strategy = "conservative_estimator_required"
-            try:
-                llama_root = self._private_llama_chat_root()
-                if llama_root is None:
-                    exact_count, discovered_limit = self._remote_tokenize_messages(messages)
-                    counted_via = "provider_tokenize_messages"
-                else:
-                    exact_count, discovered_limit = self._llama_chat_template_token_count(
-                        messages, llama_root=llama_root,
-                    )
-                    counted_via = "llama_cpp_native_chat_template_tokenize"
-            except Exception:
-                if self.booked_transport is not None:
-                    raise
-                # Never pretend that an unavailable/altered tokenizer is exact.
-                # Keep the existing conservative capacity admission fallback.
-                pass
+            if self.booked_transport is not None:
+                # Serialize observations on this client. A failed re-render
+                # cannot leave the old exact observation available for reuse.
+                with self._booked_prompt_lock:
+                    return self._render_opaque_chat_prompt(messages)
+            return self._render_opaque_chat_prompt(messages)
+        return self._render_native_text_prompt(messages)
+
+    def _render_opaque_chat_prompt(self, messages: list[dict[str, str]]) -> dict[str, str]:
+        prompt, message_offsets = self._remote_accounting_envelope(messages)
+        prompt_key = sha256_text(prompt)
+        if self.booked_transport is not None:
+            self._remote_prompt_tokens.pop(prompt_key, None)
+            self._booked_prompt_observations.pop(prompt_key, None)
+        before = self._prompt_protocol_identity()
+        token_count = ""
+        tokenizer_context_limit = ""
+        token_strategy = "conservative_estimator_required"
+        try:
+            llama_root = self._private_llama_chat_root()
+            if llama_root is None:
+                exact_count, discovered_limit = self._remote_tokenize_messages(messages)
+                counted_via = "provider_tokenize_messages"
             else:
-                self._remote_prompt_tokens[sha256_text(prompt)] = exact_count
-                token_count = str(exact_count)
-                tokenizer_context_limit = str(discovered_limit or "")
-                token_strategy = counted_via
-            after = self._prompt_protocol_identity()
-            if before != after:
-                if self.booked_transport is not None:
-                    raise ModelQ4MetadataError(method="GET", path="/v1/models",
-                                               reason_code="metadata_model_identity_changed")
-                raise ModelClientError(
-                    "Model metadata changed while serializing the request"
+                exact_count, discovered_limit = self._llama_chat_template_token_count(
+                    messages, llama_root=llama_root,
+                    expected_booked_native_identity=before.get("booked_native_props_sha256"),
                 )
-            return {
-                "prompt": prompt,
-                "prompt_protocol_sha256": sha256_text(
-                    stable_json_dumps(before, indent=None)
-                ),
-                "prompt_serialization_exact": "false",
-                "prompt_serialization_strategy": "provider_opaque_openai_chat_v1",
-                "message_content_offsets": stable_json_dumps(
-                    message_offsets,
-                    indent=None,
-                ),
-                "input_token_count": token_count,
-                "input_token_strategy": token_strategy,
-                "tokenizer_context_limit": tokenizer_context_limit,
-                **before,
-            }
+                counted_via = "llama_cpp_native_chat_template_tokenize"
+        except Exception:
+            if self.booked_transport is not None:
+                raise
+            # Never pretend that an unavailable/altered tokenizer is exact.
+            # Keep the existing conservative capacity admission fallback.
+            pass
+        else:
+            token_count = str(exact_count)
+            tokenizer_context_limit = str(discovered_limit or "")
+            token_strategy = counted_via
+        after = self._prompt_protocol_identity()
+        if before != after:
+            if self.booked_transport is not None:
+                raise ModelQ4MetadataError(method="GET", path="/v1/models",
+                                           reason_code="metadata_model_identity_changed")
+            raise ModelClientError(
+                "Model metadata changed while serializing the request"
+            )
+        protocol_sha = sha256_text(stable_json_dumps(before, indent=None))
+        # Never publish exact accounting from a rejected observation.
+        if token_count:
+            if self.booked_transport is not None:
+                if tokenizer_context_limit != before.get("booked_context_limit"):
+                    raise ModelQ4MetadataError(method="GET", path="/props",
+                                               reason_code="metadata_context_budget_changed")
+                observation = _BookedPromptObservation(
+                    protocol_sha256=protocol_sha,
+                    context_limit=int(tokenizer_context_limit),
+                    input_tokens=exact_count,
+                    wire_messages_sha256=sha256_text(stable_json_dumps(
+                        self._booked_chat_messages(messages), indent=None)),
+                    template_options_sha256=sha256_text(stable_json_dumps(
+                        self._chat_template_options(), indent=None)),
+                )
+                self._booked_prompt_observations[prompt_key] = observation
+            self._remote_prompt_tokens[prompt_key] = exact_count
+            if self.booked_transport is not None:
+                bound = max(1, int(self.config.context.max_token_count_cache_entries))
+                while len(self._booked_prompt_observations) > bound:
+                    evicted = next(iter(self._booked_prompt_observations))
+                    self._booked_prompt_observations.pop(evicted)
+                    self._remote_prompt_tokens.pop(evicted, None)
+        return {
+            "prompt": prompt,
+            "prompt_protocol_sha256": protocol_sha,
+            "prompt_serialization_exact": "false",
+            "prompt_serialization_strategy": "provider_opaque_openai_chat_v1",
+            "message_content_offsets": stable_json_dumps(
+                message_offsets,
+                indent=None,
+            ),
+            "input_token_count": token_count,
+            "input_token_strategy": token_strategy,
+            "tokenizer_context_limit": tokenizer_context_limit,
+            **before,
+        }
+    def _render_native_text_prompt(self, messages: list[dict[str, str]]) -> dict[str, str]:
         before = self._prompt_protocol_identity()
         response = self._post(
             f"{self._base}/apply-template",
@@ -1138,6 +1221,70 @@ class LlamaCppClient:
             ),
             **before,
         }
+
+    def _require_booked_prompt_observation(
+        self, prompt: str, protocol_sha256: str, report: BudgetReport,
+    ) -> _BookedPromptObservation:
+        def fail(reason):
+            return ModelQ4MetadataError(method="GET", path="/props", reason_code=reason)
+        if self.booked_transport is None:
+            raise fail("metadata_booked_accounting_unavailable")
+        observed = self._booked_prompt_observations.get(sha256_text(prompt))
+        if observed is None or observed.protocol_sha256 != protocol_sha256:
+            raise fail("metadata_prompt_observation_unverified")
+        if type(report.context_limit) is not int or report.context_limit != observed.context_limit:
+            raise fail("metadata_context_budget_changed")
+        if (report.exact is not True or type(report.input_tokens) is not int
+                or report.input_tokens != observed.input_tokens):
+            raise fail("metadata_token_budget_changed")
+        numbers = (report.input_tokens, report.reserved_response_tokens,
+                   report.safety_margin_tokens, report.required_tokens)
+        if (any(type(n) is not int or n < 0 for n in numbers)
+                or sum(numbers[:3]) != report.required_tokens
+                or report.fits is not (report.required_tokens <= report.context_limit)):
+            raise fail("metadata_budget_arithmetic_invalid")
+        return observed
+
+    def verify_booked_prompt_accounting(
+        self, prompt: str, protocol_sha256: str, report: BudgetReport,
+    ) -> None:
+        """Local check of the exact count and slot capacity used by compilation.
+
+        Overflow is allowed here so the normal semantic reduction can operate.
+        No metadata request is sent by this method.
+        """
+        with self._booked_prompt_lock:
+            self._require_booked_prompt_observation(prompt, protocol_sha256, report)
+
+    def verify_booked_dispatch(
+        self, prompt: str, protocol_sha256: str, report: BudgetReport,
+        request: dict[str, Any],
+    ) -> None:
+        """Revalidate the compiled budget and actual wire messages before POST."""
+        with self._booked_prompt_lock:
+            observed = self._require_booked_prompt_observation(prompt, protocol_sha256, report)
+            if (report.fits is not True or report.reserved_response_tokens <= 0
+                    or type(request.get("max_tokens")) is not int
+                    or request["max_tokens"] != report.reserved_response_tokens
+                    or request.get("model") != self.config.model.model_identity):
+                raise ModelQ4MetadataError(method="GET", path="/props",
+                                           reason_code="metadata_dispatch_budget_unverified")
+            messages = request.get("messages")
+            if (not isinstance(messages, list) or not messages
+                    or sha256_text(stable_json_dumps(messages, indent=None))
+                        != observed.wire_messages_sha256):
+                raise ModelQ4MetadataError(method="GET", path="/props",
+                                           reason_code="metadata_dispatch_messages_changed")
+            options = {"chat_template_kwargs": request["chat_template_kwargs"]} if (
+                "chat_template_kwargs" in request) else {}
+            if sha256_text(stable_json_dumps(options, indent=None)) != observed.template_options_sha256:
+                raise ModelQ4MetadataError(method="GET", path="/props",
+                                           reason_code="metadata_dispatch_template_options_changed")
+            current = self._prompt_protocol_identity()
+            if (sha256_text(stable_json_dumps(current, indent=None)) != protocol_sha256
+                    or current.get("booked_context_limit") != str(report.context_limit)):
+                raise ModelQ4MetadataError(method="GET", path="/props",
+                                           reason_code="metadata_prompt_protocol_changed")
 
     def verify_prompt_protocol(self, prompt_protocol_sha256: str) -> None:
         current = sha256_text(
