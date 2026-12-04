@@ -204,10 +204,9 @@ def test_stage_readers_and_recovery_boundaries(tmp_path, make_config):
     search = reader.query_history_details(SID, KEEP)
     assert any(KEEP in match["preview"] for match in search["matches"])
     assert ERASE not in stable_json_dumps(reader.query_history_details(SID, ERASE)["matches"])
-    with reader._sqlite_connect() as db:
-        for table in ("events", "events_fts"):
-            rows = db.execute("SELECT * FROM " + table).fetchall()
-            assert ERASE not in repr([tuple(row) for row in rows])
+    assert not reader.sqlite_history_path().exists()
+    with pytest.raises(HistoryDeletionGapError):
+        reader._sqlite_connect()
     # Even a direct read of an old derived state is not accepted as the
     # candidate's session metadata or authority.
     reader.history_index_path(SID).write_text(json.dumps({"session_name": ERASE}))
@@ -384,7 +383,8 @@ def test_old_source_substitution_between_admission_and_indexing_is_refused(tmp_p
         patch.setattr(reader, "_require_candidate_session", race)
         with pytest.raises(HistoryCorruptionError):
             reader.read_history(SID)
-    with reader._sqlite_connect() as db:
-        assert db.execute("SELECT COUNT(*) FROM events WHERE session_id=?", (SID,)).fetchone()[0] == 0
+    assert not reader.sqlite_history_path().exists()
+    with pytest.raises(HistoryDeletionGapError):
+        reader._sqlite_connect()
     with pytest.raises(DeletionCandidateError):
         require_canonical_deletion_candidate(root, fence)

@@ -37,6 +37,7 @@ from swaag.events import (
 from swaag.history_deletion_candidate import (
     CanonicalDeletionFence, DeletionCandidateError,
     read_local_candidate_fence, require_canonical_deletion_candidate,
+    _read_verified_candidate_events,
 )
 from swaag.types import (
     AttachmentReference,
@@ -561,13 +562,18 @@ class HistoryStore:
         # edits invalidate this cache and trigger full integrity validation.
         self._verified_jsonl_stats = _verified_jsonl_stats_for(self.root)
         self._candidate_observation = None
-        _ensure_directory(self.root)
-        self._init_sqlite_history()
+        self._candidate_quarantined = False
+        if not self.is_deletion_candidate():
+            _ensure_directory(self.root)
+            self._init_sqlite_history()
 
 
     def is_deletion_candidate(self) -> bool:
-        path = self.root / DELETION_CANDIDATE_MANIFEST
-        return path.exists() or path.is_symlink()
+        # Once observed, removing a marker cannot authorize this instance.
+        # This is not a durable external tamper fence for a fresh process.
+        if os.path.lexists(self.root / DELETION_CANDIDATE_MANIFEST):
+            self._candidate_quarantined = True
+        return self._candidate_quarantined
 
     def _require_not_deletion_candidate(self) -> None:
         if self.is_deletion_candidate():
@@ -576,6 +582,8 @@ class HistoryStore:
 
     def _candidate_fence(self) -> CanonicalDeletionFence:
         """Check local staging consistency, never confer independent restore authority."""
+        if not os.path.lexists(self.root / DELETION_CANDIDATE_MANIFEST):
+            raise HistoryDeletionGapError("Staged history deletion candidate has lost its quarantine marker")
         try:
             expected = read_local_candidate_fence(self.root)
             manifest = self.root / DELETION_CANDIDATE_MANIFEST
@@ -607,6 +615,26 @@ class HistoryStore:
             raise HistoryDeletionGapError("Staged deletion candidate contains only its verified session")
         return expected
 
+    def _read_candidate_events(self, session_id: str) -> tuple[HistoryEvent, ...]:
+        expected = self._require_candidate_session(session_id)
+        if expected is None:
+            raise HistoryInvariantError("Staged candidate reader requires quarantine")
+        try:
+            manifest = self.root / DELETION_CANDIDATE_MANIFEST
+            source = self.root / session_id / "complete_history.jsonl"
+            def stamps():
+                return (self._jsonl_file_stamp(manifest), self._jsonl_file_stamp(source))
+            observed = self._candidate_observation
+            if observed is None or observed != (expected, stamps()):
+                raise DeletionCandidateError("staged source changed after verification")
+            events = _read_verified_candidate_events(self.root, expected)
+            if observed != (expected, stamps()):
+                raise DeletionCandidateError("staged source changed during read")
+            return events
+        except (DeletionCandidateError, OSError, ValueError, TypeError) as exc:
+            self._candidate_observation = None
+            raise HistoryCorruptionError("Staged history deletion candidate is unverified") from None
+
     def _require_executable_history(self, session_id: str) -> None:
         self._require_not_deletion_candidate()
         # The regular source parser refuses deletion gaps outside an isolated
@@ -624,6 +652,7 @@ class HistoryStore:
         return self.root / "history.sqlite3"
 
     def _sqlite_connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        self._require_not_deletion_candidate()
         return managed_sqlite_connection(
             self.sqlite_history_path(),
             pragmas=('PRAGMA journal_mode=WAL', 'PRAGMA synchronous=FULL', 'PRAGMA foreign_keys=ON', 'PRAGMA busy_timeout=30000'),
@@ -2033,6 +2062,16 @@ class HistoryStore:
         scans for reverse reads and protects callers that stop after one row
         from forged or omitted newer matches.
         """
+        if self.is_deletion_candidate():
+            events = self._read_candidate_events(session_id)
+            key = _receipt_key(receipt_control_id) if receipt_control_id is not None else None
+            for event in reversed(events) if reverse else events:
+                if (event.sequence >= start_sequence
+                        and (end_sequence is None or event.sequence <= end_sequence)
+                        and (not event_types or event.event_type in event_types)
+                        and (key is None or key in _source_event_ref(event).receipt_keys)):
+                    yield event
+            return
         path, stamp, archive, archive_count = self._history_source(session_id)
         cached = self._verified_jsonl_stats.source_snapshot_get(
             session_id, stamp, archive_count)
@@ -2104,6 +2143,13 @@ class HistoryStore:
 
     def _read_verified_history_page(self, session_id: str, *, start_sequence: int,
                                     limit: int, event_types: tuple[str, ...]):
+        if self.is_deletion_candidate():
+            events = self._read_candidate_events(session_id)
+            end = min(len(events), start_sequence + limit - 1)
+            if end < start_sequence:
+                return [], start_sequence
+            return [event for event in events[start_sequence-1:end]
+                    if not event_types or event.event_type in event_types], end + 1
         path, stamp, archive, archive_count = self._history_source(session_id)
         expected, following = self._source_page_identities(
             session_id, path=path, stamp=stamp, start_sequence=start_sequence,
@@ -2157,7 +2203,7 @@ class HistoryStore:
         """Check a live cursor without loading an unrelated event payload."""
         if sequence <= 0:
             raise ValueError("sequence must be positive")
-        if not self.history_path(session_id).exists():
+        if self.is_deletion_candidate() or not self.history_path(session_id).exists():
             return bool(self.read_history_window(session_id, start_sequence=sequence, limit=1))
         self._ensure_session_indexed(session_id)
         return self._sqlite_complete_through(session_id) >= sequence
@@ -2621,6 +2667,9 @@ class HistoryStore:
         return {**asdict(entry), "artifact_count": artifact_count}
 
     def list_archived_sessions(self) -> list[dict[str, Any]]:
+        if self.is_deletion_candidate():
+            self._candidate_fence()
+            return []
         return [asdict(item) for item in HistoryArchiveStore(self.root).list_entries()]
 
     def _verify_history_search_candidates(self, session_id: str,
@@ -2679,8 +2728,11 @@ class HistoryStore:
         session_id = self.resolve_session_ref(session_ref, latest_if_none=True)
         if session_id is None:
             raise FileNotFoundError("No session available")
-        archive_store = HistoryArchiveStore(self.root)
-        archived_entry = archive_store.resolve(session_id) if not self.history_path(session_id).exists() else None
+        staged = self.is_deletion_candidate()
+        archive_store = None if staged else HistoryArchiveStore(self.root)
+        archived_entry = (archive_store.resolve(session_id)
+                          if archive_store is not None and not self.history_path(session_id).exists()
+                          else None)
         if archived_entry is not None:
             query = " ".join(part for part in [query_text.strip(), topic_hint.strip()] if part.strip())
             candidate_limit = max(max_results * 4, 16)
@@ -2739,7 +2791,8 @@ class HistoryStore:
                 "ranking_candidate_limit": candidate_limit,
                 "ranking_candidate_limit_reached": candidate_limit_reached,
             }
-        self._ensure_session_indexed(session_id)
+        if not staged:
+            self._ensure_session_indexed(session_id)
         query = " ".join(part for part in [query_text.strip(), topic_hint.strip()] if part.strip())
         lowered = query.casefold()
         tokens = [token for token in re.findall(r"[A-Za-z0-9_./:-]+", lowered) if len(token) >= 2]
@@ -2765,7 +2818,7 @@ class HistoryStore:
         candidates: list[HistoryEvent] = []
         candidate_limit = max(max_results * 8, 32)
         candidate_limit_reached = False
-        if tokens:
+        if tokens and not staged:
             fts_query = " OR ".join(f'"{token.replace(chr(34), chr(34) * 2)}"' for token in dict.fromkeys(tokens))
             try:
                 with self._sqlite_connect() as connection:
@@ -2848,11 +2901,11 @@ class HistoryStore:
             "topic_hint": topic_hint,
             "match_count": len(matches),
             "matches": matches,
-            "search_backend": "sqlite_fts5" if tokens else "exact_replay",
+            "search_backend": "sqlite_fts5" if tokens and not staged else "exact_replay",
             "result_limit": max_results,
             "result_limit_reached": result_limit_reached,
             "ranking_candidate_count": len(candidates),
-            "ranking_candidate_limit": candidate_limit if tokens else None,
+            "ranking_candidate_limit": candidate_limit if tokens and not staged else None,
             "ranking_candidate_limit_reached": candidate_limit_reached,
         }
 
