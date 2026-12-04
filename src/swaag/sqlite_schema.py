@@ -44,7 +44,15 @@ def apply_sqlite_migrations(
     store_name: str,
     migrations: Sequence[Sequence[str]],
 ) -> int:
-    """Apply ordered, idempotent migrations under one exclusive writer lock."""
+    """Apply ordered, idempotent migrations under one owned writer transaction.
+
+    The caller must not share this connection concurrently or have an active
+    transaction when an upgrade is required. Explicit SQL transaction control
+    is intentional: Connection.commit()/rollback() are no-ops when Python's
+    autocommit=True. Any exception before commit, including cancellation,
+    releases the transaction owned here. An interruption after a successful
+    COMMIT cannot undo it; the durable version is authoritative on retry.
+    """
     current = int(connection.execute("PRAGMA user_version").fetchone()[0])
     target = len(migrations)
     if current > target:
@@ -54,8 +62,15 @@ def apply_sqlite_migrations(
     if current == target:
         return current
 
-    connection.execute("BEGIN IMMEDIATE")
+    if connection.in_transaction:
+        raise sqlite3.OperationalError(
+            f"{store_name} migration requires a connection without an active transaction"
+        )
     try:
+        # Keep BEGIN inside the exception boundary: an interruption can be
+        # delivered after SQLite acquires its writer lock but before execute
+        # returns. Never roll back a pre-existing caller transaction.
+        connection.execute("BEGIN IMMEDIATE")
         locked_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
         if locked_version > target:
             raise UnsupportedSchemaVersionError(
@@ -66,8 +81,9 @@ def apply_sqlite_migrations(
             for statement in migrations[version - 1]:
                 connection.execute(statement)
             connection.execute(f"PRAGMA user_version={version}")
-        connection.commit()
-    except Exception:
-        connection.rollback()
+        connection.execute("COMMIT")
+    except BaseException:
+        if connection.in_transaction:
+            connection.execute("ROLLBACK")
         raise
     return target
