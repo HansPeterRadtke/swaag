@@ -242,3 +242,40 @@ in this bounded first-generation format. Unsupported retained receipt
 types, semantic copy closure across sessions and all other original
 projections and controlled backup copies remain subject to the full
 deletion lifecycle.
+
+### Explicit original session projection review
+
+The source-bound deletion review now refuses unknown session files and
+directories, interrupted-write scratch, nonempty lock files, symlinks,
+hardlinks and nonempty independent code checkpoint directories. This
+closed bounded shape check also applies to the earlier receipt-only
+entrypoints; those still do not prove the contents of ordinary projections.
+
+The stricter `compile_reviewed_projected_deletion` entrypoint additionally
+requires one transient exact SHA-256-bound disposition for every present
+supported per-session copy other than the independently reviewed canonical
+journal. Ordinary current state, checkpoint, notes, reader state and history
+index projections must exactly match their explicitly reviewed original
+journal prefix, including the writer's deterministic byte serialization.
+An older exact projection is not promoted to canonical authority. The
+verification replays only the verified original in memory, never opens
+a writable HistoryStore on the source, and preserves original event
+objects. Empty locks and exact recognized terminal receipt copies have
+distinct dispositions. Known receipt copies may reflect the original
+pending enqueue record that was moved after acknowledgement, but their
+payload and metadata must agree with the reviewed SQL receipt.
+
+The complete inventory, file identity, ownership, permissions and bounded
+read checks refuse missing, extra, stale, conflicting and unsupported
+copies. Digests of omitted nontrivial source copies are transient review
+input and must not survive as commitments in retained records. Empty
+fixed JSON and empty lock metadata contain no private payload. Unrelated
+notes and reader state remain in their exact surviving canonical events;
+the staged root contains no executable projections, and execution across
+gaps remains prohibited. Independent code-checkpoint and attachment event
+references are deliberately refused by this stricter entrypoint even when
+their original files are absent or the referring event would be retired.
+External reader sources, other sessions, archives, attachment storage,
+backups and semantic derivation closure require separate reviewed
+coverage. This is not a live snapshot, activation or physical erasure
+procedure; no original is modified or deleted.

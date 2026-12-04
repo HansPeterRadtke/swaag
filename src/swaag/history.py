@@ -2511,18 +2511,16 @@ class HistoryStore:
     def _atomic_write(self, path: Path, content: str, *, encoding: str) -> None:
         _fsops_write_text(path, content, encoding=encoding)
 
-    def _write_projections(self, state: SessionState) -> None:
-        state_payload = self._state_payload(state)
-        self._write_projection(self.current_state_path(state.session_id), state_payload)
-        self._write_projection(self.checkpoint_path(state.session_id), state_payload)
-        self._write_projection(self.notes_path(state.session_id), to_jsonable([asdict(note) for note in state.notes]))
-        self._write_projection(
-            self.reader_state_path(state.session_id),
-            to_jsonable({key: asdict(value) for key, value in state.reader_states.items()}),
-        )
-        self._write_projection(
-            self.history_index_path(state.session_id),
-            {
+    @classmethod
+    def _projection_payloads(cls, state: SessionState) -> dict[str, Any]:
+        """Render the canonical state projections without filesystem effects."""
+        state_payload = cls._state_payload(state)
+        return {
+            "current_state.json": state_payload,
+            CHECKPOINT_FILE_NAME: state_payload,
+            "notes.json": to_jsonable([asdict(note) for note in state.notes]),
+            "reader_state.json": to_jsonable({key: asdict(value) for key, value in state.reader_states.items()}),
+            "history_index.json": {
                 "session_id": state.session_id,
                 "session_name": state.session_name or _default_session_name(state.session_id),
                 "session_name_source": state.session_name_source,
@@ -2539,7 +2537,18 @@ class HistoryStore:
                 "latest_user_message": next((message.content for message in reversed(state.messages) if message.role == "user"), ""),
                 "metrics": to_jsonable(asdict(state.metrics)),
             },
-        )
+        }
+
+    def _write_projections(self, state: SessionState) -> None:
+        paths = {
+            "current_state.json": self.current_state_path,
+            CHECKPOINT_FILE_NAME: self.checkpoint_path,
+            "notes.json": self.notes_path,
+            "reader_state.json": self.reader_state_path,
+            "history_index.json": self.history_index_path,
+        }
+        for name, payload in self._projection_payloads(state).items():
+            self._write_projection(paths[name](state.session_id), payload)
 
     def _write_projection(self, path: Path, payload: Any) -> None:
         self._require_not_deletion_candidate()
@@ -2847,7 +2856,8 @@ class HistoryStore:
             "ranking_candidate_limit_reached": candidate_limit_reached,
         }
 
-    def _state_payload(self, state: SessionState) -> dict[str, Any]:
+    @staticmethod
+    def _state_payload(state: SessionState) -> dict[str, Any]:
         return to_jsonable(asdict(state))
 
     def _state_digest(self, state: SessionState) -> bytes:
@@ -2873,14 +2883,15 @@ class HistoryStore:
         except (OSError, ValueError, TypeError, KeyError):
             return None
 
-    def _apply_event(self, state: SessionState, event: HistoryEvent) -> None:
+    @classmethod
+    def _apply_event(cls, state: SessionState, event: HistoryEvent) -> None:
         if event.event_type == HISTORY_DELETION_GAP:
             raise HistoryDeletionGapError("Deletion gap prevents executable state reconstruction")
         payload = event.payload
         state.event_count = event.sequence
         state.updated_at = event.timestamp
         state.last_event_hash = event.hash
-        self._update_metrics(state, event)
+        cls._update_metrics(state, event)
 
         if event.event_type == "agent_question":
             state.open_questions.append(question_record(event))
@@ -2914,7 +2925,7 @@ class HistoryStore:
             state.session_name_source = str(payload.get("reason") or "explicit")
             return
         if event.event_type == "message_added":
-            state.messages.append(self._message_from_source_event(event))
+            state.messages.append(cls._message_from_source_event(event))
             return
         if event.event_type in {"history_compacted", "history_compressed"}:
             source_start = int(payload.get("source_message_start", 0))
@@ -3262,7 +3273,8 @@ class HistoryStore:
             return
         raise HistoryCorruptionError(f"Unknown event type during rebuild: {event.event_type}")
 
-    def _update_metrics(self, state: SessionState, event: HistoryEvent) -> None:
+    @staticmethod
+    def _update_metrics(state: SessionState, event: HistoryEvent) -> None:
         metrics = state.metrics
         payload = event.payload
         if event.event_type == "model_request_sent" and payload.get("kind") != "doctor_health":

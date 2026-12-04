@@ -36,6 +36,9 @@ from swaag.history_deletion_candidate import (
     EventDisposition, _MAX_BYTES, _MAX_EVENTS, _encoded, _verified_events,
     compile_canonical_deletion_candidate, _check_retained,
 )
+from swaag.history_deletion_projections import (
+    ProjectionDisposition, scan_session_sources, require_reviewed_session_projections,
+)
 from swaag.history_privacy import RetiredOperation
 from swaag.history_archive import _ARCHIVE_CATALOG_MIGRATIONS
 from swaag.sqlite_schema import apply_sqlite_migrations
@@ -122,19 +125,9 @@ def _source_stamps(root: Path, sid: str):
         catalog=archive/"catalog.sqlite3"
         if os.path.lexists(catalog):
             paths[catalog]=_file_stamp(catalog,directory=False,max_bytes=_MAX_DB_BYTES)
-    # Legacy inbox/processed files may carry a receipt absent from the SQL
-    # ledger. Capture the exact bounded inventory for the subsequent review.
-    for name in CONTROL_PROJECTION_DIRS:
-        directory=root/sid/name
-        if not os.path.lexists(directory):
-            continue
-        paths[directory]=_file_stamp(directory,directory=True)
-        with os.scandir(directory) as entries:
-            for count,entry in enumerate(entries,1):
-                if count>_MAX_RECEIPTS or not entry.name.endswith(".json"):
-                    raise CompositeDeletionError("unsupported legacy control projection inventory")
-                path=directory/entry.name
-                paths[path]=_file_stamp(path,directory=False,max_bytes=_MAX_PROJECTION_BYTES)
+    # Account for the complete bounded session tree, even for the older
+    # receipt-only entrypoints. They still do not prove projection contents.
+    paths.update(scan_session_sources(root/sid))
     return paths
 
 
@@ -388,6 +381,29 @@ def compile_reviewed_mixed_deletion(
         allow_retention=True)
 
 
+def compile_reviewed_projected_deletion(
+    original_snapshot: Path, *, session_id: str, deletion_id: str,
+    event_dispositions: Sequence[EventDisposition],
+    selected_message_sequences: Sequence[int],
+    control_dispositions: Sequence[ReceiptDisposition],
+    operation_dispositions: Sequence[ReceiptDisposition],
+    projection_dispositions: Sequence[ProjectionDisposition],
+) -> tuple[tuple[HistoryEvent,...],CompositeDeletionFence,tuple[dict,...],tuple[dict,...]]:
+    """Mixed review with explicit complete supported per-session file proof.
+
+    The original file dispositions are transient, not post-deletion hashes.
+    The isolated result keeps canonical surviving records and exact retained
+    terminal rows, not executable projections or independent external data.
+    """
+    if projection_dispositions is None:
+        raise TypeError("explicit original projection inventory required")
+    return _compile_reviewed(original_snapshot,session_id=session_id,
+        deletion_id=deletion_id,event_dispositions=event_dispositions,
+        selected_message_sequences=selected_message_sequences,
+        control_dispositions=control_dispositions,operation_dispositions=operation_dispositions,
+        allow_retention=True,projection_dispositions=projection_dispositions)
+
+
 def _compile_reviewed(
     original_snapshot: Path, *, session_id: str, deletion_id: str,
     event_dispositions: Sequence[EventDisposition],
@@ -395,6 +411,7 @@ def _compile_reviewed(
     control_dispositions: Sequence[ReceiptDisposition],
     operation_dispositions: Sequence[ReceiptDisposition],
     allow_retention: bool,
+    projection_dispositions: Sequence[ProjectionDisposition] | None = None,
 ):
     """Compile the supported bundle against its actual reviewed originals.
 
@@ -423,9 +440,14 @@ def _compile_reviewed(
         retired=set(canonical.gap_sequences)
         reviewed_controls=_control_records(controls,original,retired,sid,kept_controls)
         _check_legacy_projections(root,sid,controls,before)
+        projection_hashes=set()
+        if projection_dispositions is not None:
+            projection_hashes=require_reviewed_session_projections(
+                root/sid,before,original,projection_dispositions,controls)
         reviewed_operations=_operation_records(operations,controls,sid,kept_operations,kept_controls)
         retired_hashes={item.expected_row_sha256 for item in
                         (*control_dispositions,*operation_dispositions) if item.retire}
+        retired_hashes.update(projection_hashes)
         lineage,retired_controls,retired_operations=_retired_receipt_lineage(
             original,retired,selected_message_sequences,controls,operations,
             kept_controls,kept_operations,retired_hashes)
