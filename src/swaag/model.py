@@ -121,16 +121,40 @@ class ModelStreamProtocolError(ModelClientError):
     network_request_sent = True
 
 
-class ModelGenerationWallTimeout(requests.ReadTimeout):
-    """A sent request reached its absolute generation deadline.
+@dataclass(frozen=True, slots=True)
+class GenerationDeadlineObservation:
+    """Local observations, not proof of provider-side completion or slot release."""
 
-    This is NOT evidence of service unavailability: a shared model may have
-    been queuing, pre-filling or decoding. The original provider effect is
-    uncertain, so this must not be automatically replayed as a transient
-    connection failure. It remains a requests.ReadTimeout subtype for callers
-    already handling transport timeouts.
+    configured_seconds: float
+    deadline_observed_seconds: float
+    failure_elapsed_seconds: float
+    response_headers_observed: bool
+    content_fragments_observed: int
+    first_content_seconds: float | None
+    first_native_fragment_seconds: float | None
+    backend_prompt_tokens_observed: int | None
+    backend_completion_tokens_observed: int | None
+    stream_terminator_observed: bool
+
+
+class ModelGenerationWallTimeout(requests.ReadTimeout):
+    """A generation attempt reached its absolute deadline.
+
+    A deadline can expire while the admitted transport is still opening.
+    Missing response headers do not establish whether the HTTP request was
+    sent. Even a received response may be incomplete; neither case permits
+    automatic replay or proves service unavailability.
     """
-    network_request_sent = True
+
+    def __init__(self, message: str, *, observation: GenerationDeadlineObservation | None = None):
+        super().__init__(message)
+        self.observation = observation
+        # Older callers explicitly use this exception for a known sent
+        # request. Actual transport failures provide their local observation.
+        self.network_request_sent = (
+            True if observation is None or observation.response_headers_observed
+            else "unknown"
+        )
 
 
 class ModelNativeToolResponseUnsupported(ModelClientError):
@@ -1820,13 +1844,56 @@ class LlamaCppClient:
         stop_watcher = threading.Event()
         watcher: threading.Thread | None = None
         last_model_activity = [started]
+        deadline_observed_seconds: float | None = None
+        response_headers_observed = False
+        content_parts: list[str] = []
+        # Collect provider native tool identity only as source evidence.
+        # Default SWAAG action tools still come from validated JSON schema
+        # content; no native function-call execution adapter is enabled.
+        native_tool_calls = NativeToolCallAccumulator()
+        last_body: dict[str, Any] = {}
+        completion_events = 0
+        reported_tokens = 0
+        backend_prompt_tokens: int | None = None
+        backend_completion_tokens: int | None = None
+        first_token_seconds: float | None = None
+        first_native_fragment_seconds: float | None = None
+        prompt_tokens_source: str | None = None
+        completion_tokens_source = "stream_event_count"
+        finish_reason: str | None = None
+        native_stream_done_received = False
+        chat_usage: dict[str, Any] | None = None
+
+        def deadline_error() -> ModelGenerationWallTimeout:
+            # Called only after the watcher observed its configured deadline.
+            assert deadline_observed_seconds is not None
+            return ModelGenerationWallTimeout(
+                f"Generation exceeded absolute {hard_generation_seconds:.1f}s wall deadline; "
+                "the incomplete model output is not a committed action",
+                observation=GenerationDeadlineObservation(
+                    configured_seconds=hard_generation_seconds,
+                    deadline_observed_seconds=deadline_observed_seconds,
+                    failure_elapsed_seconds=round(time.monotonic() - started, 3),
+                    response_headers_observed=response_headers_observed,
+                    content_fragments_observed=completion_events,
+                    first_content_seconds=first_token_seconds,
+                    first_native_fragment_seconds=first_native_fragment_seconds,
+                    backend_prompt_tokens_observed=backend_prompt_tokens,
+                    backend_completion_tokens_observed=backend_completion_tokens,
+                    stream_terminator_observed=native_stream_done_received,
+                ),
+            )
+
         # The watcher is mandatory even for unsupported backends: native
         # progress can continue indefinitely without ever closing JSON output.
         if hard_generation_seconds > 0:
             def watch_for_cancel() -> None:
+                nonlocal deadline_observed_seconds
                 last_observation = 0.0
                 while not stop_watcher.wait(max(0.005, float(cancel_poll_seconds))):
-                    if time.monotonic() - started >= hard_generation_seconds:
+                    elapsed = time.monotonic() - started
+                    if elapsed >= hard_generation_seconds:
+                        deadline_observed_seconds = round(elapsed, 3)
                         hard_deadline_observed.set()
                         shutdown = getattr(getattr(response, "raw", None), "shutdown", None)
                         if callable(shutdown):
@@ -1903,6 +1970,7 @@ class LlamaCppClient:
         try:
             if self.booked_transport is not None or isinstance(response, NativeCompletionResponse):
                 response.open()
+            response_headers_observed = True
             response.raise_for_status()
         except requests.HTTPError as exc:
             try:
@@ -1941,10 +2009,7 @@ class LlamaCppClient:
             if watcher is not None:
                 watcher.join()
             if hard_deadline_observed.is_set():
-                raise ModelGenerationWallTimeout(
-                    f"Generation exceeded absolute {hard_generation_seconds:.1f}s wall deadline; "
-                    "the incomplete model output is not a committed action"
-                ) from exc
+                raise deadline_error() from exc
             if fail_safe_observed.is_set():
                 raise requests.ReadTimeout(
                     f"No trustworthy native backend or streamed model progress for {fail_safe_timeout_seconds:.1f} seconds"
@@ -1954,23 +2019,6 @@ class LlamaCppClient:
             if isinstance(exc, (OSError, TimeoutError)):
                 raise requests.ConnectionError(str(exc)) from exc
             raise
-        content_parts: list[str] = []
-        # Collect provider native tool identity only as source evidence.
-        # Default SWAAG action tools still come from validated JSON schema
-        # content; no native function-call execution adapter is enabled.
-        native_tool_calls = NativeToolCallAccumulator()
-        last_body: dict[str, Any] = {}
-        completion_events = 0
-        reported_tokens = 0
-        backend_prompt_tokens: int | None = None
-        backend_completion_tokens: int | None = None
-        first_token_seconds: float | None = None
-        first_native_fragment_seconds: float | None = None
-        prompt_tokens_source: str | None = None
-        completion_tokens_source = "stream_event_count"
-        finish_reason: str | None = None
-        native_stream_done_received = False
-        chat_usage: dict[str, Any] | None = None
         # SSE is UTF-8 even when requests infers Latin-1 for text/event-stream.
         # Set the incremental decoder before consuming chunks so split multibyte
         # characters and providers without a charset retain their exact text.
@@ -2073,10 +2121,7 @@ class LlamaCppClient:
                     break
         except requests.Timeout as exc:
             if hard_deadline_observed.is_set():
-                raise ModelGenerationWallTimeout(
-                    f"Generation exceeded absolute {hard_generation_seconds:.1f}s wall deadline; "
-                    "the incomplete model output is not a committed action"
-                ) from exc
+                raise deadline_error() from exc
             if fail_safe_observed.is_set():
                 raise requests.ReadTimeout(
                     f"No trustworthy native backend or streamed model progress for {fail_safe_timeout_seconds:.1f} seconds"
@@ -2086,10 +2131,7 @@ class LlamaCppClient:
             raise requests.ReadTimeout(f"No streamed model token/event for {token_timeout_seconds:.1f} seconds") from exc
         except (requests.RequestException, OSError, ValueError) as exc:
             if hard_deadline_observed.is_set():
-                raise ModelGenerationWallTimeout(
-                    f"Generation exceeded absolute {hard_generation_seconds:.1f}s wall deadline; "
-                    "the incomplete model output is not a committed action"
-                ) from exc
+                raise deadline_error() from exc
             if fail_safe_observed.is_set():
                 raise requests.ReadTimeout(
                     f"No trustworthy native backend or streamed model progress for {fail_safe_timeout_seconds:.1f} seconds"
@@ -2099,10 +2141,7 @@ class LlamaCppClient:
             raise
         except Exception as exc:
             if hard_deadline_observed.is_set():
-                raise ModelGenerationWallTimeout(
-                    f"Generation exceeded absolute {hard_generation_seconds:.1f}s wall deadline; "
-                    "the incomplete model output is not a committed action"
-                ) from exc
+                raise deadline_error() from exc
             if fail_safe_observed.is_set():
                 raise requests.ReadTimeout(
                     f"No trustworthy native backend or streamed model progress for {fail_safe_timeout_seconds:.1f} seconds"
@@ -2123,10 +2162,7 @@ class LlamaCppClient:
             if private_session is not None:
                 private_session.close()
         if hard_deadline_observed.is_set():
-            raise ModelGenerationWallTimeout(
-                f"Generation exceeded absolute {hard_generation_seconds:.1f}s wall deadline; "
-                "the incomplete model output is not a committed action"
-            )
+            raise deadline_error()
         if fail_safe_observed.is_set():
             raise requests.ReadTimeout(
                 f"No trustworthy native backend or streamed model progress for {fail_safe_timeout_seconds:.1f} seconds"

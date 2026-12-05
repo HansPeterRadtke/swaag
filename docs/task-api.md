@@ -161,6 +161,15 @@ This is a core-only compatibility measure, not a Voice template change.
 Model responses retain nonsecret booking identity evidence. Aggregate
 slot telemetry is not requested through an unsupported route, and a
 refused or uncertain streamed generation is not automatically replayed.
+An absolute generation deadline can expire before the admitted transport
+has returned HTTP response headers. The durable request entry records dispatch
+intent, not proof that the HTTP request reached the provider. A deadline
+failure records the observed header state, monotonic deadline/failure times,
+received content fragments and first-fragment timing, any actually reported
+backend token counts, and stream terminator state. Content fragments are not
+tokens. Missing headers leave HTTP dispatch unknown; observed headers establish
+a response, not completion. Neither case permits automatic replay, partial
+action execution, or an inference about shared backend slot release.
 The booked foreground CLI emits a final versioned
 `core_q4_cli_finished` JSON receipt on stderr after its bounded attempt,
 including on admission or initial metadata failure. It retains the original

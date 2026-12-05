@@ -10630,11 +10630,10 @@ class AgentRuntime:
                     self.preemption.clear_active(state.session_id, call_id)
                     raise
                 if isinstance(exc, ModelGenerationWallTimeout):
-                    # The provider HTTP request WAS sent and the server may
-                    # have produced uncommitted partial output before its
-                    # absolute deadline. Do not relabel this as model service
-                    # unavailable, and NEVER replay its uncertain effect as
-                    # an automatic transient-recovery attempt.
+                    # The durable request records dispatch intent. A deadline
+                    # before response headers cannot establish a sent HTTP
+                    # request. Neither known nor uncertain delivery permits
+                    # automatic replay or acceptance of partial output.
                     guard.record("model_call_failed", {
                         "call_id": call_id,
                         "kind": prepared.assembly.kind,
@@ -10643,7 +10642,10 @@ class AgentRuntime:
                         "error": "model_generation_wall_deadline_exceeded",
                         "error_type": type(exc).__name__,
                         "terminal_control_ids": self._model_failure_control_ids(state),
-                        "model_http_request_sent": True,
+                        "model_http_request_sent": exc.network_request_sent,
+                        "deadline_observation": (
+                            asdict(exc.observation) if exc.observation is not None else None
+                        ),
                         "completion_result_verified": False,
                         "automatic_retry_suppressed": True,
                         "evidence": failure_evidence,

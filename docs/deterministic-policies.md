@@ -31,6 +31,10 @@ why they stay mechanical.
   that HTTP request may already have begun inference. A bounded pre-dispatch
   idle-slot admission refusal, by contrast, records that no model HTTP
   request was actually sent. Both exact effect boundaries remain durable.
+  A wall deadline before response headers leaves HTTP dispatch unknown.
+  Local deadline/elapsed times, observed fragments and provider-reported
+  usage (if any) describe the failed attempt; neither missing progress nor
+  an elapsed deadline proves provider inactivity or slot release.
 - Per-turn action limits and counts of identical observed tool errors or rejected
   completion verdicts prevent infinite repeated inference. These limits stop
   with a truthful **incomplete** user-visible response; they never declare
