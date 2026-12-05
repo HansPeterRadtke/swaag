@@ -11,6 +11,8 @@ import http.client
 import json
 import math
 import os
+import re
+import secrets
 from pathlib import Path
 import socket
 import sys
@@ -275,7 +277,13 @@ class CoreQ4Transport:
             self.booking = factory(PROJECT, "q4", request_key=self.request_key,
                                    duration_seconds=self.duration_seconds,
                                    connection_factory=self._connection)
-            self.booking.__enter__()
+            try:
+                self.booking.__enter__()
+            except BaseException:
+                # The installed helper owns cleanup of an unsuccessful enter.
+                # Preserve its observation; never issue a second release.
+                self._release_state = getattr(self.booking, "release_state", None)
+                raise
             try:
                 row = self.booking.row
                 if (self.booking.resource != RESOURCE or self.booking.project != PROJECT
@@ -284,9 +292,18 @@ class CoreQ4Transport:
                     raise RuntimeError("Core Q4 active booking identity unverified")
                 _ACTIVE = self
             except BaseException:
-                self.booking.__exit__(*sys.exc_info())
+                self._close_booking(*sys.exc_info())
                 raise
         return self
+
+    def _close_booking(self, *exc):
+        try:
+            self.booking.__exit__(*exc)
+        except BaseException:
+            self._release_state = "unverified"
+            raise
+        else:
+            self._release_state = self.booking.release_state
 
     def __exit__(self, *exc):
         global _ACTIVE
@@ -294,8 +311,7 @@ class CoreQ4Transport:
             if self._stream is not None:
                 raise RuntimeError("Cannot release a core booking while its response remains active")
             try:
-                self.booking.__exit__(*exc)
-                self._release_state = self.booking.release_state
+                self._close_booking(*exc)
             finally:
                 with _SCOPE_LOCK:
                     if _ACTIVE is self:
@@ -308,6 +324,46 @@ class CoreQ4Transport:
         return {"project": PROJECT, "resource": RESOURCE, "booking_id": self.booking.id,
                 "generation": row.get("generation"), "state": row.get("state"),
                 "release_state": self._release_state}
+
+    def cli_booking_observation(self):
+        """Nonsecret lifecycle evidence, including failed/uncertain admission.
+
+        A request key identifies reconciliation of the original attempt, not
+        authorization to repeat it. No arbitrary helper rows are exposed.
+        """
+        booking = self.booking
+        row = getattr(booking, "row", None)
+        ident = getattr(booking, "id", None)
+        bound = (
+            isinstance(row, dict) and isinstance(ident, str)
+            and re.fullmatch(r"bk_[a-f0-9]{32}", ident) is not None
+            and getattr(booking, "project", None) == PROJECT
+            and getattr(booking, "resource", None) == RESOURCE
+            and getattr(booking, "key", None) == self.request_key
+            and self.request_key is not None
+            and row.get("id") == ident and row.get("project") == PROJECT
+            and row.get("request_key") == self.request_key
+            and row.get("claims") in ({}, {RESOURCE: "shared"})
+        )
+        state = row.get("state") if bound else None
+        if not isinstance(state, str) or state not in _BOOKING_STATES:
+            state = None
+        generation = row.get("generation") if bound else None
+        if type(generation) is not int or generation < 0:
+            generation = None
+        release = self._release_state
+        if not isinstance(release, str) or release not in _BOOKING_STATES | {"unverified"}:
+            release = None
+        terminal = bool(bound and state in _TERMINAL_BOOKING_STATES
+                        and release == state)
+        return {
+            "project": PROJECT, "resource": RESOURCE,
+            "request_key": self.request_key,
+            "booking_id": ident if bound else None,
+            "generation": generation, "state": state,
+            "release_state": release,
+            "lease_terminal_observed": terminal,
+        }
 
     def _connection(self, host, port, timeout):
         if (host, port) != ("10.8.0.7", 14829):
@@ -397,6 +453,66 @@ class CoreQ4Transport:
                 self._stream = None
 
 
+# This is a fixed observation vocabulary, not a way to turn an exception into
+# permission to dispatch again. In particular, a draining booking is not
+# terminal and a missing booking ID is not proof that the request was refused.
+_TERMINAL_BOOKING_STATES = frozenset({"denied", "released", "expired", "cancelled"})
+_BOOKING_STATES = _TERMINAL_BOOKING_STATES | {
+    "queued", "scheduled", "preparing", "active", "draining", "suspended",
+}
+_ADMISSION_FAILURE_CODES = _METADATA_CONTROL_CODES | {
+    "booking_not_granted", "booking_wait_elapsed", "booking_request_uncertain",
+    "booking_recovery_unverified", "booking_context_not_reusable",
+    "unsupported_control_host", "invalid_booking_deadline",
+}
+_PREFLIGHT_FAILURE_CODES = _METADATA_CONTROL_CODES | {
+    "metadata_unverified", "metadata_response_too_large", "metadata_invalid_json",
+    "metadata_invalid_encoding", "metadata_status_unverified", "metadata_non_object",
+    "metadata_model_alias_unverified", "metadata_context_capacity_invalid",
+    "service_http_refused", "service_response_unverified", "transport_name_resolution",
+    "transport_timeout", "transport_connection_refused", "transport_unreachable",
+    "transport_connection_interrupted", "transport_protocol_unverified",
+}
+
+
+def _cli_failure(phase, exc):
+    from swaag.model import ModelBackendSlotAdmissionError, ModelQ4MetadataError
+    reason = {
+        "configuration": "configuration_unverified",
+        "admission": "booking_unverified",
+        "metadata": "metadata_unverified",
+        "command": "command_effect_unverified",
+        "release": "booking_release_unverified",
+    }[phase]
+    if isinstance(exc, KeyboardInterrupt):
+        return {"phase": phase, "reason_code": "interrupted"}
+    if phase == "configuration" and isinstance(exc, ModelBackendSlotAdmissionError):
+        reason = "configuration_refused"
+    if phase == "admission" and len(exc.args) == 1 and type(exc.args[0]) is str:
+        if exc.args[0] in _ADMISSION_FAILURE_CODES:
+            reason = exc.args[0]
+    failure = {"phase": phase, "reason_code": reason}
+    if phase == "metadata" and isinstance(exc, ModelQ4MetadataError):
+        # The entrypoint preflight only requests the fixed /props metadata.
+        # Do not expose arbitrary response text or arbitrary exception fields.
+        if exc.method == "GET" and exc.path == "/props":
+            if isinstance(exc.reason_code, str) and exc.reason_code in _PREFLIGHT_FAILURE_CODES:
+                failure["reason_code"] = exc.reason_code
+            failure.update(method="GET", path="/props")
+            status = exc.http_status
+            if type(status) is int and 100 <= status <= 599 and not 200 <= status < 300:
+                failure["http_status"] = status
+    return failure
+
+
+def _cli_exception_exit(exc):
+    if isinstance(exc, KeyboardInterrupt):
+        return 130
+    if isinstance(exc, SystemExit) and type(exc.code) is int and 1 <= exc.code <= 255:
+        return exc.code
+    return 1
+
+
 def main(argv=None):
     """Bounded foreground entrypoint; no implicit persistent daemon."""
     from swaag import cli
@@ -408,17 +524,57 @@ def main(argv=None):
     with resources.as_file(resources.files("swaag").joinpath("assets/core-q4.toml")) as profile:
         args = ["--config", str(profile), *args]
         resolved = cli._build_parser().parse_args(args)
-        config = load_config(resolved.config)
-        transport = CoreQ4Transport()
-        transport.validate_config(config)
-        with transport:
-            # Validate the actual server before any agent task starts.
-            capacity = transport.context_limit(config)
-            print(json.dumps({**transport.evidence(), "live_context_limit": capacity}), file=sys.stderr)
-            result = cli.main(args)
-        print(json.dumps(transport.evidence()), file=sys.stderr)
-        if transport.evidence()["release_state"] in (None, "unverified"):
-            return 1
+        # Keep a known nonsecret identity even if admission's response is lost.
+        transport = CoreQ4Transport(request_key="swaag-core-cli-" + secrets.token_hex(16))
+        phase = "configuration"
+        command_invoked = False
+        command_exit = None
+        failure = cleanup_failure = None
+        result = 1
+        try:
+            config = load_config(resolved.config)
+            transport.validate_config(config)
+            phase = "admission"
+            with transport:
+                try:
+                    phase = "metadata"
+                    capacity = transport.context_limit(config)
+                    print(json.dumps({**transport.evidence(), "live_context_limit": capacity}), file=sys.stderr)
+                    phase = "command"
+                    command_invoked = True
+                    returned = cli.main(args)
+                    if type(returned) is not int or not 0 <= returned <= 255:
+                        raise RuntimeError("Unexpected CLI exit result")
+                    command_exit = result = returned
+                except (Exception, KeyboardInterrupt, SystemExit) as exc:
+                    # Preserve the primary observation before the release path;
+                    # a cleanup failure must not mask a preflight/task failure.
+                    failure = _cli_failure(phase, exc)
+                    result = _cli_exception_exit(exc)
+                finally:
+                    phase = "release"
+        except (Exception, KeyboardInterrupt, SystemExit) as exc:
+            if phase == "release":
+                cleanup_failure = _cli_failure(phase, exc)
+                if isinstance(exc, KeyboardInterrupt) and result == 0:
+                    result = 130
+            else:
+                failure = _cli_failure(phase, exc)
+                result = _cli_exception_exit(exc)
+
+        observation = transport.cli_booking_observation()
+        if result == 0 and not observation["lease_terminal_observed"]:
+            # The task may already have succeeded. A nonterminal/uncertain
+            # cleanup must not become a successful overall exit or a retry.
+            result = 3
+        receipt = {
+            **observation, "event": "core_q4_cli_finished", "receipt_version": 1,
+            "command": parsed.command, "command_invoked": command_invoked,
+            "command_exit_code": command_exit, "failure": failure,
+            "cleanup_failure": cleanup_failure, "exit_code": result,
+            "automatic_replay_allowed": False,
+        }
+        print(json.dumps(receipt), file=sys.stderr)
         return result
 
 

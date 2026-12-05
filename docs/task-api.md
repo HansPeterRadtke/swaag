@@ -161,6 +161,19 @@ This is a core-only compatibility measure, not a Voice template change.
 Model responses retain nonsecret booking identity evidence. Aggregate
 slot telemetry is not requested through an unsupported route, and a
 refused or uncertain streamed generation is not automatically replayed.
+The booked foreground CLI emits a final versioned
+`core_q4_cli_finished` JSON receipt on stderr after its bounded attempt,
+including on admission or initial metadata failure. It retains the original
+nonsecret request key and any exactly bound booking identity; an unavailable
+identity is not proof of no dispatch. The receipt separates command invocation
+and return code, failure phase, cleanup failure, and observed booking state.
+No task is started if the initial metadata check fails. A successful command
+with a draining or unverified cleanup exits three, retaining command exit zero;
+this does not authorize repeating the task. Reconcile the original request or
+booking through the broker, without repeating request or release. Terminal
+observations are not independent acceptance or a verdict about earlier
+generation effects. The normal command output remains on stdout.
+
 A missing stream terminator is not completion. Booked metadata failures
 carry only an allowlisted reason and, where observed, the HTTP status.
 Duplicate fields, nonfinite values, invalid encodings and malformed
