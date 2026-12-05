@@ -11672,6 +11672,8 @@ class AgentRuntime:
                 "path": error.path, "reason_code": error.reason_code,
                 "http_status": error.http_status,
             }
+            if error.control_observation is not None:
+                terminal_error["control_observation"] = asdict(error.control_observation)
         self.history.record_event(state, "turn_finished", {
             "turn_index": start.payload["turn_index"],
             "assistant_text": "",

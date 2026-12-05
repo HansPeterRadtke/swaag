@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import ipaddress
 import json
+import math
 import os
 from urllib.parse import urlparse
 import time
@@ -33,6 +34,25 @@ class ModelClientError(RuntimeError):
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class MetadataControlObservation:
+    """Bounded local evidence; not the hidden RPC reply or inference outcome."""
+
+    failure_kind: str
+    transport_elapsed_seconds: float
+
+    def __post_init__(self) -> None:
+        if type(self.failure_kind) is not str or self.failure_kind not in {
+            "subprocess_timeout", "response_json_invalid", "response_encoding_invalid",
+            "os_error", "subprocess_error", "value_or_type_error", "unclassified",
+        }:
+            raise ValueError("Invalid metadata control failure kind")
+        if (type(self.transport_elapsed_seconds) not in (int, float)
+                or not math.isfinite(self.transport_elapsed_seconds)
+                or self.transport_elapsed_seconds < 0):
+            raise ValueError("Invalid metadata control elapsed time")
+
+
 class ModelQ4MetadataError(ModelClientError):
     """Sanitized failure of a booked metadata operation, not a generation verdict.
 
@@ -40,7 +60,14 @@ class ModelQ4MetadataError(ModelClientError):
     command is included. This does not classify any earlier generation's effect.
     """
     def __init__(self, *, method: str, path: str, reason_code: str,
-                 http_status: int | None = None) -> None:
+                 http_status: int | None = None,
+                 control_observation: MetadataControlObservation | None = None) -> None:
+        if control_observation is not None and (
+            reason_code != "control_unverified"
+            or type(control_observation) is not MetadataControlObservation
+        ):
+            raise ValueError("Unexpected metadata control observation")
+        self.control_observation = control_observation
         self.method = method
         self.path = path
         self.reason_code = reason_code

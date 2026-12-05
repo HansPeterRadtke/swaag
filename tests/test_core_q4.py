@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import io
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -318,6 +319,11 @@ def test_booked_metadata_failure_diagnostics_are_safe_and_no_generation_follows(
         assert (e.method,e.path,e.reason_code,e.http_status)==("GET","/props",expected,status)
         assert "private diagnostic detail" not in "".join(traceback.format_exception(e))
         assert not hasattr(e,"network_request_sent")  # Not an inference-effect verdict.
+        if reason == "control_unverified":
+            assert e.control_observation.failure_kind == "unclassified"
+            assert e.control_observation.transport_elapsed_seconds >= 0
+        else:
+            assert e.control_observation is None
         assert t.booking.calls==[("GET","/props",None)]
     assert t.booking.closed==1 and current_transport() is None
 
@@ -350,7 +356,7 @@ def test_booked_metadata_invalid_payload_remains_fail_closed(make_config,monkeyp
 
 
 @pytest.mark.parametrize("failure_mode", [
-    None, "http_refusal", "template_rewrite", "count_conflict",
+    None, "http_refusal", "template_rewrite", "count_conflict", "control_rpc",
     "usage_prompt_mismatch", "usage_prompt_missing", "usage_output_missing",
     "usage_output_overrun", "usage_total_conflict", "usage_output_bool",
 ])
@@ -402,6 +408,10 @@ def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, t
                 if len(self.generations) == 1 and "test_two" in prompt:
                     if failure_mode == "http_refusal":
                         raise RuntimeError("service_http_403")
+                    if failure_mode == "control_rpc":
+                        raise RuntimeError("control_unverified") from subprocess.TimeoutExpired(
+                            ["PRIVATE_CONTROL_COMMAND"], 35, output=b"PRIVATE_CONTROL_REPLY",
+                            stderr=b"PRIVATE_CONTROL_STDERR")
                     if failure_mode == "template_rewrite":
                         prompt = prompt.replace("test_two", "other_test_name")
                 self.rendered_counts[prompt] = self.count(prompt)
@@ -536,6 +546,7 @@ def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, t
                     "http_refusal": ("service_http_refused", "/apply-template", 403),
                     "template_rewrite": ("metadata_message_content_changed", "/apply-template", None),
                     "count_conflict": ("metadata_token_count_conflict", "/tokenize", None),
+                    "control_rpc": ("control_unverified", "/apply-template", None),
                 }[failure_mode]
                 assert manager.structured_output(worker.worker_id) is None
                 assert len(transport.booking.generations) == 1
@@ -549,7 +560,14 @@ def test_booked_controller_two_dependent_tools_and_typed_terminal(make_config, t
                 failed = terminal[0].payload
                 assert failed["assistant_text"] == "" and failed["tool_steps"] == 1
                 assert failed["termination_reason"] == "booked_metadata_failure"
-                assert failed["terminal_error"] == {
+                observed = dict(failed["terminal_error"])
+                if failure_mode == "control_rpc":
+                    control = observed.pop("control_observation")
+                    assert control["failure_kind"] == "subprocess_timeout"
+                    assert control["transport_elapsed_seconds"] >= 0
+                    assert "PRIVATE_CONTROL_" not in json.dumps(failed)
+                    assert "PRIVATE_CONTROL_" not in record.error
+                assert observed == {
                     "type":"ModelQ4MetadataError","method":"POST","path":route,
                     "reason_code":reason,"http_status":status}
                 assert reason in record.error

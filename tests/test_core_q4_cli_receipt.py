@@ -1,5 +1,6 @@
 """Actual core CLI/transport lifecycle with an isolated, deterministic broker helper."""
 import json
+import subprocess
 from contextlib import contextmanager
 
 import pytest
@@ -69,6 +70,10 @@ def invoke(monkeypatch, capsys, make_config, *, admission=None, metadata=None,
                 self.calls.append((method, path, None))
                 if metadata == "timeout":
                     raise RuntimeError("service_response_unverified") from TimeoutError("PRIVATE_DIAGNOSTIC")
+                if metadata == "control_timeout":
+                    raise RuntimeError("control_unverified") from subprocess.TimeoutExpired(
+                        ["PRIVATE_DIAGNOSTIC"], 35, output=b"PRIVATE_DIAGNOSTIC",
+                        stderr=b"PRIVATE_DIAGNOSTIC")
                 if metadata == "refused":
                     raise RuntimeError("service_http_403")
                 if metadata == "opaque":
@@ -114,6 +119,7 @@ def invoke(monkeypatch, capsys, make_config, *, admission=None, metadata=None,
 
 @pytest.mark.parametrize("kind,reason,status", [
     ("timeout", "transport_timeout", None),
+    ("control_timeout", "control_unverified", None),
     ("refused", "service_http_refused", 403),
     ("opaque", "metadata_unverified", None),
 ])
@@ -124,7 +130,12 @@ def test_failed_initial_metadata_has_final_receipt_without_task(
         monkeypatch, capsys, make_config, metadata=kind, release=release)
     assert code == 1 and not calls and out.out == ""
     assert len(rows) == 1 and r["command_exit_code"] is None
-    assert r["failure"] == {
+    failure = dict(r["failure"])
+    if kind == "control_timeout":
+        observation = failure.pop("control_observation")
+        assert observation["failure_kind"] == "subprocess_timeout"
+        assert observation["transport_elapsed_seconds"] >= 0
+    assert failure == {
         "phase": "metadata", "reason_code": reason, "method": "GET", "path": "/props",
         **({"http_status": status} if status is not None else {}),
     }

@@ -198,7 +198,18 @@ A missing stream terminator is not completion. Booked metadata failures
 carry only an allowlisted reason and, where observed, the HTTP status.
 Duplicate fields, nonfinite values, invalid encodings and malformed
 metadata are refused; raw errors, credentials and response bodies are
-not exposed. Successful HTTP status alone is not evidence of valid
+not exposed. For the opaque `control_unverified` helper failure, the
+controller and initial CLI failure receipt also retain a bounded local
+`control_observation`: elapsed metadata transport time, and an allowlisted
+kind derived only from an explicitly chained exception type (subprocess
+timeout, invalid JSON/encoding, OS/subprocess/value/type error, or
+unclassified). Nonzero exit, oversized result and malformed envelopes may
+all remain unclassified because the helper deliberately hides its reply.
+The elapsed interval includes the metadata transport attempt, not a measured
+remote execution duration. No raw command, stderr, response body, credential
+or private exception text is persisted. This observation neither retries a
+control operation nor changes existing dispatch/admission guards.
+Successful HTTP status alone is not evidence of valid
 metadata: every booked native chat accounting observation requires the
 expected model alias and a positive integer live context limit. Explicit
 token counts and all supplied token-ID lists must agree; invalid or

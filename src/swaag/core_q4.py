@@ -15,8 +15,11 @@ import re
 import secrets
 from pathlib import Path
 import socket
+import subprocess
 import sys
 import threading
+import time
+from dataclasses import asdict
 from importlib import resources
 from urllib.parse import urlsplit
 
@@ -67,7 +70,32 @@ _METADATA_CONTROL_CODES = frozenset({
 })
 
 
-def _metadata_failure(exc, method, path):
+def _metadata_control_observation(exc, elapsed_seconds):
+    from swaag.model import MetadataControlObservation
+    # The installed helper deliberately hides private subprocess replies.
+    # Inspect only the type of its explicit cause, never the command, output,
+    # stderr, exception text or the implicit exception context.
+    cause = exc.__cause__
+    if isinstance(cause, subprocess.TimeoutExpired):
+        kind = "subprocess_timeout"
+    elif isinstance(cause, json.JSONDecodeError):
+        kind = "response_json_invalid"
+    elif isinstance(cause, UnicodeError):
+        kind = "response_encoding_invalid"
+    elif isinstance(cause, OSError):
+        kind = "os_error"
+    elif isinstance(cause, subprocess.SubprocessError):
+        kind = "subprocess_error"
+    elif isinstance(cause, (ValueError, TypeError)):
+        kind = "value_or_type_error"
+    else:
+        # The helper also uses this opaque code for nonzero exit, oversized
+        # reply or an invalid envelope. Do not infer which occurred.
+        kind = "unclassified"
+    return MetadataControlObservation(kind, elapsed_seconds)
+
+
+def _metadata_failure(exc, method, path, *, elapsed_seconds):
     from swaag.model import ModelQ4MetadataError
     code = exc.args[0] if len(exc.args) == 1 and type(exc.args[0]) is str else None
     status = None
@@ -95,7 +123,10 @@ def _metadata_failure(exc, method, path):
             reason = "transport_connection_interrupted"
         elif isinstance(cause, http.client.HTTPException):
             reason = "transport_protocol_unverified"
-    return ModelQ4MetadataError(method=method, path=path, reason_code=reason, http_status=status)
+    observation = (_metadata_control_observation(exc, elapsed_seconds)
+                   if reason == "control_unverified" else None)
+    return ModelQ4MetadataError(method=method, path=path, reason_code=reason,
+                                http_status=status, control_observation=observation)
 
 
 class _Buffered:
@@ -397,6 +428,7 @@ class CoreQ4Transport:
             if self._stream is not None:
                 raise RuntimeError("Metadata request during active booked generation")
             from swaag.model import ModelQ4MetadataError
+            started = time.monotonic()
             try:
                 with self.booking.response(path, body, method=method, timeout=seconds) as response:
                     raw = response.read(MAX_METADATA_BYTES + 1)
@@ -407,7 +439,9 @@ class CoreQ4Transport:
             except ModelQ4MetadataError:
                 raise
             except Exception as exc:
-                raise _metadata_failure(exc, method, path) from None
+                raise _metadata_failure(
+                    exc, method, path, elapsed_seconds=round(time.monotonic() - started, 6),
+                ) from None
 
     @staticmethod
     def _encode(value):
@@ -499,6 +533,8 @@ def _cli_failure(phase, exc):
             if isinstance(exc.reason_code, str) and exc.reason_code in _PREFLIGHT_FAILURE_CODES:
                 failure["reason_code"] = exc.reason_code
             failure.update(method="GET", path="/props")
+            if failure["reason_code"] == "control_unverified" and exc.control_observation is not None:
+                failure["control_observation"] = asdict(exc.control_observation)
             status = exc.http_status
             if type(status) is int and 100 <= status <= 599 and not 200 <= status < 300:
                 failure["http_status"] = status
