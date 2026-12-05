@@ -5,7 +5,8 @@ from typing import Any
 
 from swaag.budgeting import CallBudgetPlan, compute_call_budget, structured_output_token_floor
 from swaag.config import AgentConfig
-from swaag.tokens import TokenCounter, build_budget
+from swaag.tokens import (TokenCounter, build_budget, build_fitting_budget_from_exact_prompt,
+                          validated_token_count)
 from swaag.types import BudgetReport, ContractSpec, PromptAssembly, PromptComponent
 from swaag.utils import sha256_text, stable_json_dumps
 
@@ -21,6 +22,7 @@ class ContextCompilation:
     serialized_prompt_chars: int
     serialized_prompt_sha256: str
     serialized_components: list[dict[str, Any]]
+    component_accounting: str = "prefix_difference"
 
     @property
     def overflow_tokens(self) -> int:
@@ -57,6 +59,7 @@ class ContextCompilation:
             "serialized_prompt_chars": self.serialized_prompt_chars,
             "serialized_prompt_sha256": self.serialized_prompt_sha256,
             "components": self.serialized_components,
+            "component_accounting": self.component_accounting,
         }
 
 
@@ -84,6 +87,7 @@ class ContextCompiler:
         desired_output_tokens: int | None = None,
         context_limit: int | None = None,
         context_limit_source: str = "configured",
+        diagnostic_fitting_breakdown: bool = False,
     ) -> ContextCompilation:
         serialized_components = [
             component for component in assembly.components if component.include_in_context
@@ -125,48 +129,75 @@ class ContextCompiler:
             ),
         ]
 
-        # First measure the richest candidate without using a percentage-based
-        # output reservation as an admission gate. If tokenizer accounting is
-        # exact, only the explicit fixed safety margin is needed; proportional
-        # safety is reserved for conservative/estimated counting.
-        measured = build_budget(
-            counter,
-            components,
-            self.config.context,
-            effective_context_limit,
-            reserved_response_tokens=minimum_required_output,
-            safety_margin_tokens=0,
-        )
-        safety_margin = (
-            int(self.config.context.safety_margin_tokens)
-            if measured.exact
-            else int(plan.safety_margin_tokens)
-        )
-        available_output = max(
-            0, effective_context_limit - measured.input_tokens - safety_margin
-        )
-        if available_output >= minimum_required_output:
-            # The configured per-kind output plan is a desired maximum. It does
-            # not force semantic input loss. When less room remains, the call
-            # receives all remaining safe headroom as long as its minimum valid
-            # output requirement still fits.
-            reserved = min(
-                desired_output,
-                available_output,
+        report = None
+        component_accounting = "prefix_difference"
+        if diagnostic_fitting_breakdown:
+            # The booked native renderer already measured this full prompt.
+            # Only the complete count, output floor and fixed margin decide
+            # admission. For a fitting candidate no semantic reduction uses
+            # the individual component costs. Do not fetch every growing
+            # prefix merely for diagnostics; label the allocation honestly.
+            full = counter.count_text(assembly.prompt_text)
+            if full.exact is True:
+                input_tokens = validated_token_count(
+                    full.tokens, has_content=bool(assembly.prompt_text.strip()))
+                fixed_margin = int(self.config.context.safety_margin_tokens)
+                if input_tokens + minimum_required_output + fixed_margin <= effective_context_limit:
+                    reserved = min(desired_output, effective_context_limit - input_tokens - fixed_margin)
+                    report = build_fitting_budget_from_exact_prompt(
+                        counter, components, effective_context_limit,
+                        prompt_count=full, reserved_response_tokens=reserved,
+                        safety_margin_tokens=fixed_margin,
+                    )
+                    component_accounting = "proportional_fitting_diagnostic"
+        if report is None:
+            # Preserve the detailed accounting and existing semantic
+            # overflow selection path when the exact minimum does not fit,
+            # or when the caller did not opt into fitting-only diagnostics.
+            # First measure the richest candidate without using a percentage-based
+            # output reservation as an admission gate. If tokenizer accounting is
+            # exact, only the explicit fixed safety margin is needed; proportional
+            # safety is reserved for conservative/estimated counting.
+            measured = build_budget(
+                counter,
+                components,
+                self.config.context,
+                effective_context_limit,
+                reserved_response_tokens=minimum_required_output,
+                safety_margin_tokens=0,
             )
-        else:
-            reserved = minimum_required_output
+            safety_margin = (
+                int(self.config.context.safety_margin_tokens)
+                if measured.exact
+                else int(plan.safety_margin_tokens)
+            )
+            available_output = max(
+                0, effective_context_limit - measured.input_tokens - safety_margin
+            )
+            if available_output >= minimum_required_output:
+                # The configured per-kind output plan is a desired maximum. It does
+                # not force semantic input loss. When less room remains, the call
+                # receives all remaining safe headroom as long as its minimum valid
+                # output requirement still fits.
+                reserved = min(
+                    desired_output,
+                    available_output,
+                )
+            else:
+                reserved = minimum_required_output
 
-        report = build_budget(
-            counter,
-            components,
-            self.config.context,
-            effective_context_limit,
-            reserved_response_tokens=reserved,
-            safety_margin_tokens=safety_margin,
-        )
+            report = build_budget(
+                counter,
+                components,
+                self.config.context,
+                effective_context_limit,
+                reserved_response_tokens=reserved,
+                safety_margin_tokens=safety_margin,
+            )
         prompt_count = counter.count_text(assembly.prompt_text)
-        if prompt_count.tokens != report.input_tokens:
+        if (prompt_count.tokens != report.input_tokens
+                or (component_accounting == "proportional_fitting_diagnostic"
+                    and prompt_count.exact is not True)):
             raise ValueError(
                 "Context accounting does not exactly reproduce serialized prompt token count"
             )
@@ -191,4 +222,5 @@ class ContextCompiler:
             serialized_prompt_chars=len(assembly.prompt_text),
             serialized_prompt_sha256=sha256_text(assembly.prompt_text),
             serialized_components=component_rows,
+            component_accounting=component_accounting,
         )

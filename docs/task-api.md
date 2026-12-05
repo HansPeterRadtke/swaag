@@ -174,6 +174,17 @@ booking through the broker, without repeating request or release. Terminal
 observations are not independent acceptance or a verdict about earlier
 generation effects. The normal command output remains on stdout.
 
+For booked core Q4 prompts that fit with the measured native request,
+the exact full prompt, output minimum and safety margin determine admission.
+The component breakdown is a proportional diagnostic allocation, explicitly
+marked as estimated for individual context fragments; it is not an independent
+tokenization of those fragments. The complete input count remains exact.
+Non-context grammar measurements are preserved. If the candidate overflows,
+the existing detailed prefix accounting is used before semantic reduction.
+The fresh native identity, exact complete count, wire-message binding,
+capacity check after acquisition and provider usage validation are unchanged.
+The recorded `component_accounting` mode distinguishes these cases.
+
 A missing stream terminator is not completion. Booked metadata failures
 carry only an allowlisted reason and, where observed, the HTTP status.
 Duplicate fields, nonfinite values, invalid encodings and malformed

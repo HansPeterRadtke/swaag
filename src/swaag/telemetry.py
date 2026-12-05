@@ -679,6 +679,7 @@ class OperationalTelemetry:
                     **attributes,
                     "swaag.context.token.type": "component",
                     "swaag.context.component.category": component.category,
+                    "swaag.context.component.exact": component.exact,
                     "swaag.context.component.in_context": component.include_in_context,
                     "swaag.context.component.optional": component.optional,
                 },

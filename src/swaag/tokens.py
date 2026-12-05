@@ -111,6 +111,74 @@ def reserve_for_response(context: ContextConfig) -> int:
 
 
 
+def _apportion_tokens(total: int, weights: list[int]) -> list[int]:
+    """Integer diagnostic allocation; never a provider tokenization."""
+    size = sum(weights)
+    if size == 0:
+        if total:
+            raise ValueError("Nonzero prompt count without context material")
+        return [0] * len(weights)
+    numerators = [total * weight for weight in weights]
+    allocated = [value // size for value in numerators]
+    remainder = total - sum(allocated)
+    order = sorted(range(len(weights)),
+                   key=lambda k: (-(numerators[k] % size), k))
+    for position in order[:remainder]:
+        allocated[position] += 1
+    return allocated
+
+
+def build_fitting_budget_from_exact_prompt(
+    counter: TokenCounter,
+    components: list[PromptComponent],
+    context_limit: int,
+    *,
+    prompt_count: CountResult,
+    reserved_response_tokens: int,
+    safety_margin_tokens: int,
+) -> BudgetReport:
+    """Use a measured complete prompt; apportion only fitting diagnostics.
+
+    Never use this for overflow-driven source selection. A native chat
+    request's exact total is not an exact measurement of its fragments.
+    Non-context items (including grammar) retain their measured counts.
+    """
+    if prompt_count.exact is not True:
+        raise ValueError("Diagnostic allocation requires an exact complete prompt count")
+    context_parts = [p for p in components if p.include_in_context]
+    input_tokens = validated_token_count(
+        prompt_count.tokens, has_content=bool("".join(p.text for p in context_parts).strip())
+    )
+    numbers = (context_limit, reserved_response_tokens, safety_margin_tokens)
+    if any(type(n) is not int or n < 0 for n in numbers) or context_limit == 0:
+        raise ValueError("Invalid fitting budget bounds")
+    required = input_tokens + reserved_response_tokens + safety_margin_tokens
+    if required > context_limit:
+        raise ValueError("Diagnostic allocation is forbidden for overflowing prompts")
+    allocated = iter(_apportion_tokens(input_tokens, [len(p.text) for p in context_parts]))
+    breakdown = []
+    non_context_tokens = 0
+    for part in components:
+        if part.include_in_context:
+            tokens = next(allocated)
+            exact = len(context_parts) == 1
+        else:
+            measured = counter.count_text(part.text)
+            tokens, exact = measured.tokens, measured.exact
+            non_context_tokens += tokens
+        breakdown.append(BudgetComponentReport(
+            name=part.name, category=part.category or part.name,
+            tokens=tokens, exact=exact, include_in_context=part.include_in_context,
+            optional=part.optional,
+        ))
+    return BudgetReport(
+        context_limit=context_limit, input_tokens=input_tokens,
+        reserved_response_tokens=reserved_response_tokens,
+        safety_margin_tokens=safety_margin_tokens, required_tokens=required,
+        non_context_tokens=non_context_tokens, fits=True, exact=True, breakdown=breakdown,
+    )
+
+
 def build_budget(
     counter: TokenCounter,
     components: list[PromptComponent],
@@ -168,15 +236,9 @@ def build_budget(
         weights = [len(components[i].text) for i in context_indices]
         size = sum(weights)
         if size:
-            numerators = [input_tokens * weight for weight in weights]
-            allocated = [numerator // size for numerator in numerators]
-            remainder = input_tokens - sum(allocated)
             # Largest-remainder apportionment yields nonnegative integer
             # components summing EXACTLY to the provider-counted request.
-            order = sorted(range(len(weights)),
-                           key=lambda k: (-(numerators[k] % size), k))
-            for position in order[:remainder]:
-                allocated[position] += 1
+            allocated = _apportion_tokens(input_tokens, weights)
             for index, tokens in zip(context_indices, allocated, strict=True):
                 breakdown[index].tokens = tokens
                 breakdown[index].exact = False

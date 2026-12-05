@@ -7848,6 +7848,7 @@ class AgentRuntime:
                 desired_output_tokens=desired_output_tokens,
                 context_limit=context_limit,
                 context_limit_source=context_limit_source,
+                diagnostic_fitting_breakdown=booked_accounting is not None,
             )
         if booked_accounting is not None:
             booked_accounting(assembly.prompt_text, booked_protocol, compilation.report)
