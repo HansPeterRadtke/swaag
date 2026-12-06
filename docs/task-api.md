@@ -147,6 +147,27 @@ terminal transition against a newer lifecycle. An absent marker is not proof
 of orphanhood. These ownership checks neither establish an unregistered remote
 queue's ownership nor prove an earlier provider effect did not occur.
 
+Worker archival also requires an unowned session execution lock, not merely
+a canceled or completed status. Worker API lifecycle mutations share a
+nonblocking, cross-process per-worker lock in `worker_lifecycle_locks/`
+under the worker store root. This lock survives removal of the active
+session directory and fences start, resume, control admission, cancellation,
+and attachment changes until the archive mark is durable. A competing call
+receives an explicit busy conflict; a caller must not assume its mutation
+was accepted. Archival rejects unresolved pending controls and delegated
+tool calls. The archive mark checks the lifecycle cursor inside the writer
+transaction, and a marked worker cannot transition back to active state.
+
+If a crash leaves a verified archive but no active journal before the worker
+mark commits, a fresh worker admission or mutation is refused rather than
+recreating history. An explicit archive request can verify the existing
+archive and finish its mark. An existing execution owner still blocks this
+recovery. Lock files are persistent mechanical metadata, not conversation
+history; do not remove them while managers may be using the store. These
+guarantees apply to cooperating worker API managers using the same store.
+They are not a guarantee of quiescence against older binaries or direct
+low-level history mutations that bypass the worker API.
+
 ### Opt-in direct typed terminal result (November 30)
 
 For explicit machine callers using a split-responsibility runtime

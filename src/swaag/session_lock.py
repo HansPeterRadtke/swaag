@@ -6,6 +6,8 @@ import threading
 from contextlib import contextmanager
 from functools import wraps
 
+from swaag.utils import scoped_storage_path
+
 
 _ownership = threading.local()
 
@@ -78,8 +80,28 @@ def session_control_lock(history, session_id):
 
 
 @contextmanager
+def worker_lifecycle_lock(root, worker_id):
+    """Stable worker API admission/archive fence, outside the active history tree.
+
+    The archive removes the active session directory, including its legacy
+    execution lock. Never use that removable inode as the sole fence until
+    the durable worker archive mark is committed.
+    """
+    directory = scoped_storage_path(root, "worker_lifecycle_locks", label="worker lock directory")
+    path = scoped_storage_path(directory, worker_id, label="worker_id")
+    with _path_lock(path, blocking=False, reentrant=False) as acquired:
+        yield acquired
+
+
+@contextmanager
 def _session_lock(history, session_id, filename, *, blocking=True, reentrant=True):
     path = history.active_run_path(session_id).with_name(filename)
+    with _path_lock(path, blocking=blocking, reentrant=reentrant) as acquired:
+        yield acquired
+
+
+@contextmanager
+def _path_lock(path, *, blocking=True, reentrant=True):
     key = str(path.resolve())
     held = _held_locks()
     if key in held:

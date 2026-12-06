@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 
 import contextvars
 import json
@@ -20,6 +20,7 @@ from swaag.session_lock import (
     SessionExecutionReservation,
     session_execution_lock,
     try_reserve_session_execution,
+    worker_lifecycle_lock,
 )
 from swaag.capacity import positive_capacity, require_capacity
 from swaag.delegated_tools import DelegatedToolInputRequired
@@ -544,6 +545,8 @@ class WorkerStore:
             if row is None:
                 raise FileNotFoundError(f"Unknown worker: {worker_id}")
             current = self._record(row)
+            if current.archived_at is not None:
+                raise ValueError(f"Worker {worker_id} is archived")
             if expected_status_cursor is not None:
                 # A cancel/resume may return to the same status and run count.
                 # Compare lifecycle events in this writer transaction; ordinary
@@ -602,7 +605,8 @@ class WorkerStore:
         return self.get(worker_id)
 
     def mark_archived(
-        self, worker_id: str, *, archive: dict[str, Any]
+        self, worker_id: str, *, archive: dict[str, Any],
+        expected_status_cursor: int | None = None,
     ) -> WorkerRecord:
         now = utc_now_iso()
         with self._connect() as connection:
@@ -615,6 +619,16 @@ class WorkerStore:
             current = self._record(row)
             if current.archived_at is not None:
                 return current
+            if current.status in WORKER_ACTIVE_STATES:
+                raise _WorkerLifecycleChanged("Worker became active during archive")
+            if expected_status_cursor is not None:
+                changed = connection.execute(
+                    "SELECT 1 FROM worker_events WHERE worker_id=? AND sequence>? "
+                    "AND json_type(payload_json, '$.to_status') IS NOT NULL LIMIT 1",
+                    (worker_id, expected_status_cursor),
+                ).fetchone()
+                if changed is not None:
+                    raise _WorkerLifecycleChanged("Worker lifecycle changed during archive")
             connection.execute(
                 "UPDATE workers SET archived_at=?, updated_at=? WHERE worker_id=?",
                 (now, now, worker_id),
@@ -755,6 +769,22 @@ class WorkerManager:
             model_key=self.model_key,
         )
 
+    @contextmanager
+    def _lifecycle_mutation(self, worker_id: str):
+        # Do not allocate durable lock metadata for unknown worker IDs.
+        self.store.get(worker_id)
+        with worker_lifecycle_lock(self.store.path.parent, worker_id) as owned:
+            if not owned:
+                raise ValueError(f"Worker {worker_id} lifecycle is busy")
+            yield
+
+    def _require_active_worker_history(self, record: WorkerRecord) -> None:
+        # A crash can occur after verified archival removes the source but
+        # before the worker row receives its archive mark. Do not recreate
+        # the session directory, enqueue a control or admit a new execution.
+        if not self.runtime.history.history_path(record.session_id).is_file():
+            raise ValueError(f"Worker {record.worker_id} has no active history")
+
     def start(self, worker_id: str) -> WorkerRecord:
         current = self.store.get(worker_id)
         if current.archived_at is not None:
@@ -770,9 +800,16 @@ class WorkerManager:
     ) -> WorkerRecord:
         """Reserve the session before publishing a queue admission."""
         worker_id = current.worker_id
-        with self._futures_lock:
+        with self._lifecycle_mutation(worker_id), self._futures_lock:
             if self._shutting_down:
                 raise RuntimeError("Worker manager is shutting down")
+            latest, cursor = self.store.snapshot_with_event_cursor(worker_id)
+            states = set(expected)
+            if latest.archived_at is not None:
+                raise ValueError(f"Worker {worker_id} is archived")
+            if latest.status not in states:
+                raise ValueError(f"Worker {worker_id} cannot queue from {latest.status}")
+            self._require_active_worker_history(latest)
             reservation = self._execution_reservations.get(worker_id)
             if reservation is None:
                 reservation = try_reserve_session_execution(
@@ -785,10 +822,10 @@ class WorkerManager:
                 worker_id, reservation, new_id("worker_submission"),
             )
             try:
-                latest, cursor = self.store.snapshot_with_event_cursor(worker_id)
-                states = set(expected)
-                if latest.archived_at is not None or latest.status not in states:
-                    raise ValueError(f"Worker {worker_id} cannot queue from {latest.status}")
+                # Also recheck the original source after acquiring the
+                # execution reservation; a missing source never authorizes
+                # starting a new history under the existing identity.
+                self._require_active_worker_history(latest)
                 if message is not None and message.strip():
                     self._queue_message(latest, message, source="worker_resume")
                 queued = self.store.transition(
@@ -880,10 +917,11 @@ class WorkerManager:
         source: str = "worker_control",
         resume_if_idle: bool = True,
     ) -> WorkerRecord:
-        with self._control_transition_lock:
+        with self._control_transition_lock, self._lifecycle_mutation(worker_id):
             current = self.store.get(worker_id)
             if current.archived_at is not None:
                 raise ValueError(f"Worker {worker_id} is archived")
+            self._require_active_worker_history(current)
             if current.status == "cancellation_requested":
                 raise ValueError(f"Worker {worker_id} is being canceled")
             if current.status in WORKER_RESUMABLE_STATES:
@@ -930,75 +968,96 @@ class WorkerManager:
         return latest
 
     def cancel(self, worker_id: str, *, reason: str = "user requested cancellation") -> WorkerRecord:
-        current = self.store.get(worker_id)
-        if current.status == "canceled":
-            return current
-        if current.status in {"completed", "failed"} or current.archived_at is not None:
-            raise ValueError(f"Worker {worker_id} cannot be canceled from {current.status}")
-        requested = self.store.transition(
-            worker_id,
-            "cancellation_requested",
-            expected={"created", "queued", "working", "input_required"},
-            result=current.result,
-            event_type="worker_cancellation_requested",
-            event_payload={"reason": reason},
-        )
-        canceled_tool = self.runtime.delegated_tools.cancel_pending(
-            current.session_id, reason=reason
-        )
-        if canceled_tool is not None:
-            self.store.append_event(
+        with self._lifecycle_mutation(worker_id):
+            current = self.store.get(worker_id)
+            if current.status == "canceled":
+                return current
+            if current.status in {"completed", "failed"} or current.archived_at is not None:
+                raise ValueError(f"Worker {worker_id} cannot be canceled from {current.status}")
+            self._require_active_worker_history(current)
+            requested = self.store.transition(
                 worker_id,
-                "worker_delegated_tool_canceled",
-                {
-                    "call_id": canceled_tool.call_id,
-                    "tool_name": canceled_tool.tool_name,
-                    "reason": reason,
-                },
+                "cancellation_requested",
+                expected={"created", "queued", "working", "input_required"},
+                result=current.result,
+                event_type="worker_cancellation_requested",
+                event_payload={"reason": reason},
             )
-        cancelled_wakeups = WakeupStore(
-            self.runtime.config.sessions.root
-        ).cancel_pending(session_id=current.session_id)
-        if cancelled_wakeups:
-            self.store.append_event(
-                worker_id,
-                "worker_wakeups_cancelled",
-                {
-                    "wakeup_ids": [item.wakeup_id for item in cancelled_wakeups],
-                    "reason": "worker_cancellation_requested",
-                },
+            canceled_tool = self.runtime.delegated_tools.cancel_pending(
+                current.session_id, reason=reason
             )
-        active = self.runtime.history.read_active_run(current.session_id)
-        if active is None:
-            return self.store.transition(
-                worker_id,
-                "canceled",
-                expected={"cancellation_requested"},
-                event_type="worker_canceled",
-                event_payload={"reason": reason, "active_run": False},
+            if canceled_tool is not None:
+                self.store.append_event(
+                    worker_id,
+                    "worker_delegated_tool_canceled",
+                    {
+                        "call_id": canceled_tool.call_id,
+                        "tool_name": canceled_tool.tool_name,
+                        "reason": reason,
+                    },
+                )
+            cancelled_wakeups = WakeupStore(
+                self.runtime.config.sessions.root
+            ).cancel_pending(session_id=current.session_id)
+            if cancelled_wakeups:
+                self.store.append_event(
+                    worker_id,
+                    "worker_wakeups_cancelled",
+                    {
+                        "wakeup_ids": [item.wakeup_id for item in cancelled_wakeups],
+                        "reason": "worker_cancellation_requested",
+                    },
+                )
+            active = self.runtime.history.read_active_run(current.session_id)
+            if active is None:
+                return self.store.transition(
+                    worker_id,
+                    "canceled",
+                    expected={"cancellation_requested"},
+                    event_type="worker_canceled",
+                    event_payload={"reason": reason, "active_run": False},
+                )
+            run_id = str(active.get("run_id", ""))
+            self.runtime.preemption.request_run_cancellation(
+                current.session_id, run_id, reason=reason
             )
-        run_id = str(active.get("run_id", ""))
-        self.runtime.preemption.request_run_cancellation(
-            current.session_id, run_id, reason=reason
-        )
-        return requested
+            return requested
 
     def archive(self, worker_id: str) -> WorkerRecord:
-        current = self.store.get(worker_id)
-        if current.status in WORKER_ACTIVE_STATES:
-            raise ValueError(f"Worker {worker_id} cannot be archived while {current.status}")
-        if current.archived_at is not None:
-            return current
-        pending_tool = self.runtime.delegated_tools.pending_call(
-            current.session_id
-        )
-        if pending_tool is not None:
-            raise ValueError(
-                f"Worker {worker_id} cannot be archived while awaiting delegated "
-                f"tool result {pending_tool.call_id}"
-            )
-        archived = self.runtime.history.archive_session(current.session_id, remove_active=True)
-        return self.store.mark_archived(worker_id, archive=archived)
+        with self._control_transition_lock, self._lifecycle_mutation(worker_id):
+            current, cursor = self.store.snapshot_with_event_cursor(worker_id)
+            if current.archived_at is not None:
+                return current
+            if current.status in WORKER_ACTIVE_STATES:
+                raise ValueError(f"Worker {worker_id} cannot be archived while {current.status}")
+            history = self.runtime.history
+            # A terminal status alone does not establish quiescence. A
+            # canceled queued future may still own the execution reservation.
+            # When recovering an already removed source, do not create a new
+            # session directory simply to verify the existing archive.
+            lock = (session_execution_lock(history, current.session_id,
+                                           blocking=False, reentrant=False)
+                    if (history.history_path(current.session_id).exists()
+                        or history.active_run_path(current.session_id).with_name("execution.lock").exists())
+                    else nullcontext(True))
+            with lock as owned:
+                if not owned:
+                    raise ValueError(f"Worker {worker_id} session is already owned")
+                current, cursor = self.store.snapshot_with_event_cursor(worker_id)
+                if current.status in WORKER_ACTIVE_STATES:
+                    raise ValueError(f"Worker {worker_id} cannot be archived while {current.status}")
+                pending_tool = self.runtime.delegated_tools.pending_call(current.session_id)
+                if pending_tool is not None:
+                    raise ValueError(
+                        f"Worker {worker_id} cannot be archived while awaiting delegated "
+                        f"tool result {pending_tool.call_id}"
+                    )
+                if history.list_pending_control_messages(current.session_id):
+                    raise ValueError(f"Worker {worker_id} has pending controls; cannot archive")
+                archived = history.archive_session(current.session_id, remove_active=True)
+                return self.store.mark_archived(
+                    worker_id, archive=archived, expected_status_cursor=cursor,
+                )
 
     def add_attachment(
         self,
@@ -1009,33 +1068,40 @@ class WorkerManager:
         media_type: str = "",
         source: str = "task_api",
     ) -> AttachmentReference:
-        current = self.store.get(worker_id)
-        if current.archived_at is not None:
-            raise ValueError(f"Worker {worker_id} is archived")
-        if current.status in WORKER_ACTIVE_STATES:
-            raise ValueError(
-                f"Worker {worker_id} is {current.status}; attach raw inputs before starting or after it becomes idle"
-            )
-        reference = self.runtime.add_attachment(
-            data,
-            original_name=original_name,
-            media_type=media_type,
-            source=source,
-            session_id=current.session_id,
-        )
-        self.store.append_event(
-            worker_id,
-            "worker_attachment_added",
-            {
-                "attachment_id": reference.attachment_id,
-                "original_name": reference.original_name,
-                "media_type": reference.media_type,
-                "size_bytes": reference.size_bytes,
-                "sha256": reference.sha256,
-                "source": reference.source,
-            },
-        )
-        return reference
+        with self._lifecycle_mutation(worker_id):
+            current = self.store.get(worker_id)
+            if current.archived_at is not None:
+                raise ValueError(f"Worker {worker_id} is archived")
+            if current.status in WORKER_ACTIVE_STATES:
+                raise ValueError(
+                    f"Worker {worker_id} is {current.status}; attach raw inputs before starting or after it becomes idle"
+                )
+            self._require_active_worker_history(current)
+            with session_execution_lock(
+                self.runtime.history, current.session_id, blocking=False, reentrant=False,
+            ) as owned:
+                if not owned:
+                    raise ValueError(f"Worker {worker_id} session is already owned")
+                reference = self.runtime.add_attachment(
+                    data,
+                    original_name=original_name,
+                    media_type=media_type,
+                    source=source,
+                    session_id=current.session_id,
+                )
+                self.store.append_event(
+                    worker_id,
+                    "worker_attachment_added",
+                    {
+                        "attachment_id": reference.attachment_id,
+                        "original_name": reference.original_name,
+                        "media_type": reference.media_type,
+                        "size_bytes": reference.size_bytes,
+                        "sha256": reference.sha256,
+                        "source": reference.source,
+                    },
+                )
+                return reference
 
     def attachments(self, worker_id: str) -> list[AttachmentReference]:
         record = self.store.get(worker_id)
