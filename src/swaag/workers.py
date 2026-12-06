@@ -176,6 +176,14 @@ class WorkerEvent:
     payload: dict[str, Any]
 
 
+class _WorkerLifecycleChanged(RuntimeError):
+    """The startup observation no longer names the current worker lifecycle."""
+
+
+class _WorkerModelReplayBlocked(ValueError):
+    """Canonical evidence explicitly forbids resuming an original request."""
+
+
 class WorkerStore:
     """Durable mechanical worker/task state, separate from semantic session history."""
 
@@ -508,6 +516,7 @@ class WorkerStore:
         increment_run_count: bool = False,
         event_type: str = "worker_status_changed",
         event_payload: dict[str, Any] | None = None,
+        expected_status_cursor: int | None = None,
     ) -> WorkerRecord:
         now = utc_now_iso()
         expected_states = set(expected or ())
@@ -519,6 +528,17 @@ class WorkerStore:
             if row is None:
                 raise FileNotFoundError(f"Unknown worker: {worker_id}")
             current = self._record(row)
+            if expected_status_cursor is not None:
+                # A cancel/resume may return to the same status and run count.
+                # Compare lifecycle events in this writer transaction; ordinary
+                # diagnostics/controls do not invalidate a startup observation.
+                changed = connection.execute(
+                    "SELECT 1 FROM worker_events WHERE worker_id=? AND sequence>? "
+                    "AND json_type(payload_json, '$.to_status') IS NOT NULL LIMIT 1",
+                    (worker_id, expected_status_cursor),
+                ).fetchone()
+                if changed is not None:
+                    raise _WorkerLifecycleChanged("Worker lifecycle changed since startup observation")
             if expected_states and current.status not in expected_states:
                 raise ValueError(
                     f"Worker {worker_id} is {current.status}; expected one of {sorted(expected_states)}"
@@ -731,7 +751,7 @@ class WorkerManager:
         history = self.runtime.history
         if (recorded_model_replay_failure(history, session_id) is not None
                 or history.has_unresolved_model_request(session_id)):
-            raise ValueError(
+            raise _WorkerModelReplayBlocked(
                 "Worker has an unverified or uncertain original model request; "
                 "no automatic retry or resume is permitted without independent "
                 "provider-effect reconciliation"
@@ -1429,15 +1449,39 @@ class WorkerManager:
         with session_execution_lock(self.runtime.history, record.session_id):
             self._run_worker_locked(worker_id)
 
-    def _run_worker_locked(self, worker_id: str) -> None:
-        queued = self.store.get(worker_id)
-        if queued.status == "cancellation_requested":
+    def _record_startup_failure(
+        self, record: WorkerRecord, cursor: int, phase: str, error: Exception,
+    ) -> None:
+        """Terminate only this observed lifecycle; never repair or replay history."""
+        replay_blocked = isinstance(error, _WorkerModelReplayBlocked)
+        # A corrupt event may contain private or untrusted content. Do not copy
+        # exception text from the history reader into a worker/API error.
+        error_type = type(error).__name__
+        detail = (str(error) if replay_blocked else
+                  f"Worker startup failed during {phase} ({error_type})")
+        try:
             self.store.transition(
-                worker_id,
-                "canceled",
-                expected={"cancellation_requested"},
-                event_type="worker_canceled",
+                record.worker_id, "failed", expected={record.status},
+                expected_status_cursor=cursor, error=detail,
+                event_type=("worker_original_model_replay_blocked" if replay_blocked
+                            else "worker_failed"),
+                event_payload={"startup_phase": phase, "error_type": error_type,
+                               "startup_model_dispatch_started": False},
             )
+        except _WorkerLifecycleChanged:
+            # A newer cancellation or resumed queue owns its own outcome.
+            return
+
+    def _run_worker_locked(self, worker_id: str) -> None:
+        queued, queued_cursor = self.store.snapshot_with_event_cursor(worker_id)
+        if queued.status == "cancellation_requested":
+            try:
+                self.store.transition(
+                    worker_id, "canceled", expected={"cancellation_requested"},
+                    expected_status_cursor=queued_cursor, event_type="worker_canceled",
+                )
+            except _WorkerLifecycleChanged:
+                pass
             return
         if queued.status != "queued":
             return
@@ -1445,23 +1489,32 @@ class WorkerManager:
             # All worker starts are checked, including queued states revived
             # by a supervisor or another process rather than `resume()`.
             self._require_resumable_model_history(queued.session_id)
-        except ValueError as exc:
-            self.store.transition(
-                worker_id, "failed", expected={"queued"},
-                error=str(exc), event_type="worker_original_model_replay_blocked",
-            )
+        except Exception as exc:
+            self._record_startup_failure(queued, queued_cursor, "history_verification", exc)
             return
-        working = self.store.transition(
-            worker_id,
-            "working",
-            expected={"queued"},
-            increment_run_count=True,
-            event_type="worker_started",
-        )
-        state = self.runtime.history.rebuild_from_history(
-            working.session_id, write_projections=False
-        )
-        self.runtime.bind_tool_runtime_capability(working.session_id, "worker_id", worker_id)
+        try:
+            self.store.transition(
+                worker_id, "working", expected={"queued"},
+                expected_status_cursor=queued_cursor, increment_run_count=True,
+                event_type="worker_started",
+            )
+        except _WorkerLifecycleChanged:
+            return
+        working, working_cursor = self.store.snapshot_with_event_cursor(worker_id)
+        # No other worker can start this session while its execution lock is
+        # held, but a cancel or requeue can supersede the newly started state.
+        if working.status != "working" or working.run_count != queued.run_count + 1:
+            return
+        phase = "history_reconstruction"
+        try:
+            state = self.runtime.history.rebuild_from_history(
+                working.session_id, write_projections=False
+            )
+            phase = "capability_binding"
+            self.runtime.bind_tool_runtime_capability(working.session_id, "worker_id", worker_id)
+        except Exception as exc:
+            self._record_startup_failure(working, working_cursor, phase, exc)
+            return
         try:
             output_spec = self._output_spec(working)
             terminal_schema = (output_spec.semantic_schema if output_spec is not None

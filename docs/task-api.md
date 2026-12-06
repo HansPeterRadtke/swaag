@@ -105,6 +105,26 @@ Worker inspection keeps semantic status separate from `mechanical_status`. The m
 
 Due wakeups enter the same exact pending-control queue. The communication service resolves the session's durable worker owner and moves an idle worker back through `queued` and `working`; it never runs the session behind the worker store. The standalone wakeup service uses the same worker-aware dispatcher and conflicts with the communication service so two process-local supervisors cannot race. Explicit worker cancellation cancels every still-scheduled or claimed wakeup after its durable lifecycle transition and records their IDs in a separate worker event.
 
+### Worker startup failure and lifecycle fence
+
+The worker must verify its canonical history before it can dispatch a model
+request. If that verification, history reconstruction, or initial runtime
+capability binding fails, its durable mechanical state becomes failed rather
+than remaining queued or working after the background job exits. The worker
+event records the startup phase and exception type, without copying private
+or malformed history text into the error. The existing original-model replay
+refusal remains a distinct event and no failed verification authorizes
+replay, tool execution, journal repair, or a new inference.
+
+The startup observation is bound to the exact worker lifecycle cursor. A
+newer cancellation/resume can return to the same status and run count; the
+state transition checks for intervening lifecycle events inside the worker
+store's writer transaction. Ordinary diagnostics and non-lifecycle events
+do not by themselves invalidate startup. A superseded startup cannot commit
+a failure or begin the later run. A worker startup failure does not certify
+the history as readable: mechanical status is available through the worker
+store, and canonical history reads still fail closed.
+
 ### Opt-in direct typed terminal result (November 30)
 
 For explicit machine callers using a split-responsibility runtime
