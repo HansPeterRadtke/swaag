@@ -125,6 +125,14 @@ a failure or begin the later run. A worker startup failure does not certify
 the history as readable: mechanical status is available through the worker
 store, and canonical history reads still fail closed.
 
+Orphan reconciliation also respects an unfinished local worker future and the
+existing cross-process session execution lock, including the startup interval
+before the active-run marker exists. It refreshes the worker state after
+acquiring that lock without waiting and fences the terminal transition against
+a newer lifecycle. An absent marker is not sufficient proof of orphanhood.
+This does not establish ownership of an unregistered remote queued request,
+nor prove an earlier provider effect did not occur.
+
 ### Opt-in direct typed terminal result (November 30)
 
 For explicit machine callers using a split-responsibility runtime

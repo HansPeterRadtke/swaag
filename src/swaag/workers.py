@@ -1291,72 +1291,95 @@ class WorkerManager:
                 raise TimeoutError(f"Timed out waiting for worker {worker_id}; status={item.status}")
             time.sleep(0.02)
 
+    def _has_pending_local_worker(self, worker_id: str) -> bool:
+        with self._futures_lock:
+            future = self._futures.get(worker_id)
+            return future is not None and not future.done()
+
     def reconcile_orphans(self) -> list[WorkerRecord]:
         reconciled: list[WorkerRecord] = []
-        for item in self.store.list(statuses=WORKER_ACTIVE_STATES, include_archived=True):
-            active = self.runtime.history.read_active_run(item.session_id)
-            if active is not None and _pid_is_alive(active.get("pid")):
+        for candidate in self.store.list(statuses=WORKER_ACTIVE_STATES, include_archived=True):
+            # A local future can be queued before entering its session lock.
+            if self._has_pending_local_worker(candidate.worker_id):
                 continue
-            if item.status == "cancellation_requested":
-                self.runtime.delegated_tools.cancel_pending(
-                    item.session_id,
-                    reason="worker cancellation recovered after supervisor restart",
-                )
-                status, event_type, error = "canceled", "worker_canceled", None
-            else:
-                pending_tool = self.runtime.delegated_tools.pending_call(
-                    item.session_id
-                )
-                if pending_tool is not None:
-                    try:
-                        self.runtime.ensure_delegated_tool_request_history(
-                            pending_tool
-                        )
-                        self._sync_history_events(item)
-                    except Exception as exc:
-                        status, event_type = "failed", "worker_orphaned"
-                        error = (
-                            "Delegated tool wait recovery failed: "
-                            f"{type(exc).__name__}: {exc}"
-                        )
-                    else:
-                        self.runtime.history.clear_active_run(item.session_id)
-                        reconciled.append(
-                            self.store.transition(
-                                item.worker_id,
-                                "input_required",
-                                expected={item.status},
-                                result=item.result,
-                                event_type="worker_delegated_tool_input_required",
-                                event_payload={
-                                    "call_id": pending_tool.call_id,
-                                    "tool_name": pending_tool.tool_name,
-                                    "arguments": pending_tool.arguments,
-                                    "arguments_sha256": pending_tool.arguments_sha256,
-                                    "catalog_revision": pending_tool.catalog_revision,
-                                    "recovered_orphan": True,
-                                },
-                            )
-                        )
-                        continue
-                else:
+            # A live worker owns this lock even while rebuilding history,
+            # before its active-run marker exists. Absence of that marker
+            # alone cannot authorize orphan recovery.
+            with session_execution_lock(
+                self.runtime.history, candidate.session_id, blocking=False,
+            ) as owned:
+                if not owned or self._has_pending_local_worker(candidate.worker_id):
+                    continue
+                item, cursor = self.store.snapshot_with_event_cursor(candidate.worker_id)
+                if (item.session_id != candidate.session_id
+                        or item.status not in WORKER_ACTIVE_STATES):
+                    continue
+                try:
+                    recovered = self._reconcile_orphan_owned(item, cursor)
+                except _WorkerLifecycleChanged:
+                    continue
+                if recovered is not None:
+                    reconciled.append(recovered)
+        return reconciled
+
+    def _reconcile_orphan_owned(self, item: WorkerRecord, cursor: int) -> WorkerRecord | None:
+        """Reconcile only while holding the existing session execution fence."""
+        active = self.runtime.history.read_active_run(item.session_id)
+        if active is not None and _pid_is_alive(active.get("pid")):
+            return None
+        if item.status == "cancellation_requested":
+            self.runtime.delegated_tools.cancel_pending(
+                item.session_id,
+                reason="worker cancellation recovered after supervisor restart",
+            )
+            status, event_type, error = "canceled", "worker_canceled", None
+        else:
+            pending_tool = self.runtime.delegated_tools.pending_call(
+                item.session_id
+            )
+            if pending_tool is not None:
+                try:
+                    self.runtime.ensure_delegated_tool_request_history(
+                        pending_tool
+                    )
+                    self._sync_history_events(item)
+                except Exception as exc:
                     status, event_type = "failed", "worker_orphaned"
                     error = (
-                        "Worker process ended before its durable run reached a "
-                        "terminal state"
+                        "Delegated tool wait recovery failed: "
+                        f"{type(exc).__name__}: {exc}"
                     )
-            self.runtime.history.clear_active_run(item.session_id)
-            reconciled.append(
-                self.store.transition(
-                    item.worker_id,
-                    status,
-                    expected={item.status},
-                    error=error,
-                    event_type=event_type,
-                    event_payload={"recovered_orphan": True},
+                else:
+                    self.runtime.history.clear_active_run(item.session_id)
+                    return self.store.transition(
+                        item.worker_id,
+                        "input_required",
+                        expected={item.status},
+                        expected_status_cursor=cursor,
+                        result=item.result,
+                        event_type="worker_delegated_tool_input_required",
+                        event_payload={
+                            "call_id": pending_tool.call_id,
+                            "tool_name": pending_tool.tool_name,
+                            "arguments": pending_tool.arguments,
+                            "arguments_sha256": pending_tool.arguments_sha256,
+                            "catalog_revision": pending_tool.catalog_revision,
+                            "recovered_orphan": True,
+                        },
+                    )
+            else:
+                status, event_type = "failed", "worker_orphaned"
+                error = (
+                    "Worker process ended before its durable run reached a "
+                    "terminal state"
                 )
-            )
-        return reconciled
+        self.runtime.history.clear_active_run(item.session_id)
+        return self.store.transition(
+            item.worker_id, status, expected={item.status},
+            expected_status_cursor=cursor, error=error,
+            event_type=event_type,
+            event_payload={"recovered_orphan": True},
+        )
 
     def shutdown(self, *, wait: bool = True) -> None:
         with self._futures_lock:
