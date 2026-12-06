@@ -125,13 +125,27 @@ a failure or begin the later run. A worker startup failure does not certify
 the history as readable: mechanical status is available through the worker
 store, and canonical history reads still fail closed.
 
-Orphan reconciliation also respects an unfinished local worker future and the
-existing cross-process session execution lock, including the startup interval
-before the active-run marker exists. It refreshes the worker state after
-acquiring that lock without waiting and fences the terminal transition against
-a newer lifecycle. An absent marker is not sufficient proof of orphanhood.
-This does not establish ownership of an unregistered remote queued request,
-nor prove an earlier provider effect did not occur.
+Start, resume and durable-control dispatch reserve the existing cross-process
+session execution lock before publishing a queued state. The same open lock
+is adopted by the worker thread and retained across local executor waiting,
+execution and deferred replacement submissions. An independent manager cannot
+classify an owned queued worker as an orphan, even before an active-run marker
+exists. Every admission has its own durable submission identity; an older
+future cannot execute a replacement admission using its earlier caller context.
+Only the exact current future's completion callback dispatches deferred work.
+If the executor rejects or cancels an unstarted submission, the exact still-
+queued lifecycle becomes failed with a sanitized startup diagnostic and no
+model dispatch. A canceled or completed older future cannot fail a newer
+admission. Locks are released when the owning work and deferred submission end.
+
+A competing manager attempting to start or resume an already-owned session
+receives an explicit conflict rather than silently adding work to that manager.
+After ownership is released, ordinary permitted resume can proceed, subject to
+the original model-replay and delegated-tool guards. Orphan reconciliation
+acquires the lock without waiting, refreshes the durable state and fences the
+terminal transition against a newer lifecycle. An absent marker is not proof
+of orphanhood. These ownership checks neither establish an unregistered remote
+queue's ownership nor prove an earlier provider effect did not occur.
 
 ### Opt-in direct typed terminal result (November 30)
 

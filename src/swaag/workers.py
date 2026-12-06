@@ -16,7 +16,11 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from swaag.progress import worker_progress
-from swaag.session_lock import session_execution_lock
+from swaag.session_lock import (
+    SessionExecutionReservation,
+    session_execution_lock,
+    try_reserve_session_execution,
+)
 from swaag.capacity import positive_capacity, require_capacity
 from swaag.delegated_tools import DelegatedToolInputRequired
 from swaag.preemption import ModelCallStateChanged, RunCancellationRequested
@@ -312,8 +316,10 @@ class WorkerStore:
             ).fetchone()
         return None if row is None else self._record(row)
 
-    def snapshot_with_event_cursor(self, worker_id: str) -> tuple[WorkerRecord, int]:
-        """Read task state and its event cursor from one SQLite snapshot."""
+    def snapshot_with_event_cursor(
+        self, worker_id: str, *, submission_id: str | None = None,
+    ) -> tuple[WorkerRecord, int]:
+        """Read state/cursor atomically; optionally require the exact queue admission."""
         with self._connect() as connection:
             connection.execute("BEGIN")
             row = connection.execute(
@@ -325,7 +331,17 @@ class WorkerStore:
                 "SELECT COALESCE(MAX(sequence), 0) FROM worker_events WHERE worker_id=?",
                 (worker_id,),
             ).fetchone()
-        return self._record(row), int(cursor[0])
+            if submission_id is not None:
+                latest = connection.execute(
+                    "SELECT json_extract(payload_json, '$.submission_id') "
+                    "FROM worker_events WHERE worker_id=? "
+                    "AND json_type(payload_json, '$.to_status') IS NOT NULL "
+                    "ORDER BY sequence DESC LIMIT 1",
+                    (worker_id,),
+                ).fetchone()
+                if latest is None or latest[0] != submission_id:
+                    raise _WorkerLifecycleChanged("Worker queue admission was superseded")
+            return self._record(row), int(cursor[0])
 
     def list(
         self,
@@ -653,6 +669,18 @@ class WorkerStore:
         return event
 
 
+@dataclass(frozen=True)
+class _WorkerSubmission:
+    worker_id: str
+    reservation: SessionExecutionReservation
+    submission_id: str
+
+
+_worker_submission: contextvars.ContextVar[_WorkerSubmission | None] = (
+    contextvars.ContextVar("swaag_worker_submission", default=None)
+)
+
+
 class WorkerManager:
     """Runs simple sequential agents as independently addressable durable workers."""
 
@@ -673,6 +701,7 @@ class WorkerManager:
         self._futures_lock = threading.RLock()
         self._deferred_submissions: set[str] = set()
         self._deferred_contexts: dict[str, contextvars.Context] = {}
+        self._execution_reservations: dict[str, SessionExecutionReservation] = {}
         self._shutting_down = False
         self._control_transition_lock = threading.RLock()
 
@@ -730,14 +759,79 @@ class WorkerManager:
         current = self.store.get(worker_id)
         if current.archived_at is not None:
             raise ValueError(f"Worker {worker_id} is archived")
-        queued = self.store.transition(
-            worker_id,
-            "queued",
-            expected={"created"},
-            event_type="worker_queued",
+        return self._queue_and_submit(
+            current, expected={"created"}, event_type="worker_queued",
         )
-        self._submit(worker_id)
-        return queued
+
+    def _queue_and_submit(
+        self, current: WorkerRecord, *, expected: Iterable[str],
+        event_type: str, event_payload: dict[str, Any] | None = None,
+        message: str | None = None,
+    ) -> WorkerRecord:
+        """Reserve the session before publishing a queue admission."""
+        worker_id = current.worker_id
+        with self._futures_lock:
+            if self._shutting_down:
+                raise RuntimeError("Worker manager is shutting down")
+            reservation = self._execution_reservations.get(worker_id)
+            if reservation is None:
+                reservation = try_reserve_session_execution(
+                    self.runtime.history, current.session_id,
+                )
+                if reservation is None:
+                    raise ValueError(f"Worker {worker_id} session is already owned")
+                self._execution_reservations[worker_id] = reservation
+            submission = _WorkerSubmission(
+                worker_id, reservation, new_id("worker_submission"),
+            )
+            try:
+                latest, cursor = self.store.snapshot_with_event_cursor(worker_id)
+                states = set(expected)
+                if latest.archived_at is not None or latest.status not in states:
+                    raise ValueError(f"Worker {worker_id} cannot queue from {latest.status}")
+                if message is not None and message.strip():
+                    self._queue_message(latest, message, source="worker_resume")
+                queued = self.store.transition(
+                    worker_id, "queued", expected=states,
+                    expected_status_cursor=cursor, event_type=event_type,
+                    event_payload={**(event_payload or {}),
+                                   "submission_id": submission.submission_id},
+                )
+                token = _worker_submission.set(submission)
+                try:
+                    self._submit(worker_id)
+                except Exception as exc:
+                    self._fail_unstarted_submission(submission, exc)
+                    raise
+                finally:
+                    _worker_submission.reset(token)
+                return queued
+            finally:
+                self._release_idle_reservation(worker_id)
+
+    def _fail_unstarted_submission(
+        self, submission: _WorkerSubmission | None, error: Exception,
+    ) -> None:
+        if submission is None:
+            return
+        try:
+            record, cursor = self.store.snapshot_with_event_cursor(
+                submission.worker_id, submission_id=submission.submission_id,
+            )
+        except _WorkerLifecycleChanged:
+            return
+        if record.status == "queued":
+            self._record_startup_failure(record, cursor, "executor_submission", error)
+
+    def _release_idle_reservation(self, worker_id: str) -> None:
+        """Called under _futures_lock; retain the lock across deferred futures."""
+        future = self._futures.get(worker_id)
+        if ((future is not None and not future.done())
+                or worker_id in self._deferred_submissions):
+            return
+        reservation = self._execution_reservations.pop(worker_id, None)
+        if reservation is not None:
+            reservation.close()
 
     def _require_resumable_model_history(self, session_id: str) -> None:
         """Never re-enter a worker after an unresolved original inference POST.
@@ -773,16 +867,10 @@ class WorkerManager:
                     f"Worker {worker_id} awaits delegated tool result "
                     f"{pending_tool.call_id}"
                 )
-            if message is not None and message.strip():
-                self._queue_message(current, message, source="worker_resume")
-            queued = self.store.transition(
-                worker_id,
-                "queued",
-                expected=WORKER_RESUMABLE_STATES,
-                event_type="worker_resumed",
+            return self._queue_and_submit(
+                current, expected=WORKER_RESUMABLE_STATES,
+                event_type="worker_resumed", message=message,
             )
-        self._submit(worker_id)
-        return queued
 
     def message(
         self,
@@ -1123,9 +1211,8 @@ class WorkerManager:
                 )
                 return current
             if current.status == "created":
-                queued = self.store.transition(
-                    current.worker_id,
-                    "queued",
+                return self._queue_and_submit(
+                    current,
                     expected={"created"},
                     event_type="worker_control_started",
                     event_payload={
@@ -1136,9 +1223,8 @@ class WorkerManager:
                 )
             elif current.status in WORKER_RESUMABLE_STATES:
                 self._require_resumable_model_history(current.session_id)
-                queued = self.store.transition(
-                    current.worker_id,
-                    "queued",
+                return self._queue_and_submit(
+                    current,
                     expected=WORKER_RESUMABLE_STATES,
                     event_type="worker_control_resumed",
                     event_payload={
@@ -1149,8 +1235,6 @@ class WorkerManager:
                 )
             else:
                 return current
-        self._submit(current.worker_id)
-        return queued
 
     def events(self, worker_id: str, *, after_sequence: int = 0) -> list[WorkerEvent]:
         record = self.store.get(worker_id)
@@ -1307,6 +1391,7 @@ class WorkerManager:
             # alone cannot authorize orphan recovery.
             with session_execution_lock(
                 self.runtime.history, candidate.session_id, blocking=False,
+                reentrant=False,
             ) as owned:
                 if not owned or self._has_pending_local_worker(candidate.worker_id):
                     continue
@@ -1394,42 +1479,73 @@ class WorkerManager:
             previous = self._futures.get(worker_id)
             if previous is not None and not previous.done():
                 self._deferred_contexts[worker_id] = submission_context
-                if worker_id not in self._deferred_submissions:
-                    self._deferred_submissions.add(worker_id)
-                    previous.add_done_callback(
-                        lambda _future, item=worker_id: self._submit_deferred(item)
-                    )
+                # The single completion callback of this exact future owns
+                # dispatch. A stale second callback must not consume a later
+                # future's deferred admission.
+                self._deferred_submissions.add(worker_id)
                 return
-            future = self._executor.submit(
-                submission_context.run, self._run_worker_with_context, worker_id
-            )
-            self._futures[worker_id] = future
-            future.add_done_callback(lambda completed, item=worker_id: self._forget_future(item, completed))
+            # A completed future's callback may still be waiting for our lock.
+            # A newer admission replaces the old deferred context in that case.
+            self._deferred_contexts.pop(worker_id, None)
+            self._deferred_submissions.discard(worker_id)
+            self._launch_submission(worker_id, submission_context)
 
-    def _forget_future(self, worker_id: str, future: Future[None]) -> None:
+    def _launch_submission(
+        self, worker_id: str, submission_context: contextvars.Context,
+    ) -> None:
+        submission = submission_context.get(_worker_submission)
+        future = self._executor.submit(
+            submission_context.run, self._run_worker_with_context, worker_id
+        )
+        self._futures[worker_id] = future
+        future.add_done_callback(
+            lambda completed: self._forget_future(worker_id, completed, submission)
+        )
+
+    def _forget_future(
+        self, worker_id: str, future: Future[None],
+        submission: _WorkerSubmission | None = None,
+    ) -> None:
         with self._futures_lock:
             if self._futures.get(worker_id) is future:
                 self._futures.pop(worker_id, None)
+                try:
+                    if future.cancelled():
+                        self._fail_unstarted_submission(
+                            submission, RuntimeError("Executor canceled queued worker"),
+                        )
+                finally:
+                    try:
+                        if worker_id in self._deferred_submissions:
+                            self._submit_deferred(worker_id)
+                    finally:
+                        self._release_idle_reservation(worker_id)
 
     def _submit_deferred(self, worker_id: str) -> None:
         with self._futures_lock:
-            self._deferred_submissions.discard(worker_id)
-            submission_context = self._deferred_contexts.pop(
-                worker_id, contextvars.copy_context()
-            )
-            if self._shutting_down:
-                return
             existing = self._futures.get(worker_id)
             if existing is not None and not existing.done():
-                return  # Another submit already replaced the completed future.
-            current = self.store.get(worker_id)
-            if current.status != "queued":
                 return
-            future = self._executor.submit(
-                submission_context.run, self._run_worker_with_context, worker_id
-            )
-            self._futures[worker_id] = future
-            future.add_done_callback(lambda completed, item=worker_id: self._forget_future(item, completed))
+            self._deferred_submissions.discard(worker_id)
+            submission_context = self._deferred_contexts.pop(worker_id, None)
+            try:
+                if submission_context is None:
+                    return
+                submission = submission_context.get(_worker_submission)
+                current = self.store.get(worker_id)
+                if current.status != "queued":
+                    return
+                if self._shutting_down:
+                    self._fail_unstarted_submission(
+                        submission, RuntimeError("Worker manager is shutting down"),
+                    )
+                    return
+                try:
+                    self._launch_submission(worker_id, submission_context)
+                except Exception as exc:
+                    self._fail_unstarted_submission(submission, exc)
+            finally:
+                self._release_idle_reservation(worker_id)
 
     def _run_worker_with_context(self, worker_id: str) -> None:
         with worker_telemetry_context(worker_id):
@@ -1468,6 +1584,16 @@ class WorkerManager:
             )
 
     def _run_worker(self, worker_id: str) -> None:
+        submission = _worker_submission.get()
+        if submission is not None and submission.worker_id == worker_id:
+            # Wait until submission is registered or failed. The reservation
+            # stays open until this future exits, even across deferred runs.
+            with self._futures_lock:
+                if self._execution_reservations.get(worker_id) is not submission.reservation:
+                    return
+            with submission.reservation.activate():
+                self._run_worker_locked(worker_id, submission_id=submission.submission_id)
+            return
         record = self.store.get(worker_id)
         with session_execution_lock(self.runtime.history, record.session_id):
             self._run_worker_locked(worker_id)
@@ -1495,8 +1621,16 @@ class WorkerManager:
             # A newer cancellation or resumed queue owns its own outcome.
             return
 
-    def _run_worker_locked(self, worker_id: str) -> None:
-        queued, queued_cursor = self.store.snapshot_with_event_cursor(worker_id)
+    def _run_worker_locked(
+        self, worker_id: str, *, submission_id: str | None = None,
+    ) -> None:
+        try:
+            queued, queued_cursor = self.store.snapshot_with_event_cursor(
+                worker_id, submission_id=submission_id,
+            )
+        except _WorkerLifecycleChanged:
+            # An earlier future must never start a replacement admission.
+            return
         if queued.status == "cancellation_requested":
             try:
                 self.store.transition(
