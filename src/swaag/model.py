@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 import ipaddress
 import json
 import math
@@ -127,6 +127,96 @@ def validate_booked_completion_usage(completion: CompletionResult, report: Budge
         reject("usage_completion_budget_exceeded")
 
 
+@dataclass(frozen=True, slots=True)
+class BookedGenerationTransportObservation:
+    """Local milestones, not provider receipt, execution, or retry authority.
+
+    Times use the stream's monotonic clock, beginning at its construction.
+    Missing observations remain None. No credentials, headers, body content,
+    arbitrary exception strings, or hidden helper subprocess output are kept.
+    """
+
+    elapsed_seconds: float
+    helper_started_seconds: float | None = None
+    connection_factory_seconds: float | None = None
+    request_started_seconds: float | None = None
+    connect_started_seconds: float | None = None
+    connect_returned_seconds: float | None = None
+    request_returned_seconds: float | None = None
+    response_wait_started_seconds: float | None = None
+    headers_seconds: float | None = None
+    helper_response_seconds: float | None = None
+    http_status: int | None = None
+    failure_kind: str | None = None
+    control_failure_kind: str | None = None
+
+    def __post_init__(self):
+        if (type(self.elapsed_seconds) not in (int, float)
+                or not math.isfinite(self.elapsed_seconds)
+                or self.elapsed_seconds < 0):
+            raise ValueError("Invalid booked transport elapsed time")
+        phases = (
+            self.helper_started_seconds, self.connection_factory_seconds,
+            self.request_started_seconds, self.connect_started_seconds,
+            self.connect_returned_seconds, self.request_returned_seconds,
+            self.response_wait_started_seconds, self.headers_seconds,
+            self.helper_response_seconds,
+        )
+        observed = [value for value in phases if value is not None]
+        if (any(type(value) not in (int, float) or not math.isfinite(value)
+                or not 0 <= value <= self.elapsed_seconds for value in observed)
+                or observed != sorted(observed)):
+            raise ValueError("Invalid booked transport phase order or time")
+        if observed and self.helper_started_seconds is None:
+            raise ValueError("Booked transport observation lacks helper start")
+        if any(value is not None for value in phases[1:8]) and (
+                self.connection_factory_seconds is None):
+            raise ValueError("Booked transport connection phase lacks factory evidence")
+        for later, earlier in (
+            (self.connect_returned_seconds, self.connect_started_seconds),
+            (self.request_returned_seconds, self.request_started_seconds),
+            (self.response_wait_started_seconds, self.request_returned_seconds),
+            (self.headers_seconds, self.response_wait_started_seconds),
+        ):
+            if later is not None and earlier is None:
+                raise ValueError("Booked transport observation lacks preceding phase")
+        if self.http_status is not None and (
+                type(self.http_status) is not int or not 100 <= self.http_status <= 599
+                or (self.headers_seconds is None and self.helper_response_seconds is None)):
+            raise ValueError("Invalid booked transport HTTP status")
+        if self.failure_kind is not None and (
+                type(self.failure_kind) is not str or self.failure_kind not in {
+                    "active_booking_required", "service_credential_unverified",
+                    "local_control_no_new_privileges", "control_unverified",
+                    "unsupported_service_request", "booking_binding_unverified",
+                    "active_booking_unverified", "booking_scope_unverified",
+                    "booking_result_unverified", "control_packet_too_large",
+                    "service_http_refused", "service_response_unverified",
+                    "transport_name_resolution", "transport_timeout",
+                    "transport_connection_refused", "transport_unreachable",
+                    "transport_connection_interrupted", "transport_protocol_unverified",
+                    "other_unverified",
+                }):
+            raise ValueError("Invalid booked transport failure kind")
+        if (self.control_failure_kind is not None) != (self.failure_kind == "control_unverified"):
+            raise ValueError("Unexpected booked transport control failure kind")
+        if self.control_failure_kind is not None:
+            MetadataControlObservation(self.control_failure_kind, self.elapsed_seconds)
+
+
+def booked_transport_failure_fields(error: BaseException) -> dict[str, Any]:
+    """Only our typed local observations may enter the failure journal."""
+    result = {}
+    for attribute, key in (
+        ("transport_observation", "booked_transport_observation"),
+        ("transport_at_deadline", "booked_transport_at_deadline"),
+    ):
+        observation = getattr(error, attribute, None)
+        if type(observation) is BookedGenerationTransportObservation:
+            result[key] = asdict(observation)
+    return result
+
+
 class ModelInferenceEffectUncertainError(ModelClientError):
     """Typed no-replay error for a failed inference effect with unknown status.
 
@@ -137,6 +227,11 @@ class ModelInferenceEffectUncertainError(ModelClientError):
     """
     network_request_sent = "unknown"
 
+    def __init__(self, message: str, *,
+                 transport_observation: BookedGenerationTransportObservation | None = None):
+        super().__init__(message)
+        self.transport_observation = transport_observation
+
 
 class ModelStreamProtocolError(ModelClientError):
     """Provider response began but failed to produce a valid committed stream.
@@ -146,6 +241,11 @@ class ModelStreamProtocolError(ModelClientError):
     known post-send effect boundary, never an automatic semantic retry.
     """
     network_request_sent = True
+
+    def __init__(self, message: str, *,
+                 transport_observation: BookedGenerationTransportObservation | None = None):
+        super().__init__(message)
+        self.transport_observation = transport_observation
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,9 +273,13 @@ class ModelGenerationWallTimeout(requests.ReadTimeout):
     automatic replay or proves service unavailability.
     """
 
-    def __init__(self, message: str, *, observation: GenerationDeadlineObservation | None = None):
+    def __init__(self, message: str, *, observation: GenerationDeadlineObservation | None = None,
+                 transport_observation: BookedGenerationTransportObservation | None = None,
+                 transport_at_deadline: BookedGenerationTransportObservation | None = None):
         super().__init__(message)
         self.observation = observation
+        self.transport_observation = transport_observation
+        self.transport_at_deadline = transport_at_deadline
         # Older callers explicitly use this exception for a known sent
         # request. Actual transport failures provide their local observation.
         self.network_request_sent = (
@@ -1872,6 +1976,7 @@ class LlamaCppClient:
         watcher: threading.Thread | None = None
         last_model_activity = [started]
         deadline_observed_seconds: float | None = None
+        transport_at_deadline: BookedGenerationTransportObservation | None = None
         response_headers_observed = False
         content_parts: list[str] = []
         # Collect provider native tool identity only as source evidence.
@@ -1891,6 +1996,9 @@ class LlamaCppClient:
         native_stream_done_received = False
         chat_usage: dict[str, Any] | None = None
 
+        def booked_observation() -> BookedGenerationTransportObservation | None:
+            return response.observation() if self.booked_transport is not None else None
+
         def deadline_error() -> ModelGenerationWallTimeout:
             # Called only after the watcher observed its configured deadline.
             assert deadline_observed_seconds is not None
@@ -1909,18 +2017,23 @@ class LlamaCppClient:
                     backend_completion_tokens_observed=backend_completion_tokens,
                     stream_terminator_observed=native_stream_done_received,
                 ),
+                transport_observation=booked_observation(),
+                transport_at_deadline=transport_at_deadline,
             )
 
         # The watcher is mandatory even for unsupported backends: native
         # progress can continue indefinitely without ever closing JSON output.
         if hard_generation_seconds > 0:
             def watch_for_cancel() -> None:
-                nonlocal deadline_observed_seconds
+                nonlocal deadline_observed_seconds, transport_at_deadline
                 last_observation = 0.0
                 while not stop_watcher.wait(max(0.005, float(cancel_poll_seconds))):
                     elapsed = time.monotonic() - started
                     if elapsed >= hard_generation_seconds:
                         deadline_observed_seconds = round(elapsed, 3)
+                        # Capture the actual local phase before interrupting the
+                        # transport. Final cleanup may observe a later phase.
+                        transport_at_deadline = booked_observation()
                         hard_deadline_observed.set()
                         shutdown = getattr(getattr(response, "raw", None), "shutdown", None)
                         if callable(shutdown):
@@ -2051,7 +2164,13 @@ class LlamaCppClient:
         # characters and providers without a charset retain their exact text.
         response.encoding = "utf-8"
         try:
+            # Opening the helper/connection can return after the watcher
+            # has reached its deadline. Do not start reading that body.
+            if hard_deadline_observed.is_set():
+                raise deadline_error()
             for raw_line in response.iter_lines(decode_unicode=True):
+                if hard_deadline_observed.is_set():
+                    raise deadline_error()
                 if cancel_observed.is_set():
                     raise ModelCallPreempted("model call preempted for communication")
                 if not raw_line:
@@ -2073,11 +2192,14 @@ class LlamaCppClient:
                 try:
                     item = json.loads(line)
                 except json.JSONDecodeError as exc:
-                    raise ModelStreamProtocolError(f"Unexpected streamed completion line: {raw_line!r}") from exc
+                    raise ModelStreamProtocolError(f"Unexpected streamed completion line: {raw_line!r}",
+                                                   transport_observation=booked_observation()) from exc
                 if not isinstance(item, dict):
-                    raise ModelStreamProtocolError(f"Unexpected streamed completion item: {item!r}")
+                    raise ModelStreamProtocolError(f"Unexpected streamed completion item: {item!r}",
+                                                   transport_observation=booked_observation())
                 if item.get("error"):
-                    raise ModelStreamProtocolError(f"Streamed completion failed: {item['error']!r}")
+                    raise ModelStreamProtocolError(f"Streamed completion failed: {item['error']!r}",
+                                                   transport_observation=booked_observation())
                 last_body = item
                 try:
                     native_tool_calls.add(item)
@@ -2228,10 +2350,12 @@ class LlamaCppClient:
             raise failure
         if require_sse_done and not native_stream_done_received:
             raise ModelStreamProtocolError(
-                "Native final-answer response stream ended without a verified [DONE] marker"
+                "Native final-answer response stream ended without a verified [DONE] marker",
+                transport_observation=booked_observation(),
             )
         if not content_parts and "content" not in last_body and not _chat_content(last_body):
-            raise ModelStreamProtocolError(f"Streamed completion response missing content: {last_body!r}")
+            raise ModelStreamProtocolError(f"Streamed completion response missing content: {last_body!r}",
+                                           transport_observation=booked_observation())
         elapsed_seconds = round(time.monotonic() - started, 3)
         body = dict(last_body)
         body["content"] = "".join(content_parts) or _chat_content(last_body)
@@ -2240,6 +2364,7 @@ class LlamaCppClient:
             # Nonsecret identity only. Native gateway accounting is checked
             # independently; this is the application's actual request scope.
             body["core_q4_booking"] = self.booked_transport.evidence()
+            body["core_q4_transport_observation"] = asdict(booked_observation())
         body["token_timeout_seconds"] = token_timeout_seconds
         body["timeout_policy"] = (
             "observed_local_activity_with_fail_safe_backstop"

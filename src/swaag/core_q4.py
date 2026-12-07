@@ -200,18 +200,72 @@ class _Stream:
         self._socket = None
         self._canceled = threading.Event()
         self._closed = False
+        self._started = time.monotonic()
+        self._observation_lock = threading.Lock()
+        self._phase_times = {}
+        self._http_status = None
+        self._failure_kind = None
+        self._control_failure_kind = None
+
+    def _phase(self, name, status=None):
+        # Never inspect request arguments or response headers. Hold the lock
+        # only for this short local observation, not during network I/O.
+        with self._observation_lock:
+            self._phase_times.setdefault(name, round(time.monotonic() - self._started, 6))
+            if type(status) is int and 100 <= status <= 599:
+                self._http_status = status
+
+    def observation(self):
+        from swaag.model import BookedGenerationTransportObservation
+        with self._observation_lock:
+            return BookedGenerationTransportObservation(
+                elapsed_seconds=round(time.monotonic() - self._started, 6),
+                http_status=self._http_status, failure_kind=self._failure_kind,
+                control_failure_kind=self._control_failure_kind, **self._phase_times,
+            )
+
+    def _observe_failure(self, error):
+        # Reuse the helper's existing bounded reason-code classification;
+        # never keep the exception text, cause data, command, or response.
+        diagnostic = _metadata_failure(
+            error, "POST", self.path,
+            elapsed_seconds=round(time.monotonic() - self._started, 6),
+        )
+        with self._observation_lock:
+            self._failure_kind = ("other_unverified" if diagnostic.reason_code == "metadata_unverified"
+                                  else diagnostic.reason_code)
+            self._control_failure_kind = (
+                diagnostic.control_observation.failure_kind
+                if diagnostic.control_observation is not None else None
+            )
 
     def connection(self, host, port, timeout):
         stream = self
 
         class Connection(http.client.HTTPConnection):
+            def request(self, *args, **kwargs):
+                stream._phase("request_started_seconds")
+                result = super().request(*args, **kwargs)
+                stream._phase("request_returned_seconds")
+                return result
+
             def connect(self):
+                stream._phase("connect_started_seconds")
                 super().connect()
                 stream._socket = self.sock
+                stream._phase("connect_returned_seconds")
                 if stream._canceled.is_set():
                     stream.shutdown()
                     self.close()
                     raise OSError("Canceled booked connection before dispatch")
+
+            def getresponse(self):
+                stream._phase("response_wait_started_seconds")
+                response = super().getresponse()
+                stream._phase("headers_seconds", response.status)
+                return response
+
+        stream._phase("connection_factory_seconds")
         return Connection(host, port, timeout=timeout)
 
     def open(self):
@@ -221,11 +275,14 @@ class _Stream:
             raise ModelCallPreempted("Canceled before booked generation")
         self.owner._start(self)
         try:
+            self._phase("helper_started_seconds")
             self._manager = self.owner.booking.response(
                 self.path, self.body, method="POST", timeout=self.timeout)
             self.response = self._manager.__enter__()
             self.status_code = self.response.status
+            self._phase("helper_response_seconds", self.status_code)
         except BaseException as exc:
+            self._observe_failure(exc)
             self._manager = None
             self.owner._finish(self)
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
@@ -234,7 +291,10 @@ class _Stream:
                 raise ModelCallPreempted("Booked generation interrupted") from None
             # The helper can refuse before sending or lose a sent response.
             # Do not infer no-send status or repeat a generation.
-            raise ModelInferenceEffectUncertainError("Booked generation refused or unverified; not replayed") from None
+            raise ModelInferenceEffectUncertainError(
+                "Booked generation refused or unverified; not replayed",
+                transport_observation=self.observation(),
+            ) from None
 
     def raise_for_status(self):
         if not 200 <= self.status_code < 300:
@@ -246,12 +306,21 @@ class _Stream:
 
     def iter_lines(self, *, decode_unicode=False):
         while True:
-            line = self.response.readline(MAX_METADATA_BYTES + 1)
+            try:
+                line = self.response.readline(MAX_METADATA_BYTES + 1)
+            except Exception as exc:
+                from swaag.model import ModelInferenceEffectUncertainError
+                self._observe_failure(exc)
+                raise ModelInferenceEffectUncertainError(
+                    "Booked generation stream read failed; not replayed",
+                    transport_observation=self.observation(),
+                ) from None
             if not line:
                 return
             if len(line) > MAX_METADATA_BYTES:
                 from swaag.model import ModelStreamProtocolError
-                raise ModelStreamProtocolError("Booked stream line exceeds bound")
+                raise ModelStreamProtocolError("Booked stream line exceeds bound",
+                                               transport_observation=self.observation())
             yield line.decode("utf-8") if decode_unicode else line
 
     def shutdown(self):

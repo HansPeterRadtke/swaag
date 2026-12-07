@@ -260,6 +260,32 @@ backend token counts, and stream terminator state. Content fragments are not
 tokens. Missing headers leave HTTP dispatch unknown; observed headers establish
 a response, not completion. Neither case permits automatic replay, partial
 action execution, or an inference about shared backend slot release.
+
+The enrolled generation wrapper records bounded local connection milestones
+using its own monotonic clock from stream construction: entry into the helper,
+connection factory invocation, request start, connect start and return,
+request-method return, response wait start, received HTTP headers/status,
+and the helper's admitted response return. Missing observations remain null.
+With the qualified installed helper, credential lookup precedes factory
+invocation. A missing factory observation does not identify a hidden RPC
+result; local request-method return does not prove provider receipt. A
+non-2xx header can be recorded even when the helper refuses to yield a
+response. Only fixed failure categories and, for an explicitly unverified
+control RPC, the already allowed explicit cause type are retained; no bearer,
+HTTP headers, response body, command, or arbitrary exception text enters these
+diagnostics.
+
+Successful booked results contain `core_q4_transport_observation`.
+Transport/protocol failures retain the typed local evidence in
+`booked_transport_observation`; a wall-deadline failure also retains
+`booked_transport_at_deadline`, captured before local shutdown, separately
+from observations at failure. Headers arriving after the recorded deadline
+do not authorize reading the response body or accepting an action. A
+synthetic or alternate helper that yields a response without calling the
+connection factory does not establish unobserved socket milestones.
+These are diagnostic facts only: no retry, fallback, cancellation acceptance,
+permission, provider completion or slot-release authority is added.
+
 The booked foreground CLI emits a final versioned
 `core_q4_cli_finished` JSON receipt on stderr after its bounded attempt,
 including on admission or initial metadata failure. It retains the original

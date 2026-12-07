@@ -93,6 +93,7 @@ from swaag.model import (
     model_service_unavailable,
     model_inference_transport_effect_uncertain,
     ModelInferenceEffectUncertainError,
+    booked_transport_failure_fields,
     uses_chat_completions_transport,
 )
 from swaag.preemption import (
@@ -10646,6 +10647,7 @@ class AgentRuntime:
                         "deadline_observation": (
                             asdict(exc.observation) if exc.observation is not None else None
                         ),
+                        **booked_transport_failure_fields(exc),
                         "completion_result_verified": False,
                         "automatic_retry_suppressed": True,
                         "evidence": failure_evidence,
@@ -10674,6 +10676,7 @@ class AgentRuntime:
                         "attempt": total_attempt,
                         "error": "model_inference_transport_effect_uncertain_no_retry",
                         "error_type": type(exc).__name__,
+                        **booked_transport_failure_fields(exc),
                         "terminal_control_ids": self._model_failure_control_ids(state),
                         "model_http_request_sent": "unknown",
                         "provider_effect_uncertain": True,
