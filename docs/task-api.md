@@ -286,6 +286,39 @@ connection factory does not establish unobserved socket milestones.
 These are diagnostic facts only: no retry, fallback, cancellation acceptance,
 permission, provider completion or slot-release authority is added.
 
+A December 7 real booked-core measurement at source revision
+`a2dffae5037777eeb84f2978b5a31c07c7de3065` used a distinct, read-only
+historical-budget attribution task with two allowed tools and a deliberately
+missing input. Its first generation admitted 3,321 required tokens within
+16,384, returned from the local request method at 1.652 seconds, received
+HTTP 200 headers at 123.184 seconds, first content at 128.908 seconds,
+and completed at 129.969 seconds. The provider reported 5.799 seconds
+prefill and 1.423 seconds decode for 26 generated tokens. The local
+request-return-to-headers interval was 121.532 seconds. This is measured
+local waiting, not an independently attributed server queue duration.
+
+The accepted response invoked the actual permitted file reader, whose
+missing-file error was recorded and led to a new model call. The second
+generation admitted 3,926 required tokens, returned from the local request
+method at 1.025 seconds, and reached the 150.048-second wall failure without
+headers or content. The original effect remains unknown. No retry or final
+result was accepted. The worker ended failed, its active run cleared,
+and its 39 canonical events and index/FTS identities were independently
+read back after reopening. This is real partial tool-error handling and
+live diagnostic evidence, not a successful complete demonstration.
+The wire roles observed were system/user and system/user/assistant/user;
+the active contract uses JSON-schema action content, not provider-native
+function-call execution. The separate native function adapter's earlier
+accepted trials do not qualify this current booked Q4 route.
+
+Do not infer that either older 90-second failure was caused by the same
+wait or that a higher global deadline fixes shared model availability.
+The current gateway activity signal is booking-wide; supported project
+status does not retain an independently attributed per-generation arrival,
+queue start, or execution record. Keep the original request evidence and
+seek the missing correlation through the responsible broker/gateway owner.
+No shared service, default installation or model configuration changed.
+
 The booked foreground CLI emits a final versioned
 `core_q4_cli_finished` JSON receipt on stderr after its bounded attempt,
 including on admission or initial metadata failure. It retains the original
