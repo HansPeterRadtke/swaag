@@ -106,6 +106,13 @@ def inventory(root,events,prefixes=None):
 def test_complete_projection_review_preserves_canonical_notes_and_readers(tmp_path):
     root,review,_=build(tmp_path)
     events=add_meaningful_state(root,review)
+    # Exercise both generations of lock metadata. The stable empty lock
+    # lives outside the removable session tree; an explicitly retained
+    # legacy lock must still receive its exact projection disposition.
+    from swaag.session_lock import SESSION_CONTROL_LOCK_DIRECTORY
+    stable_lock=root/SESSION_CONTROL_LOCK_DIRECTORY/SID
+    assert stable_lock.is_file() and stable_lock.read_bytes()==b""
+    (root/SID/"controls.lock").touch(mode=0o600)
     copies=inventory(root,events)
     assert {c.relative_path for c in copies}>=PROJECTIONS|{"controls.lock"}
     before=tree(root)

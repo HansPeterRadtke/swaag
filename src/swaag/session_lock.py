@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import fcntl
+import os
+import stat
 import threading
 from contextlib import contextmanager
 from functools import wraps
+from pathlib import Path
 
-from swaag.utils import scoped_storage_path
+from swaag.utils import scoped_storage_path, validate_storage_identifier
 
 
 _ownership = threading.local()
+SESSION_CONTROL_LOCK_DIRECTORY = ".session-control-locks"
 
 
 def _held_locks():
@@ -51,18 +55,24 @@ class SessionExecutionReservation:
 
 def try_reserve_session_execution(history, session_id):
     """Acquire the existing execution lock without waiting or reentering."""
-    path = history.active_run_path(session_id).with_name("execution.lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    stream = path.open("a")
-    try:
-        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return SessionExecutionReservation(path, stream)
-    except BlockingIOError:
-        stream.close()
-        return None
-    except BaseException:
-        stream.close()
-        raise
+    # Worker admission must not create an execution inode after a direct
+    # archive removed its active source. Hold control only during the
+    # nonblocking acquisition; an existing execution owner always wins.
+    with session_control_lock(history, session_id):
+        if not history.history_path(session_id).is_file():
+            raise ValueError(f"Session {session_id} has no active history")
+        path = history.active_run_path(session_id).with_name("execution.lock")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stream = path.open("a")
+        try:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return SessionExecutionReservation(path, stream)
+        except BlockingIOError:
+            stream.close()
+            return None
+        except BaseException:
+            stream.close()
+            raise
 
 
 @contextmanager
@@ -74,8 +84,18 @@ def session_execution_lock(history, session_id, *, blocking=True, reentrant=True
 
 @contextmanager
 def session_control_lock(history, session_id):
-    """Serialize receipt acceptance/withdrawal with the short action commit fence."""
-    with _session_lock(history, session_id, 'controls.lock') as acquired:
+    """Stable short mutation fence shared by receipts, canonical writers and archives.
+
+    The active session directory can be removed while an archive is committed.
+    A waiter must not reopen a different lock inode under that removed tree.
+    The lock has no history payload and is not a deletion/restore authority.
+    """
+    history._require_not_deletion_candidate()
+    sid = validate_storage_identifier(session_id, label="session_id")
+    directory = Path(history.root).expanduser().resolve() / SESSION_CONTROL_LOCK_DIRECTORY
+    path = directory / sid
+    with _path_lock(path, private=True) as acquired:
+        history._require_not_deletion_candidate()
         yield acquired
 
 
@@ -100,15 +120,36 @@ def _session_lock(history, session_id, filename, *, blocking=True, reentrant=Tru
         yield acquired
 
 
+def _open_private_lock(path):
+    # Only content-free, private, directly owned metadata may serve as a
+    # stable control lock. Do not follow a link or truncate unknown content.
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = path.parent.lstat()
+    if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
+            or directory.st_mode & 0o077):
+        raise RuntimeError("Unsafe session control lock directory")
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size):
+            raise RuntimeError("Unsafe session control lock file")
+        return os.fdopen(fd, "r+b")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 @contextmanager
-def _path_lock(path, *, blocking=True, reentrant=True):
-    key = str(path.resolve())
+def _path_lock(path, *, blocking=True, reentrant=True, private=False):
+    key = str(path.absolute()) if private else str(path.resolve())
     held = _held_locks()
     if key in held:
         yield reentrant
         return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('a') as stream:
+    if not private:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    with (_open_private_lock(path) if private else path.open('a')) as stream:
         acquired = False
         try:
             try:

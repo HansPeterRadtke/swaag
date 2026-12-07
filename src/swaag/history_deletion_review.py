@@ -45,6 +45,7 @@ from swaag.history_deletion_projections import (
 from swaag.history_privacy import RetiredOperation
 from swaag.history_archive import _ARCHIVE_CATALOG_MIGRATIONS
 from swaag.sqlite_schema import apply_sqlite_migrations
+from swaag.session_lock import SESSION_CONTROL_LOCK_DIRECTORY
 from swaag.types import HistoryEvent
 from swaag.utils import stable_json_dumps, validate_storage_identifier
 
@@ -108,7 +109,7 @@ def _source_stamps(root: Path, sid: str):
                                                       directory=False,max_bytes=_MAX_BYTES),
     }
     allowed={sid,"archives","history.sqlite3","orchestrator_operations.sqlite3",
-             "derived_embeddings.sqlite3"}
+             "derived_embeddings.sqlite3", SESSION_CONTROL_LOCK_DIRECTORY}
     with os.scandir(root) as entries:
         for entry in entries:
             if entry.name not in allowed:
@@ -128,6 +129,18 @@ def _source_stamps(root: Path, sid: str):
         catalog=archive/"catalog.sqlite3"
         if os.path.lexists(catalog):
             paths[catalog]=_file_stamp(catalog,directory=False,max_bytes=_MAX_DB_BYTES)
+    # The stable receipt/journal lock is mechanical empty metadata, not
+    # history content. Review only the exact private empty lock belonging
+    # to this one supported original; reject extra, unsafe or nonempty files.
+    locks = root / SESSION_CONTROL_LOCK_DIRECTORY
+    if os.path.lexists(locks):
+        paths[locks] = _file_stamp(locks, directory=True)
+        with os.scandir(locks) as entries:
+            for entry in entries:
+                if entry.name != sid:
+                    raise CompositeDeletionError("original control lock inventory has another session")
+                path = locks / entry.name
+                paths[path] = _file_stamp(path, directory=False, max_bytes=0)
     # Account for the complete bounded session tree, even for the older
     # receipt-only entrypoints. They still do not prove projection contents.
     paths.update(scan_session_sources(root/sid))

@@ -648,6 +648,28 @@ class HistoryStore:
             if cached is not None and cached.contains_deletion_gap:
                 raise HistoryDeletionGapError("Staged deletion gaps cannot authorize execution")
 
+    def _require_writable_history(self, session_id: str, *, allow_uncreated: bool = False) -> None:
+        """Check exact active identity while the stable mutation fence is held."""
+        self._require_not_deletion_candidate()
+        if self.history_path(session_id).is_file():
+            return
+        catalog = self.root / "archives" / "catalog.sqlite3"
+        if os.path.lexists(catalog):
+            archived = HistoryArchiveStore(self.root).resolve(session_id)
+            if archived is not None and archived.session_id == session_id:
+                raise HistoryInvariantError("Archived session is immutable")
+        # A precreation receipt is supported; missing previously committed
+        # history is not a new identity or permission to create it.
+        if self._sqlite_complete_through(session_id):
+            raise HistoryCorruptionError("Canonical active history is missing")
+        with self._sqlite_connect() as connection:
+            if connection.execute(
+                "SELECT 1 FROM events WHERE session_id=? LIMIT 1", (session_id,)
+            ).fetchone():
+                raise HistoryCorruptionError("Canonical active history is missing")
+        if not allow_uncreated:
+            raise HistoryInvariantError("Canonical active history is missing")
+
     def sqlite_history_path(self) -> Path:
         return self.root / "history.sqlite3"
 
@@ -1154,7 +1176,9 @@ class HistoryStore:
                 return derived
             suffix += 1
 
+    @exclusive_control_mutation
     def set_active_run(self, session_id: str, *, run_id: str, user_text: str) -> None:
+        self._require_writable_history(session_id)
         self._require_executable_history(session_id)
         now = utc_now_iso()
         payload = {
@@ -1179,6 +1203,7 @@ class HistoryStore:
         }
         self._write_projection(self.active_run_path(session_id), payload)
 
+    @exclusive_control_mutation
     def update_active_run(
         self,
         session_id: str,
@@ -1195,6 +1220,7 @@ class HistoryStore:
         path = self.active_run_path(session_id)
         if not path.exists():
             return None
+        self._require_writable_history(session_id)
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
@@ -1252,6 +1278,7 @@ class HistoryStore:
         self._write_projection(path, payload)
         return payload
 
+    @exclusive_control_mutation
     def clear_active_run(self, session_id: str, *, run_id: str | None = None) -> None:
         self._require_not_deletion_candidate()
         path = self.active_run_path(session_id)
@@ -1282,6 +1309,7 @@ class HistoryStore:
     @exclusive_control_mutation
     def enqueue_control_message(self, session_id: str, text: str, *, source: str = "cli", control_id: str | None = None, authority: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         self._require_executable_history(session_id)
+        self._require_writable_history(session_id, allow_uncreated=True)
         control_id = control_id or new_id("control")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("control message must not be empty")
@@ -2379,17 +2407,21 @@ class HistoryStore:
         metadata: dict[str, Any] | None = None,
         derived_writes: Iterable[DerivedFileWrite] = (),
     ) -> HistoryEvent:
-        payload = redact_for_persistence(
-            to_jsonable(payload), secret_values=self.secret_values
-        )
-        metadata = redact_for_persistence(
-            to_jsonable(dict(metadata or {})), secret_values=self.secret_values
-        )
-        event = self._next_event(state, event_type, payload, metadata)
-        self._append_marshaled_event(state, event)
-        for write_plan in derived_writes:
-            self._apply_derived_write(state, write_plan, cause_event=event.event_type)
-        return event
+        with session_control_lock(self, state.session_id):
+            self._require_writable_history(
+                state.session_id, allow_uncreated=event_type == "session_created",
+            )
+            payload = redact_for_persistence(
+                to_jsonable(payload), secret_values=self.secret_values
+            )
+            metadata = redact_for_persistence(
+                to_jsonable(dict(metadata or {})), secret_values=self.secret_values
+            )
+            event = self._next_event(state, event_type, payload, metadata)
+            self._append_marshaled_event(state, event)
+            for write_plan in derived_writes:
+                self._apply_derived_write(state, write_plan, cause_event=event.event_type)
+            return event
 
     def _next_event(self, state: SessionState, event_type: str, payload: dict[str, Any], metadata: dict[str, Any]) -> HistoryEvent:
         return create_event(
@@ -2615,6 +2647,21 @@ class HistoryStore:
         session_id = self.resolve_session_ref(session_ref, latest_if_none=False)
         if session_id is None:
             raise FileNotFoundError(f"Unknown session: {session_ref}")
+        # Serialize the decision to open the legacy execution inode with
+        # other archives and direct mutations. This reverse-order acquisition
+        # is deliberately nonblocking: a live turn holding execution and
+        # waiting for control wins, never a lock-order deadlock.
+        with session_control_lock(self, session_id):
+            lock_path = self.active_run_path(session_id).with_name("execution.lock")
+            if self.history_path(session_id).exists() or lock_path.exists():
+                with session_execution_lock(self, session_id, blocking=False) as owned:
+                    if not owned:
+                        raise RuntimeError(f"Cannot archive owned session: {session_id}")
+                    return self._archive_session_locked(session_id, remove_active=remove_active)
+            # Missing active source is only an idempotent verified readback.
+            return self._archive_session_locked(session_id, remove_active=remove_active)
+
+    def _archive_session_locked(self, session_id: str, *, remove_active: bool) -> dict[str, Any]:
         if self.read_active_run(session_id) is not None:
             raise RuntimeError(f"Cannot archive active session: {session_id}")
         archive = HistoryArchiveStore(self.root)
@@ -2628,6 +2675,31 @@ class HistoryStore:
             if existing is None or existing.session_id != session_id:
                 raise HistoryCorruptionError("Canonical archive identity is unverified")
             return {**asdict(existing), "artifact_count": 0}
+        if remove_active:
+            # A previously accepted receipt whose queue acknowledgement was
+            # interrupted remains available for independent reconciliation.
+            # A fresh/unaccepted pending receipt may not be stranded by
+            # removing its active history. Worker archival is stricter and
+            # refuses all pending controls before calling this method.
+            for receipt in self.list_pending_control_messages(session_id):
+                matches = list(self._verified_control_acceptance_events(
+                    session_id, receipt["control_id"],
+                ))
+                if len(matches) != 1:
+                    raise HistoryInvariantError("Cannot archive session with unaccepted pending control")
+                event = matches[0]
+                if receipt["source"] == "question_revision":
+                    accepted = event.event_type in {
+                        "agent_question_revised", "agent_question_revision_rejected",
+                    }
+                else:
+                    accepted = (
+                        event.event_type == "control_message_processed"
+                        and event.payload.get("session_id") == session_id
+                        and event.payload.get("message") == receipt["message"]
+                    )
+                if not accepted:
+                    raise HistoryInvariantError("Cannot archive session with unverified pending control")
         stamp = self._jsonl_file_stamp(path)
         entry_info = self._session_entry(session_id)
         events = list(self._iter_history_jsonl(session_id))

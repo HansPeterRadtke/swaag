@@ -164,9 +164,36 @@ recreating history. An explicit archive request can verify the existing
 archive and finish its mark. An existing execution owner still blocks this
 recovery. Lock files are persistent mechanical metadata, not conversation
 history; do not remove them while managers may be using the store. These
-guarantees apply to cooperating worker API managers using the same store.
-They are not a guarantee of quiescence against older binaries or direct
-low-level history mutations that bypass the worker API.
+guarantees apply to cooperating managers using the same store.
+
+Direct control receipt ingress, canonical journal writes, active-run
+projection updates and ordinary history archival now share a stable
+per-session mutation lock under `.session-control-locks/` in the session
+root. It remains in place after active history removal. The lock is private,
+empty mechanical metadata; links, foreign ownership, nonempty files and
+unsafe permissions fail closed. Archive checks the existing native execution
+lock without waiting while holding this stable mutation fence. This avoids
+deadlock with a live turn and prevents another archive from reopening a
+removed execution inode. A worker admission rechecks its active source
+under the same stable fence before reserving execution; orphan recovery
+refreshes the worker lifecycle before opening the legacy execution lock.
+
+The direct history archive operation refuses an unaccepted or unverified
+pending receipt. A pending queue acknowledgement with one verified original
+acceptance event can be retained for later reconciliation; acceptance is
+not proof that its effects completed. Worker archival still refuses all
+pending controls. After verified removal, new receipts, journal writes and
+active-run creation on that exact archived identity are refused, without
+recreating its active history. The precreation receipt API for a genuinely
+new identity remains supported. An ordinary archive can be reread
+idempotently, without reexecuting the original task.
+
+This is not a mixed-version migration or a guarantee against raw filesystem
+writes or noncooperating clients. The native execution lock remains in the
+legacy session directory; arbitrary direct execution-lock acquisition
+outside these cooperating archive/admission paths is not qualified here.
+Do not deploy mixed old/new managers against one active store. Coordinate
+a quiescent upgrade and verify all consumers first.
 
 ### Opt-in direct typed terminal result (November 30)
 

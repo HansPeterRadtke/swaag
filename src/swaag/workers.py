@@ -18,6 +18,7 @@ from typing import Any, Iterable
 from swaag.progress import worker_progress
 from swaag.session_lock import (
     SessionExecutionReservation,
+    session_control_lock,
     session_execution_lock,
     try_reserve_session_execution,
     worker_lifecycle_lock,
@@ -1035,29 +1036,30 @@ class WorkerManager:
             # canceled queued future may still own the execution reservation.
             # When recovering an already removed source, do not create a new
             # session directory simply to verify the existing archive.
-            lock = (session_execution_lock(history, current.session_id,
-                                           blocking=False, reentrant=False)
-                    if (history.history_path(current.session_id).exists()
-                        or history.active_run_path(current.session_id).with_name("execution.lock").exists())
-                    else nullcontext(True))
-            with lock as owned:
-                if not owned:
-                    raise ValueError(f"Worker {worker_id} session is already owned")
-                current, cursor = self.store.snapshot_with_event_cursor(worker_id)
-                if current.status in WORKER_ACTIVE_STATES:
-                    raise ValueError(f"Worker {worker_id} cannot be archived while {current.status}")
-                pending_tool = self.runtime.delegated_tools.pending_call(current.session_id)
-                if pending_tool is not None:
-                    raise ValueError(
-                        f"Worker {worker_id} cannot be archived while awaiting delegated "
-                        f"tool result {pending_tool.call_id}"
+            with session_control_lock(history, current.session_id):
+                lock = (session_execution_lock(history, current.session_id,
+                                               blocking=False, reentrant=False)
+                        if (history.history_path(current.session_id).exists()
+                            or history.active_run_path(current.session_id).with_name("execution.lock").exists())
+                        else nullcontext(True))
+                with lock as owned:
+                    if not owned:
+                        raise ValueError(f"Worker {worker_id} session is already owned")
+                    current, cursor = self.store.snapshot_with_event_cursor(worker_id)
+                    if current.status in WORKER_ACTIVE_STATES:
+                        raise ValueError(f"Worker {worker_id} cannot be archived while {current.status}")
+                    pending_tool = self.runtime.delegated_tools.pending_call(current.session_id)
+                    if pending_tool is not None:
+                        raise ValueError(
+                            f"Worker {worker_id} cannot be archived while awaiting delegated "
+                            f"tool result {pending_tool.call_id}"
+                        )
+                    if history.list_pending_control_messages(current.session_id):
+                        raise ValueError(f"Worker {worker_id} has pending controls; cannot archive")
+                    archived = history.archive_session(current.session_id, remove_active=True)
+                    return self.store.mark_archived(
+                        worker_id, archive=archived, expected_status_cursor=cursor,
                     )
-                if history.list_pending_control_messages(current.session_id):
-                    raise ValueError(f"Worker {worker_id} has pending controls; cannot archive")
-                archived = history.archive_session(current.session_id, remove_active=True)
-                return self.store.mark_archived(
-                    worker_id, archive=archived, expected_status_cursor=cursor,
-                )
 
     def add_attachment(
         self,
@@ -1449,28 +1451,33 @@ class WorkerManager:
     def reconcile_orphans(self) -> list[WorkerRecord]:
         reconciled: list[WorkerRecord] = []
         for candidate in self.store.list(statuses=WORKER_ACTIVE_STATES, include_archived=True):
-            # A local future can be queued before entering its session lock.
-            if self._has_pending_local_worker(candidate.worker_id):
-                continue
-            # A live worker owns this lock even while rebuilding history,
-            # before its active-run marker exists. Absence of that marker
-            # alone cannot authorize orphan recovery.
-            with session_execution_lock(
-                self.runtime.history, candidate.session_id, blocking=False,
-                reentrant=False,
-            ) as owned:
-                if not owned or self._has_pending_local_worker(candidate.worker_id):
+            # A stale list snapshot cannot authorize creation of a legacy
+            # execution.lock under an already removed archived directory.
+            # Serialize the refreshed observation with worker admission
+            # and archive before attempting the native execution fence.
+            with worker_lifecycle_lock(self.store.path.parent, candidate.worker_id) as lifecycle_owned:
+                if not lifecycle_owned or self._has_pending_local_worker(candidate.worker_id):
                     continue
                 item, cursor = self.store.snapshot_with_event_cursor(candidate.worker_id)
                 if (item.session_id != candidate.session_id
+                        or item.archived_at is not None
                         or item.status not in WORKER_ACTIVE_STATES):
                     continue
-                try:
-                    recovered = self._reconcile_orphan_owned(item, cursor)
-                except _WorkerLifecycleChanged:
-                    continue
-                if recovered is not None:
-                    reconciled.append(recovered)
+                with session_execution_lock(
+                    self.runtime.history, item.session_id, blocking=False,
+                    reentrant=False,
+                ) as owned:
+                    if not owned or self._has_pending_local_worker(item.worker_id):
+                        continue
+                    item, cursor = self.store.snapshot_with_event_cursor(item.worker_id)
+                    if item.archived_at is not None or item.status not in WORKER_ACTIVE_STATES:
+                        continue
+                    try:
+                        recovered = self._reconcile_orphan_owned(item, cursor)
+                    except _WorkerLifecycleChanged:
+                        continue
+                    if recovered is not None:
+                        reconciled.append(recovered)
         return reconciled
 
     def _reconcile_orphan_owned(self, item: WorkerRecord, cursor: int) -> WorkerRecord | None:

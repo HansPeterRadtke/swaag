@@ -136,6 +136,24 @@ canonical acceptance evidence before retirement. A canceled receipt cannot
 subsequently become processed through a delayed acknowledgement. Repeated
 processing acknowledgements preserve the original terminal timestamp. Cancellation and canonical acceptance share the same control lock. A pending queue flag cannot authorize cancellation when the original journal already contains acceptance evidence; reconciliation is required.
 
+The control mutation lock is now stable outside the removable active
+history directory, at `.session-control-locks/<session_id>`. Ordinary
+journal and active-run writers share this fence with receipt ingress and
+archive. An archive refuses a new unaccepted pending receipt, and a
+late writer cannot use an archived identity to create a fresh session.
+An already accepted but unacknowledged original may remain pending
+for independent reconciliation; this does not authorize replay. Do not
+remove stable lock files while any cooperating writer might exist or
+run mixed old/new implementations against the same active store.
+
+The bounded read-only original snapshot reviewer accounts for this
+specific empty private lock metadata only for its exact single reviewed
+session; foreign entries, links, nonempty content and unsafe mode/ownership
+remain refusals. The lock is not history content, not copied into a staged
+candidate, and not proof of quiescence, deletion authorization or complete
+erasure. The original source and existing separate restore/retirement
+guards remain required.
+
 The caller must independently verify authorization, copy closure and
 quiescence of all consumers. Cooperating session execution and control
 locks fence retirement against ordinary writers. The immutable SQL marker
