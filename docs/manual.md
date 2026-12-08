@@ -18,6 +18,46 @@ For development, create a virtual environment and install the package in editabl
 
 Use `python -m swaag --help` for the main CLI, `python -m swaag.benchmark --help` for benchmarks, and `python -m swaag doctor` to check the configured model endpoint and constrained-output path. The deterministic regression suite is `python -m pytest -q` from an environment containing the project test dependencies.
 
+### Nitro dedicated runtime and release activation
+
+On Nitro, use the canonical `/data/bin/swaag` launcher rather than a bare
+`swaag` resolved from a shared Python environment. The launcher loads the
+private SQLite library for the agent process and restores the caller's library
+search environment before tool execution. For direct interpreter/package
+verification on this host, set `LD_LIBRARY_PATH=/data/var/swaag/runtime-lib`
+for the verification command. Do not replace the operating-system SQLite or
+install into the shared `/data/venv` environment.
+
+Stage a non-editable wheel with its pinned dependencies in a dedicated,
+versioned runtime release. Verify the actual installed package against the
+canonical source, including SQLite/FTS5 and interpreter dependencies, before
+any activation. Check active processes, dependencies, and services, then use an
+admitted, reversible deployment while no runtime consumer is active. The
+canonical `/data/var/swaag/venv` path may be an atomic link to a qualified
+release; retain the complete preceding environment for rollback. Never run the
+ordinary installer against that active link as though it were a disposable
+staging directory. On an uncertain activation, inspect the exact link, original
+directory identity, and active consumers before any repair; never replay a
+possibly committed operation. A source comparison using a resolved release
+path alone is insufficient: also verify the package actually imported through
+the canonical launcher path.
+
+The December 9 Nitro activation qualified the program tree of SWAAG revision
+`dc3a4f184de2482b680cf05cfa6d098ced277f21` (235 installed files),
+Python 3.12.3, SQLite 3.51.3 and FTS5. The old directory was preserved and
+314 prior package/metadata files were verified unchanged. An initial
+isolated check incorrectly expected `read_file` with stateful tools disabled;
+the atomic switch was rolled back and the original directory and files were
+verified before a distinct corrected deployment. The final canonical CLI
+checks confirmed an empty isolated session store and both the restricted
+pure-tool and explicitly scoped read-only tool policies. The shared
+PATH-selected Python environment was left unchanged, no optional service was
+started, and no existing conversation history was modified. These checks
+establish installation and offline CLI behavior, not real model-task success.
+For enrolled core inference, continue to use the explicitly booked Q4 entrypoint
+described in [the task API](task-api.md#explicit-shared-q4-core-entrypoint-december-1);
+do not use the legacy unbooked foreground endpoint as a workaround.
+
 ## Main model
 
 Configure the worker model under `[model]`. `base_url` selects the live endpoint. SWAAG supports llama.cpp and capability-discovered OpenAI-compatible backends through a neutral model-client interface. Context capacity, serialization, structured-output support, tokenizer behavior, and model identity are discovered where available; explicit fallbacks are recorded rather than silently guessed.
