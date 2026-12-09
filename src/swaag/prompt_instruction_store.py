@@ -16,6 +16,7 @@ from swaag.prompt_instructions import (
     make_prompt_instruction,
     TRUSTED_PROMPT_INSTRUCTION_AUTHORITIES,
 )
+from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.types import PromptInstruction
 from swaag.utils import new_id, sha256_text, stable_json_dumps, utc_now_iso
@@ -95,6 +96,8 @@ class PromptInstructionStore:
 
     def __init__(self, root: Path, config: AgentConfig):
         self.path = Path(root).expanduser() / "user_prompt_instructions.sqlite3"
+        self._deletion_guard = DeletionCandidateGuard(self.path.parent)
+        self._deletion_guard.require()
         self.config = config
         self.secret_values = configured_secret_values(config)
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -106,8 +109,10 @@ class PromptInstructionStore:
             )
 
     def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        self._deletion_guard.require()
         return managed_sqlite_connection(
             self.path,
+            before_open=self._deletion_guard.require,
             pragmas=('PRAGMA foreign_keys=ON', 'PRAGMA journal_mode=WAL'),
         )
 

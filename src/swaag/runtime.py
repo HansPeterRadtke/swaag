@@ -78,6 +78,7 @@ from swaag.grammar import (
 )
 from swaag.history import recorded_model_replay_failure
 from swaag.history import HistoryInvariantError, HistoryStore
+from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.structured_output import decode_caller_terminal_json
 from swaag.heartbeat import heartbeat_payload, systemd_notify
 from swaag.inference import InferenceRequest, InferenceRequestCoordinator
@@ -281,6 +282,11 @@ class AgentRuntime:
         token_counter: ExactTokenCounter | ConservativeEstimator | None = None,
         telemetry: OperationalTelemetry | None = None,
     ):
+        # Refuse a staged history before model factories or execution stores
+        # can initialize. An injected HistoryStore is also authoritative here.
+        DeletionCandidateGuard(config.sessions.root).require()
+        if history_store is not None:
+            history_store._require_not_deletion_candidate()
         self.config = config
         self.supervisor = None
         self.context_compiler = ContextCompiler(config)

@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from functools import wraps
 from pathlib import Path
 
+from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.utils import scoped_storage_path, validate_storage_identifier
 
 
@@ -107,16 +108,21 @@ def worker_lifecycle_lock(root, worker_id):
     execution lock. Never use that removable inode as the sole fence until
     the durable worker archive mark is committed.
     """
+    deletion_guard = DeletionCandidateGuard(root)
+    deletion_guard.require()
     directory = scoped_storage_path(root, "worker_lifecycle_locks", label="worker lock directory")
     path = scoped_storage_path(directory, worker_id, label="worker_id")
     with _path_lock(path, blocking=False, reentrant=False) as acquired:
+        deletion_guard.require()
         yield acquired
 
 
 @contextmanager
 def _session_lock(history, session_id, filename, *, blocking=True, reentrant=True):
+    history._require_not_deletion_candidate()
     path = history.active_run_path(session_id).with_name(filename)
     with _path_lock(path, blocking=blocking, reentrant=reentrant) as acquired:
+        history._require_not_deletion_candidate()
         yield acquired
 
 

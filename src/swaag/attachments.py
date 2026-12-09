@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from swaag.fsops import ensure_dir
+from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.types import AttachmentReference
 from swaag.utils import new_id, utc_now_iso
 
@@ -20,6 +21,8 @@ class AttachmentStore:
 
     def __init__(self, sessions_root: Path, *, max_upload_bytes: int):
         self.root = Path(sessions_root).expanduser() / "_attachments"
+        self._deletion_guard = DeletionCandidateGuard(self.root.parent)
+        self._deletion_guard.require()
         self.blobs = self.root / "blobs"
         self.max_upload_bytes = int(max_upload_bytes)
         ensure_dir(self.blobs)
@@ -32,6 +35,7 @@ class AttachmentStore:
         media_type: str = "",
         source: str = "api",
     ) -> AttachmentReference:
+        self._deletion_guard.require()
         if not isinstance(data, bytes):
             raise TypeError("attachment data must be bytes")
         if len(data) > self.max_upload_bytes:
@@ -71,13 +75,16 @@ class AttachmentStore:
         )
 
     def path_for(self, reference: AttachmentReference) -> Path:
+        self._deletion_guard.require()
         digest = self._digest_from_reference(reference)
         path = self._blob_path(digest)
         self._verify_blob(path, digest, int(reference.size_bytes))
         return path
 
     def read_bytes(self, reference: AttachmentReference) -> bytes:
-        return self.path_for(reference).read_bytes()
+        path = self.path_for(reference)
+        self._deletion_guard.require()
+        return path.read_bytes()
 
     def public_metadata(self, reference: AttachmentReference) -> dict:
         payload = asdict(reference)

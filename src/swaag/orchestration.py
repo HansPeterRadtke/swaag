@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.utils import new_id, stable_json_dumps, utc_now_iso
 
@@ -85,13 +86,17 @@ class OrchestrationStore:
     """Durable mechanical plan graph. Semantic planning remains model-owned."""
     def __init__(self, root: Path):
         self.path = Path(root).expanduser() / 'orchestration.sqlite3'
+        self._deletion_guard = DeletionCandidateGuard(self.path.parent)
+        self._deletion_guard.require()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as c:
             apply_sqlite_migrations(c, store_name='orchestration store', migrations=_ORCHESTRATION_MIGRATIONS)
 
     def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        self._deletion_guard.require()
         return managed_sqlite_connection(
             self.path,
+            before_open=self._deletion_guard.require,
             pragmas=('PRAGMA journal_mode=WAL', 'PRAGMA synchronous=FULL', 'PRAGMA foreign_keys=ON'),
         )
 

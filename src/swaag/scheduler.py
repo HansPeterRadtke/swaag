@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Iterator
 
 from swaag.fsops import atomic_replace, ensure_dir, write_text
+from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.utils import new_id
 
 _DURATION_RE = re.compile(r"^\s*(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>[A-Za-z]+)\s*$")
@@ -91,21 +92,26 @@ def _iso(value: datetime) -> str:
 class WakeupStore:
     def __init__(self, sessions_root: Path):
         root = Path(sessions_root).expanduser()
+        self._deletion_guard = DeletionCandidateGuard(root)
+        self._deletion_guard.require()
         self.path = root / "scheduled_wakeups.json"
         self.lock_path = root / "scheduled_wakeups.lock"
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
+        self._deletion_guard.require()
         ensure_dir(self.lock_path.parent)
         fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
+            self._deletion_guard.require()
             yield
         finally:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
     def _load_unlocked(self) -> list[Wakeup]:
+        self._deletion_guard.require()
         if not self.path.exists():
             return []
         payload = json.loads(self.path.read_text(encoding="utf-8"))
@@ -132,6 +138,7 @@ class WakeupStore:
         return normalized
 
     def _save_unlocked(self, wakeups: list[Wakeup]) -> None:
+        self._deletion_guard.require()
         ensure_dir(self.path.parent)
         temp = self.path.with_suffix(self.path.suffix + f".{os.getpid()}.tmp")
         write_text(temp, json.dumps([asdict(item) for item in wakeups], indent=2, sort_keys=True) + "\n")

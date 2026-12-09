@@ -29,6 +29,7 @@ from swaag.preemption import ModelCallStateChanged, RunCancellationRequested
 from swaag.runtime import AgentRuntime
 from swaag.history import recorded_model_replay_failure
 from swaag.scheduler import WakeupStore
+from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.structured_output import (
     CallerOutputSpec,
@@ -196,6 +197,8 @@ class WorkerStore:
     def __init__(self, root: Path, *, max_active_workers: int = 128):
         self.max_active_workers = positive_capacity(max_active_workers, "max_active_workers")
         self.path = Path(root).expanduser() / "workers.sqlite3"
+        self._deletion_guard = DeletionCandidateGuard(self.path.parent)
+        self._deletion_guard.require()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
             apply_sqlite_migrations(
@@ -205,8 +208,10 @@ class WorkerStore:
             )
 
     def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        self._deletion_guard.require()
         return managed_sqlite_connection(
             self.path,
+            before_open=self._deletion_guard.require,
             pragmas=('PRAGMA journal_mode=WAL', 'PRAGMA synchronous=FULL', 'PRAGMA foreign_keys=ON', 'PRAGMA busy_timeout=30000'),
         )
 

@@ -312,6 +312,27 @@ open and write pragmas. These checks do not claim a race-free transition
 against an external concurrent filesystem writer, recall a provider call
 already dispatched, or constitute independent restore authorization.
 
+Ordinary mutable worker, orchestration, delegated-tool, preemption,
+inference, prompt-instruction, and communication stores must refuse a
+marked candidate root before construction or database opening. A deferred
+connection rechecks at actual entry, and an instance that has observed
+quarantine remains fenced if the marker is subsequently removed.
+Scheduled wakeup and attachment stores also refuse ordinary access; the
+inference coordinator checks before a capacity/provider probe, and
+the runtime checks before constructing its model client or execution
+stores, including when a quarantined HistoryStore is supplied explicitly.
+Direct session execution and worker lifecycle locks refuse a marked
+root before acquisition and recheck after acquisition. Malformed or
+dangling marker entries are refusal signals, never restore permission.
+These boundaries keep ordinary application APIs from modifying a known
+staged generation. They are not an atomic barrier against arbitrary
+concurrent filesystem mutation, a recall of already-dispatched requests,
+or protection against a new process opening a root whose marker was
+removed before it observed quarantine. All consumers still require
+quiescence and independent deletion/restore authority. External data,
+agent-data roots, live worker-history copy retirement and backup closure
+remain separate; no ordinary runtime is admitted for a staged candidate.
+
 The explicit projected-deletion review requires an exact original semantic
 index file digest, complete per-row dispositions, and an exact cursor
 disposition whenever the original index exists. Every row must refer to an

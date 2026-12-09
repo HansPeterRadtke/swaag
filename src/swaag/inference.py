@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable
 
 from swaag.capacity import positive_capacity, require_capacity
 from swaag.preemption import ModelCallPreempted
+from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.utils import new_id, utc_now_iso
 
@@ -113,6 +114,8 @@ class InferenceRequestCoordinator:
         admission_guard: Callable[[], bool] | None = None,
     ):
         self.path = Path(root).expanduser() / "inference_requests.sqlite3"
+        self._deletion_guard = DeletionCandidateGuard(self.path.parent)
+        self._deletion_guard.require()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.max_pending_requests = positive_capacity(max_pending_requests, "max_pending_requests")
         self.backend_key = str(backend_key)
@@ -139,8 +142,10 @@ class InferenceRequestCoordinator:
             )
 
     def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        self._deletion_guard.require()
         return managed_sqlite_connection(
             self.path,
+            before_open=self._deletion_guard.require,
             pragmas=('PRAGMA journal_mode=WAL', 'PRAGMA synchronous=FULL', 'PRAGMA busy_timeout=30000'),
         )
 
@@ -306,6 +311,7 @@ class InferenceRequestCoordinator:
         cancel_check: Callable[[], bool] | None = None,
         timeout_seconds: float | None = None,
     ) -> InferenceRequest:
+        self._deletion_guard.require()
         capacity, capacity_source = self._resolved_capacity()
         deadline = (
             None
@@ -313,6 +319,7 @@ class InferenceRequestCoordinator:
             else time.monotonic() + max(0.0, float(timeout_seconds))
         )
         while True:
+            self._deletion_guard.require()
             if cancel_check is not None and cancel_check():
                 raise ModelCallPreempted("model call preempted while queued")
             # Consult the foreground admission gate outside our SQLite write
@@ -550,6 +557,7 @@ class InferenceRequestCoordinator:
         return reconciled
 
     def _resolved_capacity(self) -> tuple[int, str]:
+        self._deletion_guard.require()
         if self._capacity is None:
             value, source = self.capacity_resolver()
             if not isinstance(value, int) or isinstance(value, bool) or value <= 0:

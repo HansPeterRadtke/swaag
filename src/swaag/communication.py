@@ -71,6 +71,7 @@ from swaag.shared_state import (
     SharedStateSnapshot,
     shared_state_event_payload,
 )
+from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.task_api import TaskApi
 from swaag.orchestration import OrchestrationManager
@@ -296,6 +297,8 @@ class CommunicationStore:
     def __init__(self, root: Path, *, max_pending_requests: int = 128):
         self.max_pending_requests = positive_capacity(max_pending_requests, "max_pending_requests")
         self.path = Path(root).expanduser() / "communication.sqlite3"
+        self._deletion_guard = DeletionCandidateGuard(self.path.parent)
+        self._deletion_guard.require()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as connection:
             apply_sqlite_migrations(
@@ -305,8 +308,10 @@ class CommunicationStore:
             )
 
     def _connect(self) -> AbstractContextManager[sqlite3.Connection]:
+        self._deletion_guard.require()
         return managed_sqlite_connection(
             self.path,
+            before_open=self._deletion_guard.require,
             pragmas=('PRAGMA journal_mode=WAL', 'PRAGMA synchronous=FULL'),
         )
 
