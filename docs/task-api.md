@@ -408,6 +408,25 @@ selected regressions passed against both candidate source and its separately
 installed package. This is measured preparation speed, not an end-to-end
 task speed or general reliability estimate.
 
+The preparation optimization was subsequently activated in the dedicated
+Nitro runtime with the previous release preserved. A distinct full-worker
+qualification received an atomic-bundle admission denial after the booked
+model temporarily became unavailable. No model request, metadata request,
+or worker session was started in that attempt; it was not replayed.
+
+A subsequent December 9 correction rechecks cancellation after acquiring
+the stream ownership lock, before entering the authorization helper, and
+again before the connection factory and native HTTP request start. A
+metadata waiter also revalidates the current transport scope after lock
+acquisition. This prevents a canceled or expired local operation from
+starting through these previously unchecked boundaries. It does not prove
+that a request already started was canceled at the provider or that its
+effects can be replayed. Five model-free regression cases reproduced the
+old failures; all five and the full 388 selected regressions passed against
+both the corrected source and its separately installed package. These
+tests exercise deterministic helper/lock boundaries, not live cancellation
+of an in-flight model request.
+
 For booked core Q4 prompts that fit with the measured native request,
 the exact full prompt, output minimum and safety margin determine admission.
 The component breakdown is a proportional diagnostic allocation, explicitly

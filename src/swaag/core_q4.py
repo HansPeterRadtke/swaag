@@ -239,11 +239,23 @@ class _Stream:
                 if diagnostic.control_observation is not None else None
             )
 
+    def _check_pre_dispatch_cancellation(self):
+        from swaag.preemption import ModelCallPreempted
+        if self._canceled.is_set() or (self.cancel_check is not None and self.cancel_check()):
+            self._canceled.set()
+            raise ModelCallPreempted("Canceled before booked generation")
+
     def connection(self, host, port, timeout):
+        # The helper may have spent time obtaining its current authorization.
+        # A cancellation during that phase must not create a new connection.
+        self._check_pre_dispatch_cancellation()
         stream = self
 
         class Connection(http.client.HTTPConnection):
             def request(self, *args, **kwargs):
+                # This check precedes the request-start observation and all
+                # native HTTP activity. Do not infer no-send after that point.
+                stream._check_pre_dispatch_cancellation()
                 stream._phase("request_started_seconds")
                 result = super().request(*args, **kwargs)
                 stream._phase("request_returned_seconds")
@@ -271,9 +283,16 @@ class _Stream:
     def open(self):
         from swaag.model import ModelInferenceEffectUncertainError
         from swaag.preemption import ModelCallPreempted
-        if self._canceled.is_set() or (self.cancel_check is not None and self.cancel_check()):
-            raise ModelCallPreempted("Canceled before booked generation")
+        self._check_pre_dispatch_cancellation()
         self.owner._start(self)
+        try:
+            # Admission may wait on an in-progress metadata request's lock.
+            # Recheck after acquisition and release the exact stream ownership
+            # even if the cancellation callback itself fails.
+            self._check_pre_dispatch_cancellation()
+        except BaseException:
+            self.owner._finish(self)
+            raise
         try:
             self._phase("helper_started_seconds")
             self._manager = self.owner.booking.response(
@@ -494,6 +513,11 @@ class CoreQ4Transport:
         body = None if json is None else self._encode(json)
         seconds = max(1, min(120, math.ceil(max(timeout) if isinstance(timeout, tuple) else timeout)))
         with self._lock:
+            # Initial route validation precedes lock acquisition. An exited
+            # scope must not reach the helper while waiting for that lock.
+            if current_transport() is not self:
+                from swaag.model import ModelBackendSlotAdmissionError
+                raise ModelBackendSlotAdmissionError("Core Q4 booking scope is inactive")
             if self._stream is not None:
                 raise RuntimeError("Metadata request during active booked generation")
             from swaag.model import ModelQ4MetadataError

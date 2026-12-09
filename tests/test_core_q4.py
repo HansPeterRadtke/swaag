@@ -221,6 +221,143 @@ def test_canceled_before_open_never_uses_model(make_config):
                                                cancel_check=lambda: True)
         assert not t.booking.calls and t._stream is None
 
+@pytest.mark.parametrize("cancel_source", ["callback", "shutdown"])
+def test_cancellation_while_waiting_for_booking_lock_never_starts_helper(make_config, cancel_source):
+    import threading
+    entered_start = threading.Event()
+    cancellation = threading.Event()
+    outcomes = []
+
+    class ContendedTransport(CoreQ4Transport):
+        def _start(self, stream):
+            entered_start.set()
+            return super()._start(stream)
+
+    cfg = profile(make_config)
+    with ContendedTransport(factory=FakeBooking) as t:
+        stream = t.stream(cfg, BASE + "/v1/chat/completions",
+                          {"model": ALIAS, "messages": [], "max_tokens": 32},
+                          timeout=5, cancel_check=cancellation.is_set)
+
+        def run():
+            try:
+                stream.open()
+                outcomes.append("opened")
+            except BaseException as exc:
+                outcomes.append(exc)
+            finally:
+                stream.close()
+
+        thread = threading.Thread(target=run)
+        with t._lock:
+            thread.start()
+            assert entered_start.wait(5)
+            if cancel_source == "callback":
+                cancellation.set()
+            else:
+                stream.shutdown()
+        thread.join(5)
+        assert not thread.is_alive()
+        assert len(outcomes) == 1 and isinstance(outcomes[0], ModelCallPreempted)
+        assert t.booking.calls == [] and t._stream is None
+        assert stream.observation().helper_started_seconds is None
+
+
+@pytest.mark.parametrize("boundary", ["before_factory", "before_request"])
+def test_cancellation_after_credential_prevents_unsent_http_request(make_config, monkeypatch, boundary):
+    import http.client
+    import threading
+    canceled = threading.Event()
+    observed = []
+
+    def forbidden_request(*args, **kwargs):
+        observed.append("http_request_attempt")
+        raise AssertionError("A canceled original must not call HTTP request")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "request", forbidden_request)
+
+    class CancelDuringHelper(FakeBooking):
+        def __init__(self, project, resident, **kwargs):
+            super().__init__(project, resident, **kwargs)
+            self.factory = kwargs["connection_factory"]
+
+        @contextmanager
+        def response(self, path, body=None, *, method, timeout):
+            assert path == "/v1/chat/completions"
+            self.calls.append((method, path, None))
+            observed.append("credential_returned")
+            conn = None
+            try:
+                if boundary == "before_factory":
+                    canceled.set()
+                conn = self.factory("10.8.0.7", 14829, timeout)
+                observed.append("factory_returned")
+                if boundary == "before_request":
+                    canceled.set()
+                conn.request(method, path, body=body)
+                raise AssertionError("unreachable generation response")
+                yield
+            finally:
+                if conn is not None:
+                    conn.close()
+
+    cfg = profile(make_config)
+    with CoreQ4Transport(factory=CancelDuringHelper) as t:
+        stream = t.stream(cfg, BASE + "/v1/chat/completions",
+                          {"model": ALIAS, "messages": [], "max_tokens": 32},
+                          timeout=5, cancel_check=canceled.is_set)
+        try:
+            with pytest.raises(ModelCallPreempted):
+                stream.open()
+            assert observed == (["credential_returned"] if boundary == "before_factory"
+                                else ["credential_returned", "factory_returned"])
+            observation = stream.observation()
+            assert observation.request_started_seconds is None
+            assert observation.connect_started_seconds is None
+            assert observation.headers_seconds is None
+            if boundary == "before_factory":
+                assert observation.connection_factory_seconds is None
+            assert len(t.booking.calls) == 1 and t._stream is None
+        finally:
+            stream.close()
+
+
+def test_metadata_waiter_rechecks_scope_after_lock(make_config):
+    import threading
+    path_validated = threading.Event()
+    outcomes = []
+
+    class ContendedTransport(CoreQ4Transport):
+        def _path(self, *args, **kwargs):
+            path = super()._path(*args, **kwargs)
+            path_validated.set()
+            return path
+
+    cfg = profile(make_config)
+    t = ContendedTransport(factory=FakeBooking)
+    t.__enter__()
+
+    def run():
+        try:
+            outcomes.append(t.request(cfg, "GET", BASE + "/props"))
+        except BaseException as exc:
+            outcomes.append(exc)
+
+    thread = threading.Thread(target=run)
+    try:
+        with t._lock:
+            thread.start()
+            assert path_validated.wait(5)
+            t.__exit__(None, None, None)
+        thread.join(5)
+        assert not thread.is_alive()
+        assert len(outcomes) == 1 and isinstance(outcomes[0], ModelBackendSlotAdmissionError)
+        assert not t.booking.calls
+    finally:
+        if current_transport() is t:
+            t.__exit__(None, None, None)
+
+
 def test_native_scalar_and_full_chat_counts_use_same_booked_tokenizer(make_config):
     cfg = profile(make_config)
     with CoreQ4Transport(factory=FakeBooking) as t:
