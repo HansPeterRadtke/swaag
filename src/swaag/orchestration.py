@@ -1183,12 +1183,11 @@ class OrchestrationManager:
     def _start_ready_locked(self, plan_id: str) -> list[str]:
         """Start every mechanically runnable node, ordered by configured priority."""
         plan = self.store.get_plan(plan_id)
-        with self.store._connect() as connection:
-            queued = connection.execute("SELECT 1 FROM orchestration_backlog WHERE plan_id=? AND state IN ('pending','held')", (plan_id,)).fetchone()
-        if queued is not None:
-            return []  # Idle dispatcher owns queued starts; cancel backlog before an immediate start.
         if plan.status in {"completed", "canceled"}:
             return []
+        from swaag.background_work import background_start_allowed
+        if not background_start_allowed(self.store, plan_id):
+            return []  # Preserve queued/blocked authority and prior dispatch identity.
         if plan.status == "draft":
             validation = self.validate_plan(plan_id)
             if not validation["valid"]:
@@ -1263,6 +1262,8 @@ class OrchestrationManager:
             runnable = admitted
         started: list[str] = []
         for node in runnable:
+            if not background_start_allowed(self.store, plan_id):
+                break
             model_key = (node.get("model_key") or "default").strip() or "default"
             manager = self._worker_manager(model_key)
             if manager is None:
@@ -1297,6 +1298,10 @@ class OrchestrationManager:
                 )
             worker = manager.store.get(worker_id)
             if worker.status == "created":
+                # Creation and admission are separate durable operations.
+                # A lost original source after creation cannot start it.
+                if not background_start_allowed(self.store, plan_id):
+                    break
                 manager.start(worker_id)
                 self.store.set_node_state(plan_id, node["node_id"], "queued")
                 started.append(worker_id)

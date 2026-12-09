@@ -10,6 +10,35 @@ Background work uses existing orchestration plans and workers. It does not inven
 
 The enqueue transaction stores the authorization event hash and reviewed plan revision. Missing sources, non-user sources, invalid/empty plans, bound workers, and queue overflow fail closed. Interpreting the user's scope remains a model responsibility: citing any user message does not make unrelated work authorized. A later plan revision holds the entry until the current plan is reviewed and explicitly queued again. Exact enqueue retries are idempotent.
 
+Before a background dispatch is committed, the dispatcher reacquires the
+canonical source's existing control lock and verifies the exact original
+nonempty user message, sequence, session and hash, the current plan
+revision and unbound draft, and the separately recorded enqueue event.
+A missing, corrupt or replaced source or inconsistent enqueue receipt
+holds the original pending entry without a dispatch. An ordinary valid
+append or verified archive of that same source does not revoke it.
+Exact enqueue retries also require the original hash and receipt.
+A lost or replaced backlog row cannot turn a recorded backlog plan
+into an ordinary immediate start. Verified cancellation of an unstarted
+queue entry still permits a separate explicit immediate start.
+
+A committed background dispatch is a spent queue receipt, not proof of
+successful work. The original authority and the recorded enqueue/dispatch
+events are checked again by ordinary worker admission, including restart
+recovery and successor starts. If they cannot be verified, the receipt
+moves to `dispatch_blocked`, preserving its original identity and recording
+one refusal. It remains visible in backlog inspection but cannot be queued
+again or canceled as an unstarted queue entry. Existing workers are not
+automatically canceled, and no new worker start is permitted; ordinary
+plan cancellation is still available. A valid claim may be followed by
+a refusal at worker admission, so the returned plan identity is not proof
+of a started worker. These are cooperating canonical-source and durable
+receipt checks, not a transaction spanning every filesystem, provider or
+worker process, a cryptographic defense against arbitrary replacement of
+all state, or an assessment of semantic user intent. The current policy
+for explicitly authorized changes to already running plans is unchanged.
+
+
 `communication.idle_work_mode` has three explicit behaviors and defaults to `finish_only`. In `finish_only`, queued work persists but nothing starts automatically after foreground work ends. `authorized_backlog` dispatches only plans already authorized by a recorded user message. `autonomous_continue` is the stronger explicit keep-working mode from the recordings: it first drains any authorized backlog, then, only while the system is otherwise idle, may ask the orchestrator model for one additional history-grounded useful task. The model may decline. Generated work must be grounded in durable conversation/history, known projects, unresolved questions, or demonstrated goals; must respect explicit stop/pause and project boundaries; and is never represented as a user-authored request. High-impact/destructive, purchase/financial, publication, messaging, security-sensitive, or similarly consequential work requires clear autonomous authorization evidence rather than merely being a plausible idea.
 
 The dispatcher defers while any plan is active, any worker is queued/working/canceling/waiting for input, a communication request is queued/processing, or a direct runtime turn has an active marker. Authorized backlog work always precedes generated work. Autonomous generation creates at most one ordinary durable orchestration plan at a time, records an `autonomous_work_generated` event containing its objective, worker objective, and rationale, and then uses the existing worker/model scheduler. `communication.autonomous_idea_interval_seconds` defaults to 300 seconds and prevents repeated idle model calls when no useful task is found. A newly active plan itself suppresses further autonomous generation until it stops being foreground work.

@@ -279,3 +279,211 @@ def test_non_autonomous_modes_never_call_idea_generator(tmp_path):
         assert backlog.dispatch_once() is None
         assert calls == []
         assert workers.created == []
+
+
+def _replace_authorization(tmp_path, state, event):
+    """Replace only the disposable fixture's fully verified source and index."""
+    from swaag.events import compute_event_hash
+    from swaag.utils import stable_json_dumps
+    history=HistoryStore(tmp_path)
+    rows=history.read_history(state.session_id)
+    # The returned append object can acquire message provenance metadata
+    # when projected into runtime state. Read the actual canonical bytes,
+    # and compare the durable identity rather than that mutable projection.
+    original=rows[-1]
+    assert (original.id,original.hash,original.sequence)==(event.id,event.hash,event.sequence)
+    changed=replace(original, payload={"message":{**original.payload["message"],
+        "content":"Synthetic replacement, not the original authority."}}, hash="")
+    changed.hash=compute_event_hash(changed)
+    assert changed.hash!=original.hash
+    rows[-1]=changed
+    history.history_path(state.session_id).write_text(
+        "".join(stable_json_dumps(asdict(row))+"\n" for row in rows))
+    with history._sqlite_connect() as db:
+        db.execute("DELETE FROM events_fts WHERE session_id=?",(state.session_id,))
+        db.execute("DELETE FROM events WHERE session_id=?",(state.session_id,))
+        for row in rows:
+            history._sqlite_insert_event(db,row)
+    assert history.read_history(state.session_id)[-1]==changed
+    return changed
+
+
+def _backlog_row(manager, plan_id):
+    with manager.store._connect() as db:
+        row=db.execute("SELECT * FROM orchestration_backlog WHERE plan_id=?",(plan_id,)).fetchone()
+        return dict(row) if row is not None else None
+
+
+@pytest.mark.parametrize("damage", ["missing_source","corrupt_source","valid_replacement",
+    "wrong_row_hash","missing_enqueue_event","changed_enqueue_event"])
+def test_dispatch_refuses_lost_original_authorization(tmp_path,damage):
+    workers,manager,backlog,state,event=setup(tmp_path)
+    plan_id=plan(manager)
+    original=enqueue(backlog,plan_id,state,event)
+    history=HistoryStore(tmp_path)
+    path=history.history_path(state.session_id)
+    if damage=="missing_source":
+        path.unlink()
+    elif damage=="corrupt_source":
+        with path.open("ab") as out:out.write(b"not a canonical event\n")
+    elif damage=="valid_replacement":
+        _replace_authorization(tmp_path,state,event)
+    else:
+        with manager.store._connect() as db:
+            if damage=="wrong_row_hash":
+                db.execute("UPDATE orchestration_backlog SET authorization_event_hash=? WHERE plan_id=?",("0"*64,plan_id))
+            elif damage=="missing_enqueue_event":
+                db.execute("DELETE FROM orchestration_events WHERE plan_id=? AND event_type='background_work_enqueued'",(plan_id,))
+            else:
+                db.execute("UPDATE orchestration_events SET payload_json='{}' WHERE plan_id=? AND event_type='background_work_enqueued'",(plan_id,))
+    before=path.read_bytes() if path.exists() else None
+    assert backlog.dispatch_once() is None
+    row=_backlog_row(manager,plan_id)
+    assert row["state"]=="held"
+    assert row["authorization_event_sequence"]==original["authorization_event_sequence"]
+    assert row["authorized_revision"]==original["authorized_revision"]
+    assert manager.store.get_plan(plan_id).status=="draft"
+    assert workers.created==[] and manager.start_ready(plan_id)==[]
+    snapshot=manager.store.snapshot(plan_id)
+    assert [e["event_type"] for e in snapshot["events"]].count("background_work_held")==1
+    assert not any(e["event_type"]=="background_work_dispatched" for e in snapshot["events"])
+    assert backlog.dispatch_once() is None
+    assert manager.store.snapshot(plan_id)==snapshot
+    assert (path.read_bytes() if path.exists() else None)==before
+
+
+@pytest.mark.parametrize("damage", ["missing_source","missing_dispatch_event","missing_enqueue_event"])
+def test_crash_recovery_does_not_start_with_unverified_original(tmp_path,monkeypatch,damage):
+    workers,manager,backlog,state,event=setup(tmp_path)
+    plan_id=plan(manager)
+    enqueue(backlog,plan_id,state,event)
+    def crash(_):raise RuntimeError("after claim")
+    monkeypatch.setattr(manager,"advance",crash)
+    with pytest.raises(RuntimeError,match="after claim"):
+        backlog.dispatch_once()
+    original=_backlog_row(manager,plan_id)
+    assert original["state"]=="dispatched"
+    if damage=="missing_source":
+        HistoryStore(tmp_path).history_path(state.session_id).unlink()
+    else:
+        kind="background_work_dispatched" if damage=="missing_dispatch_event" else "background_work_enqueued"
+        with manager.store._connect() as db:
+            db.execute("DELETE FROM orchestration_events WHERE plan_id=? AND event_type=?",(plan_id,kind))
+    restarted=OrchestrationManager(workers,store=OrchestrationStore(tmp_path))
+    restarted.advance_active_plans()
+    restarted.advance_active_plans()
+    row=_backlog_row(restarted,plan_id)
+    assert row["state"]=="dispatch_blocked" and workers.created==[]
+    assert all(row[k]==original[k] for k in ("authorized_revision","authorization_session_id",
+        "authorization_event_sequence","authorization_event_hash","created_at"))
+    snap=restarted.store.snapshot(plan_id)
+    assert sum(e["event_type"]=="background_work_dispatch_blocked" for e in snap["events"])==1
+    assert all(n["worker_id"] is None for n in snap["nodes"])
+    assert not BackgroundWork(restarted).cancel(plan_id)
+    assert restarted.start_ready(plan_id)==[]
+
+
+def test_recovery_with_missing_backlog_row_never_treats_plan_as_ordinary(tmp_path,monkeypatch):
+    workers,manager,backlog,state,event=setup(tmp_path)
+    plan_id=plan(manager)
+    enqueue(backlog,plan_id,state,event)
+    def crash(_):raise RuntimeError("after claim")
+    monkeypatch.setattr(manager,"advance",crash)
+    with pytest.raises(RuntimeError,match="after claim"):
+        backlog.dispatch_once()
+    with manager.store._connect() as db:
+        db.execute("DELETE FROM orchestration_backlog WHERE plan_id=?",(plan_id,))
+    restarted=OrchestrationManager(workers,store=OrchestrationStore(tmp_path))
+    assert restarted.start_ready(plan_id)==[]
+    assert workers.created==[] and _backlog_row(restarted,plan_id) is None
+
+
+def test_exact_pending_retry_requires_original_hash(tmp_path):
+    workers,manager,backlog,state,event=setup(tmp_path)
+    plan_id=plan(manager)
+    original=enqueue(backlog,plan_id,state,event)
+    changed=_replace_authorization(tmp_path,state,event)
+    with pytest.raises(ValueError,match="cancel the queued"):
+        enqueue(backlog,plan_id,state,changed)
+    assert _backlog_row(manager,plan_id)==original and workers.created==[]
+
+
+def test_original_authority_is_rechecked_before_start_after_worker_creation(tmp_path,monkeypatch):
+    workers,manager,backlog,state,event=setup(tmp_path)
+    plan_id=plan(manager)
+    enqueue(backlog,plan_id,state,event)
+    create=workers.create
+    def create_then_lose_source(*args,**kwargs):
+        worker=create(*args,**kwargs)
+        HistoryStore(tmp_path).history_path(state.session_id).unlink()
+        return worker
+    monkeypatch.setattr(workers,"create",create_then_lose_source)
+    backlog.dispatch_once()
+    assert len(workers.created)==1
+    assert list(workers.store.items.values())[0].status=="created"
+    assert _backlog_row(manager,plan_id)["state"]=="dispatch_blocked"
+    assert manager.start_ready(plan_id)==[]
+    assert list(workers.store.items.values())[0].status=="created"
+
+
+def test_lost_authority_does_not_release_successor_or_cancel_existing_worker(tmp_path):
+    workers,manager,backlog,state,event=setup(tmp_path)
+    p=manager.create_plan("Two sequential checks",scheduling_mode="sequential")
+    first=manager.add_worker(p.plan_id,"First check")
+    second=manager.add_worker(p.plan_id,"Second check")
+    manager.add_dependency(p.plan_id,first,second)
+    enqueue(backlog,p.plan_id,state,event)
+    assert backlog.dispatch_once()==p.plan_id
+    worker_id=next(iter(workers.store.items))
+    assert workers.store.items[worker_id].status=="queued"
+    HistoryStore(tmp_path).history_path(state.session_id).unlink()
+    workers.store.items[worker_id]=replace(workers.store.items[worker_id],status="completed",result="first result")
+    manager.advance(p.plan_id)
+    assert workers.created==["First check"] and workers.canceled==[]
+    assert _backlog_row(manager,p.plan_id)["state"]=="dispatch_blocked"
+    snap=manager.store.snapshot(p.plan_id)
+    assert next(n for n in snap["nodes"] if n["node_id"]==first)["state"]=="completed"
+    assert next(n for n in snap["nodes"] if n["node_id"]==second)["worker_id"] is None
+
+
+def test_original_authority_survives_verified_archive_and_append(tmp_path):
+    workers,manager,backlog,state,event=setup(tmp_path)
+    plan_id=plan(manager)
+    original=enqueue(backlog,plan_id,state,event)
+    history=HistoryStore(tmp_path)
+    history.record_event(state,"error",{"operation":"fixture","error_type":"Fixture","error":"unrelated append"})
+    history.archive_session(state.session_id,remove_active=True)
+    assert history.read_history(state.session_id)[event.sequence-1].hash==event.hash
+    assert backlog.dispatch_once()==plan_id
+    assert workers.created==["Inspect the repository"]
+    row=_backlog_row(manager,plan_id)
+    assert row["state"]=="dispatched" and row["authorization_event_hash"]==original["authorization_event_hash"]
+
+
+def test_verified_canceled_queue_can_be_explicitly_started_but_forged_cancel_cannot(tmp_path):
+    workers,manager,backlog,state,event=setup(tmp_path)
+    valid,bad=plan(manager),plan(manager)
+    enqueue(backlog,valid,state,event)
+    enqueue(backlog,bad,state,event)
+    with manager.store._connect() as db:
+        db.execute("UPDATE orchestration_backlog SET state='canceled' WHERE plan_id=?",(bad,))
+    assert manager.start_ready(bad)==[]
+    assert backlog.cancel(valid)
+    assert len(manager.start_ready(valid))==1
+    assert workers.created==["Inspect the repository"]
+
+
+def test_spent_background_dispatch_cannot_be_requeued_with_missing_row(tmp_path,monkeypatch):
+    workers,manager,backlog,state,event=setup(tmp_path)
+    plan_id=plan(manager)
+    enqueue(backlog,plan_id,state,event)
+    def crash(_):raise RuntimeError("after claim")
+    monkeypatch.setattr(manager,"advance",crash)
+    with pytest.raises(RuntimeError,match="after claim"):
+        backlog.dispatch_once()
+    with manager.store._connect() as db:
+        db.execute("DELETE FROM orchestration_backlog WHERE plan_id=?",(plan_id,))
+        db.execute("UPDATE orchestration_plans SET status='draft' WHERE plan_id=?",(plan_id,))
+    with pytest.raises(ValueError,match="prior background dispatch"):
+        enqueue(backlog,plan_id,state,event)
+    assert workers.created==[] and _backlog_row(manager,plan_id) is None
