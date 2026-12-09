@@ -28,6 +28,7 @@ from swaag.delegated_tools import DelegatedToolInputRequired
 from swaag.preemption import ModelCallStateChanged, RunCancellationRequested
 from swaag.runtime import AgentRuntime
 from swaag.history import recorded_model_replay_failure
+from swaag.events import HISTORY_DELETION_GAP
 from swaag.scheduler import WakeupStore
 from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
@@ -413,10 +414,29 @@ class WorkerStore:
         session_id: str,
         events: Iterable[HistoryEvent],
     ) -> list[WorkerEvent]:
-        """Atomically advance a history cursor and link stream-worthy source events."""
+        """Project a verified, contiguous canonical slice without skipping events.
+
+        The caller supplies authoritative events from HistoryStore. This
+        boundary checks their session, sequence and within-batch linkage,
+        not their original payload authority. An overlapping batch is
+        permitted for concurrent readers, but already projected references
+        must match exactly; an inconsistent cursor is not repaired here.
+        """
         source_events = list(events)
         if not source_events:
             return []
+        previous = None
+        for source in source_events:
+            if (not isinstance(source, HistoryEvent)
+                    or source.session_id != session_id
+                    or type(source.sequence) is not int or source.sequence < 1
+                    or source.event_type == HISTORY_DELETION_GAP
+                    or (source.sequence == 1 and source.prev_hash is not None)
+                    or (previous is not None and (
+                        source.sequence != previous.sequence + 1
+                        or source.prev_hash != previous.hash))):
+                raise ValueError("Worker history slice is mixed, gapped or reordered")
+            previous = source
         appended: list[WorkerEvent] = []
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -425,57 +445,73 @@ class WorkerStore:
             ).fetchone()
             if row is None:
                 raise FileNotFoundError(f"Unknown worker: {worker_id}")
-            if str(row[0]) != session_id:
+            if row[0] != session_id:
                 raise ValueError(f"Worker {worker_id} does not own session {session_id}")
             cursor_row = connection.execute(
-                "SELECT through_sequence FROM worker_history_cursors WHERE worker_id=?",
+                "SELECT session_id,through_sequence FROM worker_history_cursors WHERE worker_id=?",
                 (worker_id,),
             ).fetchone()
-            through_sequence = 0 if cursor_row is None else int(cursor_row[0])
+            through_sequence = 0 if cursor_row is None else cursor_row["through_sequence"]
+            if (type(through_sequence) is not int or through_sequence < 0
+                    or cursor_row is not None and cursor_row["session_id"] != session_id):
+                raise RuntimeError("Worker history cursor identity is inconsistent")
+            if source_events[0].sequence > through_sequence + 1:
+                raise ValueError("Worker history slice skips its cursor")
+            # Read the existing link range once, rather than issuing a
+            # database query for every non-stream event in a large slice.
+            existing_by_sequence = {}
+            for linked_row in connection.execute(
+                """
+                SELECT l.history_sequence,l.session_id,l.history_event_id,l.history_event_hash,
+                       e.worker_id,e.event_type,e.timestamp,e.payload_json
+                FROM worker_history_links l
+                LEFT JOIN worker_events e ON e.event_id=l.worker_event_id
+                WHERE l.worker_id=? AND l.history_sequence BETWEEN ? AND ?
+                """,
+                (worker_id, source_events[0].sequence, source_events[-1].sequence),
+            ):
+                existing_by_sequence.setdefault(linked_row[0], []).append(tuple(linked_row)[1:])
             for source in source_events:
-                source_sequence = int(source.sequence)
+                source_sequence = source.sequence
+                expected = {
+                    "session_id": session_id,
+                    "history_sequence": source_sequence,
+                    "history_event_id": source.id,
+                    "history_event_hash": source.hash,
+                    "history_event_type": source.event_type,
+                }
+                existing = existing_by_sequence.get(source_sequence, ())
+                stream_worthy = source.event_type in WORKER_STREAM_EVENT_TYPES
                 if source_sequence <= through_sequence:
+                    if not stream_worthy:
+                        if existing:
+                            raise RuntimeError("Unexpected worker history link within cursor")
+                    elif (len(existing) != 1
+                            or tuple(existing[0]) != (
+                                session_id, source.id, source.hash, worker_id,
+                                "worker_history_event", source.timestamp,
+                                stable_json_dumps(expected, indent=None))):
+                        raise RuntimeError("Existing worker history reference differs from verified slice")
                     continue
-                if source.event_type in WORKER_STREAM_EVENT_TYPES:
-                    existing = connection.execute(
+                if existing:
+                    raise RuntimeError("Worker history link exists beyond cursor")
+                if stream_worthy:
+                    linked = self._append_event(
+                        connection, worker_id, "worker_history_event",
+                        expected, timestamp=source.timestamp,
+                    )
+                    connection.execute(
                         """
-                        SELECT 1 FROM worker_history_links
-                        WHERE worker_id=? AND session_id=? AND history_sequence=?
+                        INSERT INTO worker_history_links(
+                            worker_id, session_id, history_sequence,
+                            history_event_id, history_event_hash, worker_event_id
+                        ) VALUES (?, ?, ?, ?, ?, ?)
                         """,
-                        (worker_id, session_id, source_sequence),
-                    ).fetchone()
-                    if existing is None:
-                        linked = self._append_event(
-                            connection,
-                            worker_id,
-                            "worker_history_event",
-                            {
-                                "session_id": session_id,
-                                "history_sequence": source_sequence,
-                                "history_event_id": str(source.id),
-                                "history_event_hash": str(source.hash),
-                                "history_event_type": str(source.event_type),
-                            },
-                            timestamp=str(source.timestamp),
-                        )
-                        connection.execute(
-                            """
-                            INSERT INTO worker_history_links(
-                                worker_id, session_id, history_sequence,
-                                history_event_id, history_event_hash, worker_event_id
-                            ) VALUES (?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                worker_id,
-                                session_id,
-                                source_sequence,
-                                str(source.id),
-                                str(source.hash),
-                                linked.event_id,
-                            ),
-                        )
-                        appended.append(linked)
-                through_sequence = max(through_sequence, source_sequence)
+                        (worker_id, session_id, source_sequence, source.id,
+                         source.hash, linked.event_id),
+                    )
+                    appended.append(linked)
+                through_sequence = source_sequence
             connection.execute(
                 """
                 INSERT INTO worker_history_cursors(worker_id, session_id, through_sequence)

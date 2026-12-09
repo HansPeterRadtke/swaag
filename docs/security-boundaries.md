@@ -400,3 +400,17 @@ unimplemented. Current conservative bounds are 64 active journals,
 20,000 total journal events, 20,000 total execution rows and 64 MiB
 each for source journal bytes, encoded original rows and the new
 projection. The existing per-store snapshot size limit also applies.
+
+### Worker stream cursor integrity
+
+Ordinary worker history projection requires a contiguous, same-session
+slice supplied by the verified canonical history reader. A batch that
+skips the durable cursor, repeats, reorders or mixes events is refused
+without advancing the cursor. Overlapping slices from concurrent reads
+are permitted only when their existing stream links and linked worker
+event identities, types, timestamps and payloads exactly match the
+verified source. A link beyond the cursor or a damaged overlapping link
+is not silently adopted or repaired. All link additions and the cursor
+advance remain in one database transaction. This is a structural and
+existing-reference guard, not independent proof of a caller-supplied
+event's original content or repair of unseen pre-existing corruption.
