@@ -1,4 +1,5 @@
 """Model-free retirement and recovery checks on disposable control stores."""
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -70,7 +71,7 @@ def row(store, cid=CID):
 
 def backup(store, target):
     target.mkdir()
-    with sqlite3.connect(store.sqlite_history_path()) as src, sqlite3.connect(target/"history.sqlite3") as dst:
+    with closing(sqlite3.connect(store.sqlite_history_path())) as src, closing(sqlite3.connect(target/"history.sqlite3")) as dst:
         src.backup(dst)
 
 
@@ -298,7 +299,7 @@ def test_independent_restore_fence_checks_database_and_projection_copies(tmp_pat
     with pytest.raises(PrivacyRestoreError,match="incomplete"):
         require_control_retirement_fence(good,expected)
     stale.unlink()
-    with sqlite3.connect(good/"history.sqlite3") as db:
+    with closing(sqlite3.connect(good/"history.sqlite3")) as db, db:
         db.execute("DROP TRIGGER retired_control_immutable_insert")
     with pytest.raises(PrivacyRestoreError,match="write fences"):
         require_control_retirement_fence(good,expected)

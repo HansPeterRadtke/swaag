@@ -9,7 +9,8 @@ must quiesce writers and coordinate all other source/derivative stores.
 from __future__ import annotations
 
 import sqlite3
-from contextlib import contextmanager
+import stat
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -21,6 +22,7 @@ from swaag.control_retirement import (
 from swaag.embedding_index import _EMBEDDING_INDEX_MIGRATIONS
 from swaag.history import _HISTORY_INDEX_MIGRATIONS
 from swaag.orchestrator_operations import _OPERATION_MIGRATIONS, _TERMINAL_STATUSES
+from swaag.sqlite_schema import apply_sqlite_migrations
 from swaag.utils import validate_storage_identifier
 
 
@@ -107,41 +109,76 @@ class HistoryPrivacyFence:
             raise ValueError("invalid history privacy manifest") from exc
 
 
+# Bound verification of an offline derivative-store snapshot. Larger stores
+# require a separately designed bounded verification path, not implicit admission.
+_MAX_SNAPSHOT_BYTES = 192 * 1024 * 1024
+
+
+def _snapshot_stamp(path: Path) -> tuple:
+    if path.resolve() != path:
+        raise PrivacyRestoreError("candidate deletion-aware store is indirect")
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or not 0 < info.st_size <= _MAX_SNAPSHOT_BYTES):
+        raise PrivacyRestoreError("candidate deletion-aware store has unsupported extent or links")
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = path.with_name(path.name + suffix)
+        # Even an empty or dangling sidecar is outside the closed-file
+        # snapshot contract. Never checkpoint, repair, or ignore it here.
+        try:
+            sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        raise PrivacyRestoreError("candidate deletion-aware store has an SQLite sidecar")
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _schema_rows(db: sqlite3.Connection) -> tuple:
+    return tuple(tuple(row) for row in db.execute(
+        "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name"
+    ))
+
+
 @contextmanager
 def _snapshot(path: Path, migrations: tuple) -> Iterator[sqlite3.Connection]:
-    """Never migrate or create a missing candidate store during admission."""
-    if not path.is_file() or path.is_symlink():
-        raise PrivacyRestoreError("required deletion-aware candidate store is unavailable")
+    """Admit a bounded, closed SQLite snapshot without writing or creating sidecars.
+
+    The caller must independently quiesce all writers. These checks do not
+    establish cross-store atomicity, physical erasure, or general restore
+    authority. An unknown schema is not silently interpreted as safe.
+    """
+    path = path.absolute()
     try:
-        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
-    except (sqlite3.Error, OSError) as exc:
-        raise PrivacyRestoreError("candidate deletion-aware store could not be opened") from exc
-    try:
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA query_only=ON")
-        connection.execute("BEGIN")
-        if connection.execute("PRAGMA user_version").fetchone()[0] != len(migrations):
-            raise PrivacyRestoreError("unsupported deletion-aware candidate schema")
-        # A marker without the corresponding write fences is insufficient.
-        # Compare actual trigger definitions with the supported schema.
-        expected = {}
-        for statement in migrations[-1]:
-            normalized = " ".join(statement.split())
-            if normalized.startswith("CREATE TRIGGER "):
-                expected[normalized.split()[2]] = normalized
-        actual = {
-            row["name"]: " ".join(row["sql"].split())
-            for row in connection.execute(
-                "SELECT name,sql FROM sqlite_master WHERE type='trigger'")
-            if row["sql"]
-        }
-        if any(actual.get(name) != sql for name, sql in expected.items()):
-            raise PrivacyRestoreError("candidate deletion write fences are missing or changed")
-        yield connection
+        before = _snapshot_stamp(path)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("PRAGMA query_only=ON")
+            connection.execute("PRAGMA trusted_schema=OFF")
+            connection.execute("BEGIN")
+            if connection.execute("PRAGMA user_version").fetchone()[0] != len(migrations):
+                raise PrivacyRestoreError("unsupported deletion-aware candidate schema")
+            with closing(sqlite3.connect(":memory:")) as clean:
+                apply_sqlite_migrations(clean, store_name=path.name, migrations=migrations)
+                if _schema_rows(connection) != _schema_rows(clean):
+                    raise PrivacyRestoreError("candidate store schema or write fences differ")
+            pages = connection.execute("PRAGMA page_count").fetchone()[0]
+            page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+            if pages * page_size != before[4]:
+                raise PrivacyRestoreError("candidate database file extent is inconsistent")
+            if [tuple(row) for row in connection.execute("PRAGMA integrity_check")] != [("ok",)]:
+                raise PrivacyRestoreError("candidate database integrity failed")
+            if path.name == "history.sqlite3":
+                # FTS integrity-check uses a virtual-table command. Run it
+                # only against a private in-memory copy, never the source.
+                with closing(sqlite3.connect(":memory:")) as copy:
+                    connection.backup(copy)
+                    copy.execute("INSERT INTO events_fts(events_fts,rank) VALUES ('integrity-check',1)")
+            yield connection
+        if _snapshot_stamp(path) != before:
+            raise PrivacyRestoreError("candidate deletion-aware store changed during verification")
     except (sqlite3.Error, OSError) as exc:
         raise PrivacyRestoreError("candidate deletion fence could not be verified") from exc
-    finally:
-        connection.close()
 
 
 def capture_history_privacy_fence(root: Path) -> HistoryPrivacyFence:

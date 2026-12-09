@@ -65,7 +65,17 @@ candidate can be checked against an independently retained current fence:
 missing markers, changed terminal outcomes, residual payloads and missing
 write guards fail admission. Do not treat a manifest recovered from the same
 old snapshot as current authority. The caller must quiesce the relevant
-writers while capturing or checking a restore candidate. These primitives are
+writers while capturing or checking a restore candidate. The three
+deletion-aware SQLite stores require a bounded, closed, direct regular-file
+snapshot with no hard links or SQLite sidecars (even empty ones). Verification
+opens each file immutable/read-only, checks the exact supported schema and
+write fences against fresh in-memory migrations, checks page extent and
+integrity, and runs the history FTS integrity check only on an in-memory copy.
+Unsupported schemas, extra tables/columns/views, appended data and changes
+observed during verification are refused, not repaired. The size limit is
+192 MiB per store. This is not a cross-store atomicity or erasure guarantee;
+the caller remains responsible for complete authorized snapshot capture.
+These primitives are
 not exposed as an agent tool or user deletion command, do not erase canonical
 history, summaries, other derivatives, external provider copies, or backups,
 and are not yet integrated into every restore workflow. An already in-flight

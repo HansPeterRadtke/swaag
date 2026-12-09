@@ -1,4 +1,5 @@
 """Isolated deletion-component and restore-admission tests, not live erasure."""
+from contextlib import closing
 import hashlib
 import json
 import sqlite3
@@ -66,7 +67,7 @@ def complete(ledger, key, *, sid=SID, status="completed", text=MARKER):
 def backup_stores(source, destination):
     destination.mkdir()
     for name in ("derived_embeddings.sqlite3", "orchestrator_operations.sqlite3"):
-        with sqlite3.connect(source / name) as src, sqlite3.connect(destination / name) as dst:
+        with closing(sqlite3.connect(source / name)) as src, closing(sqlite3.connect(destination / name)) as dst:
             src.backup(dst)
 
 
@@ -282,7 +283,7 @@ def test_offline_restore_fence_rejects_pre_deletion_backup_and_preserves_control
     # Keep the new embedding exclusion but restore only the pre-deletion ledger.
     mixed=tmp_path/"mixed_backup"
     backup_stores(live,mixed)
-    with sqlite3.connect(old/"orchestrator_operations.sqlite3") as src, sqlite3.connect(mixed/"orchestrator_operations.sqlite3") as dst:
+    with closing(sqlite3.connect(old/"orchestrator_operations.sqlite3")) as src, closing(sqlite3.connect(mixed/"orchestrator_operations.sqlite3")) as dst:
         src.backup(dst)
     with pytest.raises(PrivacyRestoreError,match="restore retired"):
         require_history_privacy_fence(mixed,expected)
@@ -309,7 +310,7 @@ def test_restore_fence_rejects_missing_store_trigger_and_changed_outcome(tmp_pat
         require_history_privacy_fence(changed,fence)
     candidate=tmp_path/"missing_guard"
     backup_stores(live,candidate)
-    with sqlite3.connect(candidate/"derived_embeddings.sqlite3") as db:
+    with closing(sqlite3.connect(candidate/"derived_embeddings.sqlite3")) as db, db:
         db.execute("DROP TRIGGER embedding_excluded_insert")
     with pytest.raises(PrivacyRestoreError,match="write fences"):
         require_history_privacy_fence(candidate,fence)
@@ -324,3 +325,57 @@ def test_privacy_manifest_rejects_extra_payload_and_duplicate_identity():
         HistoryPrivacyFence.from_payload({**base,"embedding_exclusions":base["embedding_exclusions"]*2})
     with pytest.raises(ValueError):
         HistoryPrivacyFence.from_payload({**base,"embedding_exclusions":[{"session_id":SID,"sequence":True}]})
+
+
+@pytest.mark.parametrize("filename,table", [
+    ("derived_embeddings.sqlite3", "embeddings"),
+    ("orchestrator_operations.sqlite3", "operations"),
+    ("history.sqlite3", "control_messages"),
+])
+@pytest.mark.parametrize("mutation", ["table", "column", "view", "trailing", "hardlink"])
+def test_restore_rejects_unreviewed_database_content(tmp_path, filename, table, mutation):
+    from swaag.history_privacy import capture_control_retirement_fence
+    root = tmp_path / "candidate"
+    root.mkdir()
+    ledger = OrchestratorOperations(root)
+    index = DerivedEmbeddingIndex(root, Provider())
+    HistoryStore(root).create(config_fingerprint="fixture", model_base_url="http://fixture")
+    complete(ledger, "operation_fixture")
+    ledger.retire_terminal_payload("operation_fixture", expected_session_id=SID,
+                                   expected_status="completed")
+    index.purge_deleted_sequences(SID, [7])
+    capture = (capture_control_retirement_fence if filename == "history.sqlite3"
+               else capture_history_privacy_fence)
+    capture(root)
+    path = root / filename
+    if mutation == "trailing":
+        with path.open("ab") as out:
+            out.write(MARKER.encode())
+    elif mutation == "hardlink":
+        import os
+        os.link(path, tmp_path / "unreviewed-copy.sqlite3")
+    else:
+        with closing(sqlite3.connect(path)) as db, db:
+            if mutation == "table":
+                db.execute("CREATE TABLE unreviewed_copy(payload TEXT)")
+                db.execute("INSERT INTO unreviewed_copy VALUES (?)", (MARKER,))
+            elif mutation == "column":
+                db.execute(f"ALTER TABLE {table} ADD COLUMN unreviewed_payload TEXT DEFAULT '{MARKER}'")
+            else:
+                db.execute(f"CREATE VIEW unreviewed_copy AS SELECT '{MARKER}' AS payload")
+    before = {p.name: p.read_bytes() for p in root.glob("*.sqlite3*")}
+    with pytest.raises(PrivacyRestoreError):
+        capture(root)
+    assert before == {p.name: p.read_bytes() for p in root.glob("*.sqlite3*")}
+
+
+@pytest.mark.parametrize("suffix", ["-wal", "-shm", "-journal"])
+def test_restore_requires_closed_snapshot_even_with_empty_sidecar(tmp_path, suffix):
+    OrchestratorOperations(tmp_path)
+    DerivedEmbeddingIndex(tmp_path, Provider())
+    path = tmp_path / ("derived_embeddings.sqlite3" + suffix)
+    path.touch(exist_ok=False)
+    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    with pytest.raises(PrivacyRestoreError, match="sidecar"):
+        capture_history_privacy_fence(tmp_path)
+    assert before == {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
