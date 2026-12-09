@@ -78,3 +78,17 @@ def test_control_elapsed_is_measured_around_helper_attempt(make_config, monkeypa
             t.request(cfg, "GET", core.BASE + "/props")
         assert caught.value.control_observation.transport_elapsed_seconds == 2.375
         assert t.booking.calls == [("GET", "/props", None)]
+
+
+@pytest.mark.parametrize("bad", ["PRIVATE_DIAGNOSTIC", [], {}, True, 1])
+def test_control_phase_must_be_allowlisted(bad):
+    from swaag.model import BookedGenerationTransportObservation
+    with pytest.raises(ValueError):
+        MetadataControlObservation("unclassified", 1.0, control_phase=bad)
+    with pytest.raises(ValueError):
+        BookedGenerationTransportObservation(
+            elapsed_seconds=1.0, failure_kind="control_unverified",
+            control_failure_kind="unclassified", control_phase=bad)
+    with pytest.raises(ValueError):
+        BookedGenerationTransportObservation(
+            elapsed_seconds=1.0, control_phase="credential_issuance")

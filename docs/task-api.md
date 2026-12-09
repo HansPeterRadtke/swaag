@@ -510,6 +510,14 @@ The elapsed interval includes the metadata transport attempt, not a measured
 remote execution duration. No raw command, stderr, response body, credential
 or private exception text is persisted. This observation neither retries a
 control operation nor changes existing dispatch/admission guards.
+For an opaque failure while obtaining a parent-owned bundle credential,
+the exact local stage is also recorded: the binding read before credential
+issuance, credential issuance itself, or the binding read after issuance.
+The same fixed phase is available in booked generation transport evidence.
+Ordinary helper failures without a locally observed stage retain null.
+These observations do not disclose the remote reply, prove the underlying
+remote cause, grant a retry, or classify a previously dispatched generation.
+The attachment remains fenced immediately on any failed credential bracket.
 Successful HTTP status alone is not evidence of valid
 metadata: every booked native chat accounting observation requires the
 expected model alias and a positive integer live context limit. Explicit

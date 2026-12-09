@@ -40,8 +40,14 @@ class MetadataControlObservation:
 
     failure_kind: str
     transport_elapsed_seconds: float
+    control_phase: str | None = None
 
     def __post_init__(self) -> None:
+        if self.control_phase is not None and (
+                type(self.control_phase) is not str or self.control_phase not in {
+                    "binding_before_credential", "credential_issuance", "binding_after_credential",
+                }):
+            raise ValueError("Invalid metadata control phase")
         if type(self.failure_kind) is not str or self.failure_kind not in {
             "subprocess_timeout", "response_json_invalid", "response_encoding_invalid",
             "os_error", "subprocess_error", "value_or_type_error", "unclassified",
@@ -149,6 +155,7 @@ class BookedGenerationTransportObservation:
     http_status: int | None = None
     failure_kind: str | None = None
     control_failure_kind: str | None = None
+    control_phase: str | None = None
 
     def __post_init__(self):
         if (type(self.elapsed_seconds) not in (int, float)
@@ -200,8 +207,11 @@ class BookedGenerationTransportObservation:
             raise ValueError("Invalid booked transport failure kind")
         if (self.control_failure_kind is not None) != (self.failure_kind == "control_unverified"):
             raise ValueError("Unexpected booked transport control failure kind")
+        if self.control_phase is not None and self.control_failure_kind is None:
+            raise ValueError("Unexpected booked transport control phase")
         if self.control_failure_kind is not None:
-            MetadataControlObservation(self.control_failure_kind, self.elapsed_seconds)
+            MetadataControlObservation(self.control_failure_kind, self.elapsed_seconds,
+                                       control_phase=self.control_phase)
 
 
 def booked_transport_failure_fields(error: BaseException) -> dict[str, Any]:

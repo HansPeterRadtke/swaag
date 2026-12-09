@@ -140,14 +140,24 @@ def _managed_bundle_factory(base, binding):
             # issuance with fresh reads so a rebound generation cannot be
             # presented as the originally attached identity. No token is
             # persisted or returned to the caller of response().
+            phase = "binding_before_credential"
             try:
                 self.row = self._verified_row()
+                phase = "credential_issuance"
                 token = super().credential()
+                phase = "binding_after_credential"
                 self.row = self._verified_row()
-            except BaseException:
+            except BaseException as exc:
                 # A refusal or uncertain binding is terminal for this local
                 # attachment. Never recover by opening another booking.
                 self._bundle_detached = True
+                if (isinstance(exc, Exception) and len(exc.args) == 1
+                        and type(exc.args[0]) is str and exc.args[0] == "control_unverified"):
+                    # The exact locally invoked stage is known even if the
+                    # helper hides the remote reason. Keep only a fixed stage
+                    # and allowlisted cause kind, never the original reply.
+                    raise _ManagedBundleControlFailure(
+                        phase, _control_failure_kind(exc)) from None
                 raise
             return token
 
@@ -175,8 +185,14 @@ _METADATA_CONTROL_CODES = frozenset({
 })
 
 
-def _metadata_control_observation(exc, elapsed_seconds):
-    from swaag.model import MetadataControlObservation
+class _ManagedBundleControlFailure(RuntimeError):
+    def __init__(self, phase, failure_kind):
+        super().__init__("control_unverified")
+        self.phase = phase
+        self.failure_kind = failure_kind
+
+
+def _control_failure_kind(exc):
     # The installed helper deliberately hides private subprocess replies.
     # Inspect only the type of its explicit cause, never the command, output,
     # stderr, exception text or the implicit exception context.
@@ -197,7 +213,15 @@ def _metadata_control_observation(exc, elapsed_seconds):
         # The helper also uses this opaque code for nonzero exit, oversized
         # reply or an invalid envelope. Do not infer which occurred.
         kind = "unclassified"
-    return MetadataControlObservation(kind, elapsed_seconds)
+    return kind
+
+
+def _metadata_control_observation(exc, elapsed_seconds):
+    from swaag.model import MetadataControlObservation
+    if type(exc) is _ManagedBundleControlFailure:
+        return MetadataControlObservation(
+            exc.failure_kind, elapsed_seconds, control_phase=exc.phase)
+    return MetadataControlObservation(_control_failure_kind(exc), elapsed_seconds)
 
 
 def _metadata_failure(exc, method, path, *, elapsed_seconds):
@@ -311,6 +335,7 @@ class _Stream:
         self._http_status = None
         self._failure_kind = None
         self._control_failure_kind = None
+        self._control_phase = None
 
     def _phase(self, name, status=None):
         # Never inspect request arguments or response headers. Hold the lock
@@ -326,7 +351,8 @@ class _Stream:
             return BookedGenerationTransportObservation(
                 elapsed_seconds=round(time.monotonic() - self._started, 6),
                 http_status=self._http_status, failure_kind=self._failure_kind,
-                control_failure_kind=self._control_failure_kind, **self._phase_times,
+                control_failure_kind=self._control_failure_kind,
+                control_phase=self._control_phase, **self._phase_times,
             )
 
     def _observe_failure(self, error):
@@ -341,6 +367,10 @@ class _Stream:
                                   else diagnostic.reason_code)
             self._control_failure_kind = (
                 diagnostic.control_observation.failure_kind
+                if diagnostic.control_observation is not None else None
+            )
+            self._control_phase = (
+                diagnostic.control_observation.control_phase
                 if diagnostic.control_observation is not None else None
             )
 

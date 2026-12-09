@@ -488,6 +488,62 @@ def test_managed_bundle_generation_change_blocks_http_without_replay(make_config
     assert sum(op == "credential" for op, _ in t.booking.rpc_calls) == int(change == "after_credential")
 
 
+@pytest.mark.parametrize("fail_at,phase", [
+    (2, "binding_before_credential"),
+    (3, "credential_issuance"),
+    (4, "binding_after_credential"),
+])
+@pytest.mark.parametrize("request_kind", ["metadata", "generation"])
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_managed_bundle_control_failure_identifies_local_phase_without_retry(
+        make_config, fail_at, phase, request_kind, timed_out):
+    import subprocess
+    import traceback
+    from dataclasses import asdict
+    from swaag.model import ModelQ4MetadataError, ModelInferenceEffectUncertainError
+
+    class FailingBundle(_BundleFixtureHelper):
+        def rpc(self, op, args):
+            if len(self.rpc_calls) + 1 == fail_at:
+                self.rpc_calls.append((op, dict(args)))
+                if timed_out:
+                    raise RuntimeError("control_unverified") from subprocess.TimeoutExpired(
+                        ["PRIVATE_ARGV"], 35, output=b"PRIVATE_OUTPUT", stderr=b"PRIVATE_STDERR")
+                raise RuntimeError("control_unverified")
+            return super().rpc(op, args)
+
+    cfg = profile(make_config)
+    t = CoreQ4Transport(factory=FailingBundle, managed_bundle=_bundle_binding())
+    with t:
+        if request_kind == "metadata":
+            with pytest.raises(ModelQ4MetadataError) as caught:
+                LlamaCppClient(cfg).context_limit_resolution()
+            observation = caught.value.control_observation
+            assert caught.value.reason_code == "control_unverified"
+            assert observation.failure_kind == ("subprocess_timeout" if timed_out else "unclassified")
+        else:
+            stream = t.stream(cfg, BASE + "/v1/chat/completions", {"model": ALIAS}, timeout=60)
+            with pytest.raises(ModelInferenceEffectUncertainError) as caught:
+                stream.open()
+            observation = caught.value.transport_observation
+            assert observation.failure_kind == "control_unverified"
+            assert observation.control_failure_kind == ("subprocess_timeout" if timed_out else "unclassified")
+            assert observation.connection_factory_seconds is None
+            assert observation.request_started_seconds is None
+        assert observation.control_phase == phase
+        assert "PRIVATE_" not in json.dumps(asdict(observation))
+        assert "PRIVATE_" not in "".join(traceback.format_exception(caught.value))
+        assert len(t.booking.rpc_calls) == fail_at and not t.booking.calls
+        before = list(t.booking.rpc_calls)
+        # A detached attachment is not fresh permission. No retry or release.
+        with pytest.raises(ModelQ4MetadataError, match="active_booking_required"):
+            LlamaCppClient(cfg).context_limit_resolution()
+        assert t.booking.rpc_calls == before
+    assert t.booking.closed == 0
+    assert not any(op in ("request", "release") for op, _ in t.booking.rpc_calls)
+    assert t.cli_booking_observation()["local_detached"]
+
+
 def test_managed_bundle_binding_is_explicit_and_never_implicit_fallback():
     from swaag.core_q4 import ManagedBundleBinding
     with pytest.raises(ValueError):
