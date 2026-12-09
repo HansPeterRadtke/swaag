@@ -1109,3 +1109,61 @@ def test_booked_usage_rejection_fences_exact_orchestrator_receipt(make_config, f
             assert t.booking.calls == before
         finally:
             service.close()
+
+
+def test_packaged_core_q4_aligns_default_transport_and_hard_wall():
+    from importlib.resources import files, as_file
+    with as_file(files("swaag").joinpath("assets/core-q4.toml")) as path:
+        cfg = load_config([path], env={})
+    assert cfg.model.timeout_seconds == cfg.model.max_generation_wall_seconds == 600
+    assert cfg.model.max_retries == 0 and not cfg.model.cache_enabled
+    assert cfg.model.llama_cpp_idle_slot_wait_seconds == 0
+    contract = ContractSpec(name="bounded", mode="json_schema", json_schema={
+        "type":"object","properties":{"answer":{"type":"integer"}},
+        "required":["answer"],"additionalProperties":False,
+    })
+    with CoreQ4Transport(factory=FakeBooking) as transport:
+        client = LlamaCppClient(cfg)
+        for kind, prompt, max_tokens, live in (
+            ("action_terminal_response","small",32,False),
+            ("verification","small",32,False),
+            ("action_tool_call","x"*1201,256,True),
+        ):
+            policy=client.select_request_policy(contract=contract,kind=kind,
+                prompt=prompt,max_tokens=max_tokens,live_mode=live)
+            assert policy.effective_timeout_seconds == 600
+            stream=transport.stream(cfg,BASE+"/v1/chat/completions",
+                {"model":ALIAS},timeout=policy.effective_timeout_seconds)
+            assert stream.timeout == 600
+        # The existing absolute transport ceiling remains in force.
+        assert transport.stream(cfg,BASE+"/v1/chat/completions",
+            {"model":ALIAS},timeout=900).timeout==600
+        assert transport.booking.calls==[]
+
+
+def test_core_q4_explicit_shorter_policy_remains_effective(tmp_path):
+    from importlib.resources import files, as_file
+    override=tmp_path/"short.toml"
+    override.write_text("[model]\ntimeout_seconds=60\nstructured_timeout_seconds=80\n"
+                        "verification_timeout_seconds=90\nbenchmark_timeout_seconds=100\n"
+                        "max_generation_wall_seconds=150\n")
+    with as_file(files("swaag").joinpath("assets/core-q4.toml")) as path:
+        cfg=load_config([path,override],env={})
+    assert cfg.model.max_generation_wall_seconds==150
+    contract=ContractSpec(name="bounded",mode="json_schema",json_schema={
+        "type":"object","properties":{"answer":{"type":"integer"}},
+        "required":["answer"],"additionalProperties":False,
+    })
+    with CoreQ4Transport(factory=FakeBooking) as transport:
+        c=LlamaCppClient(cfg)
+        for kind,prompt,maximum,live,expected in (
+            ("action_terminal_response","small",32,False,80),
+            ("verification","small",32,False,90),
+            ("action_tool_call","x"*1201,256,True,100),
+        ):
+            policy=c.select_request_policy(contract=contract,kind=kind,prompt=prompt,
+                 max_tokens=maximum,live_mode=live)
+            assert policy.effective_timeout_seconds==expected
+            assert transport.stream(cfg,BASE+"/v1/chat/completions",
+                {"model":ALIAS},timeout=expected).timeout==expected
+        assert transport.booking.calls==[]

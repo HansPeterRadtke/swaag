@@ -14,6 +14,12 @@ context_limit = 16384
 remote_context_limit_fallback = 0
 cache_enabled = false
 max_retries = 0
+# A shared grant authorizes access, not an idle native slot. The single-slot
+# resident may queue a request behind other users. Align the default read
+# allowance with the existing hard generation wall; do not extend that wall,
+# retry uncertain requests, or silently change an explicit caller override.
+timeout_seconds = 600
+max_generation_wall_seconds = 600.0
 llama_cpp_idle_slot_wait_seconds = 0.0
 
 [context]

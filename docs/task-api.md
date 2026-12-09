@@ -241,6 +241,33 @@ performed. The current context capacity comes from the admitted resident's
 per-slot properties, rather than a larger advertised training context or
 a silent truncation to an old configured limit.
 
+The dedicated Q4 profile's default transport allowance is 600 seconds,
+matching the existing 600-second hard generation wall. This is a bounded
+wait for a shared resident, not a reservation of an idle model slot.
+Structured, verification and benchmark request policy takes the maximum
+of its per-kind allowance and the base timeout. Explicit caller overrides
+remain effective; the hard wall and the existing 600-second booked
+transport ceiling remain independent guards. Cancellation, exact admission,
+usage validation and no-replay behavior are unchanged. Neither the ordinary
+model profile nor Voice is changed.
+
+The December 9 recovery test used the previously installed controller and
+an explicit equivalent 600-second transport/wall policy. Its distinct
+tool-free typed-terminal worker returned the correct integer sum in one
+original native request. The response headers arrived after 153.829 seconds,
+first token after 158.03, generation completed after 158.72 and worker
+completed after 206.207 seconds. The 25 canonical events, SQL and FTS
+records, final typed result and both earlier unknown-outcome journals were
+independently checked. Native service logs showed one slot and long
+competing jobs during the earlier failure windows; a late native task had
+the first failed request's exact input-token count, but historical logs did
+not carry the client's request identity. This supports queue contention
+as a cause, not an exact attribution or a universal latency guarantee.
+A new no-action success does not establish live delegation, in-flight
+cancellation, or release of the parent booking; those require their own
+observed outcomes. No model or shared service was restarted.
+
+
 For a broker-managed Nitro CPU job that also needs the Q4 resident, an
 explicit Python-only `ManagedBundleBinding(booking_id, request_key, generation)`
 can be supplied to `CoreQ4Transport(managed_bundle=binding)`. This attaches to
