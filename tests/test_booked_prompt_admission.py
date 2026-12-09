@@ -80,6 +80,58 @@ def test_native_template_and_capacity_are_bound_to_protocol(make_config):
         assert not any(path == "/v1/chat/completions" for _, path in t.booking.calls)
 
 
+def test_booked_render_brackets_tokenization_once_and_dispatch_reads_fresh(make_config):
+    with CoreQ4Transport(factory=MetadataOnly) as t:
+        c = LlamaCppClient(profile(make_config))
+        rendering = c.render_chat_prompt(MESSAGES)
+        assert t.booking.calls == [
+            ("GET", "/v1/models"), ("GET", "/props"),
+            ("POST", "/apply-template"), ("POST", "/tokenize"),
+            ("GET", "/props"), ("GET", "/v1/models"),
+        ]
+        p, h = rendering["prompt"], rendering["prompt_protocol_sha256"]
+        assert rendering["input_token_count"] == "3"
+        report = BudgetReport(context_limit=16384,input_tokens=3,reserved_response_tokens=32,
+                   safety_margin_tokens=16,required_tokens=51,non_context_tokens=0,
+                   fits=True,exact=True,breakdown=[])
+        request = c.build_completion_request(p,max_tokens=32,contract=CONTRACT,messages=MESSAGES)
+        c.verify_booked_prompt_accounting(p,h,report)
+        assert len(t.booking.calls)==6
+        c.verify_booked_dispatch(p,h,report,request)
+        assert t.booking.calls[6:]==[("GET","/v1/models"),("GET","/props")]
+        # A new rendering is never admitted on an old observation.
+        t.booking.count=7
+        fresh=c.render_chat_prompt(MESSAGES)
+        assert fresh["input_token_count"]=="7"
+        assert t.booking.calls[8:]==t.booking.calls[:6]
+        with pytest.raises(ModelQ4MetadataError,match="metadata_token_budget_changed"):
+            c.verify_booked_dispatch(p,h,report,request)
+        assert len(t.booking.calls)==14
+
+
+@pytest.mark.parametrize("phase", range(6))
+def test_every_bookend_transport_failure_invalidates_prior_render(make_config, phase):
+    class FaultAtRequest(MetadataOnly):
+        fail_at=None
+        @contextlib.contextmanager
+        def response(self,path,body=None,*,method,timeout):
+            if self.fail_at==len(self.calls):
+                self.calls.append((method,path))
+                raise RuntimeError("control_unverified")
+            with super().response(path,body,method=method,timeout=timeout) as response:
+                yield response
+    with CoreQ4Transport(factory=FaultAtRequest) as t:
+        c=LlamaCppClient(profile(make_config))
+        original=c.render_chat_prompt(MESSAGES)
+        key=hashlib.sha256(original["prompt"].encode()).hexdigest()
+        assert key in c._remote_prompt_tokens and key in c._booked_prompt_observations
+        t.booking.fail_at=len(t.booking.calls)+phase
+        with pytest.raises(ModelQ4MetadataError,match="control_unverified"):
+            c.render_chat_prompt(MESSAGES)
+        assert key not in c._remote_prompt_tokens and key not in c._booked_prompt_observations
+        assert t.booking.calls[-1][1]!="/v1/chat/completions"
+
+
 def test_failed_rerender_cannot_leave_exact_prompt_count(make_config):
     with CoreQ4Transport(factory=MetadataOnly) as t:
         c = LlamaCppClient(profile(make_config))

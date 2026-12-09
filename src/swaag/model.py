@@ -863,8 +863,8 @@ class LlamaCppClient:
         messages: list[dict[str, str]],
         *,
         llama_root: str,
-        expected_booked_native_identity: str | None = None,
-    ) -> tuple[int, int | None]:
+        booked_before: tuple[str, int] | None = None,
+    ) -> tuple[int, int | None, str]:
         """Count the exact llama.cpp native chat serialization, with identity checks.
 
         The remote /tokenize API on llama.cpp accepts `content`, NOT a list
@@ -927,11 +927,17 @@ class LlamaCppClient:
             }, indent=None))
             return identity, n_ctx
 
-        identity_before, capacity = props_identity()
-        if (self.booked_transport is not None
-                and identity_before != expected_booked_native_identity):
-            raise ModelQ4MetadataError(method="GET", path="/props",
-                                       reason_code="metadata_chat_identity_changed")
+        if self.booked_transport is not None:
+            # The outer protocol snapshot just read the catalogue and /props,
+            # in that order. Borrow its fresh native observation only within
+            # this synchronous serialization. The final /props read below
+            # must still match it; no observation survives across renderings.
+            if booked_before is None:
+                raise ModelQ4MetadataError(method="GET", path="/props",
+                                           reason_code="metadata_booked_accounting_unavailable")
+            identity_before, capacity = booked_before
+        else:
+            identity_before, capacity = props_identity()
         messages = self._booked_chat_messages(messages)
         rendered = request_json("POST", "/apply-template", {
             "messages": messages,
@@ -962,7 +968,7 @@ class LlamaCppClient:
         if identity_after != identity_before or capacity_after != capacity:
             raise invalid("GET", "/props", "metadata_chat_identity_changed",
                           "Native llama.cpp chat template changed during token counting")
-        return count, capacity
+        return count, capacity_after, identity_after
 
     def _remote_tokenize_messages(
         self,
@@ -1143,15 +1149,47 @@ class LlamaCppClient:
             raise ModelClientError(f"Model props contain invalid n_ctx: {n_ctx!r}")
         return int(n_ctx)
 
-    def _prompt_protocol_identity(self) -> dict[str, str]:
-        template_identity = ({"chat_template_kwargs_sha256": sha256_text(
+    def _prompt_template_identity(self) -> dict[str, str]:
+        return ({"chat_template_kwargs_sha256": sha256_text(
             stable_json_dumps(self.config.model.chat_template_kwargs, indent=None))}
             if self.config.model.chat_template_kwargs else {})
+
+    def _chat_protocol_identity(
+        self, model: dict[str, Any], *, booked_native: tuple[str, int] | None = None,
+    ) -> dict[str, str]:
+        """Construct the protocol identity from observations made by the caller."""
+        template_identity = self._prompt_template_identity()
         if self.booked_transport is not None:
-            template_identity["booked_message_encoding"] = "lossless_boundary_envelope_v1"
+            if booked_native is None:
+                raise ModelQ4MetadataError(method="GET", path="/props",
+                                           reason_code="metadata_booked_accounting_unavailable")
+            native_identity, capacity = booked_native
+            template_identity.update(
+                booked_message_encoding="lossless_boundary_envelope_v1",
+                booked_native_props_sha256=native_identity,
+                booked_context_limit=str(capacity),
+            )
+        elif booked_native is not None:
+            raise ModelClientError("Unexpected booked metadata on ordinary chat transport")
+        return {
+            **template_identity,
+            "serialization": "provider_opaque_openai_chat_v1",
+            "thinking_mode": self.config.model.thinking_mode,
+            "model_metadata_sha256": sha256_text(
+                stable_json_dumps(stable_openai_model_metadata(model), indent=None)
+            ),
+            "model_alias": str(model.get("id", "")),
+            "configured_model_identity": self.config.model.model_identity.strip(),
+            "completion_endpoint": completion_url(
+                self.config.model.base_url,
+                self.config.model.completion_endpoint,
+            ),
+        }
+
+    def _prompt_protocol_identity(self) -> dict[str, str]:
         if self._uses_chat_transport:
             model = self._remote_model()
-            stable_model = stable_openai_model_metadata(model)
+            native = None
             if self.booked_transport is not None:
                 root = self._private_llama_chat_root()
                 if root is None:
@@ -1163,25 +1201,11 @@ class LlamaCppClient:
                     **self._request_headers_kwargs())
                 try:
                     response.raise_for_status()
-                    native_identity, capacity = self._booked_native_props_identity(response.json())
+                    native = self._booked_native_props_identity(response.json())
                 finally:
                     response.close()
-                template_identity.update(booked_native_props_sha256=native_identity,
-                                         booked_context_limit=str(capacity))
-            return {
-                **template_identity,
-                "serialization": "provider_opaque_openai_chat_v1",
-                "thinking_mode": self.config.model.thinking_mode,
-                "model_metadata_sha256": sha256_text(
-                    stable_json_dumps(stable_model, indent=None)
-                ),
-                "model_alias": str(model.get("id", "")),
-                "configured_model_identity": self.config.model.model_identity.strip(),
-                "completion_endpoint": completion_url(
-                    self.config.model.base_url,
-                    self.config.model.completion_endpoint,
-                ),
-            }
+            return self._chat_protocol_identity(model, booked_native=native)
+        template_identity = self._prompt_template_identity()
         response = self._get(
             f"{self._base}/props",
             timeout=(
@@ -1280,16 +1304,27 @@ class LlamaCppClient:
         token_count = ""
         tokenizer_context_limit = ""
         token_strategy = "conservative_estimator_required"
+        booked_after = None
         try:
             llama_root = self._private_llama_chat_root()
             if llama_root is None:
+                if self.booked_transport is not None:
+                    raise ModelQ4MetadataError(method="GET", path="/props",
+                                               reason_code="metadata_native_route_unverified")
                 exact_count, discovered_limit = self._remote_tokenize_messages(messages)
                 counted_via = "provider_tokenize_messages"
             else:
-                exact_count, discovered_limit = self._llama_chat_template_token_count(
-                    messages, llama_root=llama_root,
-                    expected_booked_native_identity=before.get("booked_native_props_sha256"),
+                booked_before = None
+                if self.booked_transport is not None:
+                    booked_before = (
+                        before["booked_native_props_sha256"],
+                        int(before["booked_context_limit"]),
+                    )
+                exact_count, discovered_limit, native_after = self._llama_chat_template_token_count(
+                    messages, llama_root=llama_root, booked_before=booked_before,
                 )
+                if self.booked_transport is not None:
+                    booked_after = (native_after, discovered_limit)
                 counted_via = "llama_cpp_native_chat_template_tokenize"
         except Exception:
             if self.booked_transport is not None:
@@ -1301,7 +1336,14 @@ class LlamaCppClient:
             token_count = str(exact_count)
             tokenizer_context_limit = str(discovered_limit or "")
             token_strategy = counted_via
-        after = self._prompt_protocol_identity()
+        if self.booked_transport is not None:
+            # The native tokenizer just read /props after the token count.
+            # Complete the second snapshot with a fresh catalogue read rather
+            # than reading the same properties again. Dispatch still performs
+            # a separate full protocol read after admission.
+            after = self._chat_protocol_identity(self._remote_model(), booked_native=booked_after)
+        else:
+            after = self._prompt_protocol_identity()
         if before != after:
             if self.booked_transport is not None:
                 raise ModelQ4MetadataError(method="GET", path="/v1/models",

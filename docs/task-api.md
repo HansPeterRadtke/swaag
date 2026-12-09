@@ -378,6 +378,36 @@ not proof of broad user-facing latency or reliability. Use the explicitly
 booked entrypoint and the current dedicated runtime, not an outdated
 shared PATH installation.
 
+For booked Q4 native chat tokenization, the December 9 optimization uses
+one fresh model-catalogue and native-property observation on either side of
+the actual template rendering and tokenizer call. The native properties
+immediately before and after the token count must match, and the two
+complete protocol identities must match. These observations belong to that
+one synchronous rendering, not a time-to-live cache or a reusable grant.
+A fresh full protocol read after inference-queue acquisition still binds the
+exact counted wire messages, capacity, template options and reserved output
+before generation. Failed observations invalidate any previous count for
+the same prompt. These are sampled consistency checks, not an atomic
+server-side snapshot or a guarantee of detecting every transient change
+between observations.
+
+Two fixed paired real-resident metadata-only comparisons (baseline,
+candidate, candidate, baseline) independently matched the exact counts of
+100 and 111 tokens, the 16,384-token capacity, and the original protocol,
+accounting-prompt and wire-message digests. Native rendering required six
+metadata requests instead of eight; the separate dispatch check still
+required two fresh requests. Rendering times were 10.760 versus 7.546
+seconds and 11.130 versus 7.459 seconds. The paired total fell from 21.890
+to 15.005 seconds (31.45%). No generation request was issued by those
+comparisons. Across both paired observations and dispatch checks, measured
+time before the helper invoked the connection factory was 23.178 seconds
+in the baseline and 16.510 in the candidate. This includes local validation
+and authorization, not independently attributed credential RPC or backend
+queue time. The old source reproduced the extra requests; 383 guarded
+selected regressions passed against both candidate source and its separately
+installed package. This is measured preparation speed, not an end-to-end
+task speed or general reliability estimate.
+
 For booked core Q4 prompts that fit with the measured native request,
 the exact full prompt, output minimum and safety margin determine admission.
 The component breakdown is a proportional diagnostic allocation, explicitly
