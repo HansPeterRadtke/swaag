@@ -319,6 +319,35 @@ queue start, or execution record. Keep the original request evidence and
 seek the missing correlation through the responsible broker/gateway owner.
 No shared service, default installation or model configuration changed.
 
+The December 9 deployed-runtime acceptance used a new, distinct, source-backed
+read-only task on the exact activated Nitro package (program tree of
+`dc3a4f184de2482b680cf05cfa6d098ced277f21`). The model recovered from an
+actual missing-file error, read both permitted input documents and obtained
+both exact arithmetic results from the calculator. Its six-field structured
+terminal answer matched an independent oracle; the completion evaluator
+accepted it, the worker ended completed, the active run cleared, and reopening
+preserved the exact journal. Independent verification matched all 120
+canonical events to the SQLite index and FTS records. All five original model
+requests returned successfully, with exact budget and native role-message
+evidence; the largest required budget was 5,569 of 16,384 tokens. No retries,
+external effects, earlier request replay, or unauthorized tool calls occurred.
+
+The worker completed in 148.616 seconds (171.937 seconds for the entire
+process, including admission/release); observed model response phases totaled
+60.899 seconds and the five actual tool event intervals totaled 0.193 seconds.
+Seven scalar tokenizer event intervals totaled 9.303 seconds and five exact
+full-message tokenizer intervals totaled 0.090 seconds. The five local
+request-return-to-headers intervals ranged from 0.695 to 1.061 seconds.
+The other 87.717 seconds of worker time are **not** a measured server queue
+duration; these observations are not a complete causal partition. Both the
+model and managed compute bookings were independently verified released.
+The current route still uses structured JSON action content, not provider-native
+function calls. This one successful live task establishes a working deployed
+capability, not a population reliability estimate, cancellation/reconnection
+acceptance, selective history-deletion qualification, or attribution of the
+prior failed model requests. The private exact task, inputs, source provenance,
+one-use runner, immutable journal, and independent verifier are retained.
+
 The booked foreground CLI emits a final versioned
 `core_q4_cli_finished` JSON receipt on stderr after its bounded attempt,
 including on admission or initial metadata failure. It retains the original
@@ -331,6 +360,23 @@ this does not authorize repeating the task. Reconcile the original request or
 booking through the broker, without repeating request or release. Terminal
 observations are not independent acceptance or a verdict about earlier
 generation effects. The normal command output remains on stdout.
+
+A separate December 9 foreground `swaag-core-q4 ask` task used the actual
+deployed interpreter and a private read-only workspace. The ordinary
+orchestrator read its permitted input document, called the calculator, and
+returned the exact requested one-line result. The terminal response and
+completion evaluator both ran. All five model calls succeeded, the largest
+exact required context was 6,643 of 16,384 tokens, and the independent
+readback matched all 84 canonical events to the database index and FTS
+records. No background worker or unauthorized tool was created. The
+command ran for 178 seconds, including admission/release. Its inner
+command returned zero; the wrapper returned three because cleanup was
+still draining at the observed exit. The original model booking subsequently
+reached released, verified through the broker without replaying the
+command or its release. This is a separate successful foreground task,
+not proof of broad user-facing latency or reliability. Use the explicitly
+booked entrypoint and the current dedicated runtime, not an outdated
+shared PATH installation.
 
 For booked core Q4 prompts that fit with the measured native request,
 the exact full prompt, output minimum and safety margin determine admission.
