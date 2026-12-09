@@ -649,3 +649,92 @@ def test_orchestration_api_preserves_semantic_text_outer_whitespace(tmp_path):
     assert node["objective"] == revised
     assert node["finish_criteria"] == "\n revised finish  "
     assert node["abort_criteria"] == " revised abort \n"
+
+
+def test_get_observes_failed_worker_without_advancing_or_writing_plan(tmp_path):
+    workers = _Workers()
+    manager = OrchestrationManager(workers, store=OrchestrationStore(tmp_path))
+    api = OrchestrationApi(manager)
+    plan = manager.create_plan("sequential failure", scheduling_mode="sequential")
+    first = manager.add_worker(plan.plan_id, "predecessor")
+    second = manager.add_worker(plan.plan_id, "successor")
+    manager.add_dependency(plan.plan_id, first, second)
+    worker_id, = manager.start_ready(plan.plan_id)
+    workers.store.items[worker_id] = replace(
+        workers.store.items[worker_id], status="failed", error="timeout"
+    )
+    before = manager.store.snapshot(plan.plan_id)
+    before_workers = dict(workers.store.items)
+    for _ in range(2):
+        result = api.execute("get", {"plan_id": plan.plan_id})
+        assert result["plan"]["status"] == "active"
+        observed = result["execution_observation"]
+        assert observed["plan_revision"] == before["plan"].revision
+        assert observed["stale_node_ids"] == [first]
+        assert observed["unknown_bound_node_ids"] == []
+        items = {n["node_id"]: n for n in observed["nodes"]}
+        assert items[first]["stored_node_state"] == "queued"
+        assert items[first]["worker_status"] == "failed"
+        assert items[first]["observed_node_state"] == "failed"
+        assert items[first]["state_matches_worker"] is False
+        assert items[second]["worker_id"] is None
+        assert items[second]["observed_node_state"] is None
+        assert manager.store.snapshot(plan.plan_id) == before
+        assert workers.store.items == before_workers
+        assert len(workers.created) == 1
+        assert workers.canceled == []
+
+
+def test_get_observation_does_not_dispatch_completed_predecessor_successor(tmp_path):
+    workers = _Workers()
+    manager = OrchestrationManager(workers, store=OrchestrationStore(tmp_path))
+    api = OrchestrationApi(manager)
+    plan = manager.create_plan("dependency")
+    first = manager.add_worker(plan.plan_id, "first")
+    second = manager.add_worker(plan.plan_id, "second")
+    manager.add_dependency(plan.plan_id, first, second)
+    worker_id, = manager.start_ready(plan.plan_id)
+    workers.store.items[worker_id] = replace(
+        workers.store.items[worker_id], status="completed", result="done"
+    )
+    before = manager.store.snapshot(plan.plan_id)
+    observed = api.execute("get", {"plan_id": plan.plan_id})["execution_observation"]
+    assert observed["stale_node_ids"] == [first]
+    assert manager.store.snapshot(plan.plan_id) == before
+    assert len(workers.created) == 1
+    assert len(manager.start_ready(plan.plan_id)) == 1
+    assert len(workers.created) == 2
+
+
+def test_get_observation_refuses_unknown_worker_route_and_status(tmp_path):
+    default = _Workers()
+    specialist = _Workers()
+    manager = OrchestrationManager(
+        default, store=OrchestrationStore(tmp_path),
+        worker_managers={"specialist": specialist},
+    )
+    api = OrchestrationApi(manager)
+    plan = manager.create_plan("named route")
+    node = manager.add_worker(plan.plan_id, "work", model_key="specialist")
+    worker_id, = manager.start_ready(plan.plan_id)
+    # A same-ID worker on the default route must not be used as evidence.
+    default.store.items[worker_id] = _Worker(worker_id, status="completed")
+    before = manager.store.snapshot(plan.plan_id)
+    original = specialist.store.items[worker_id]
+    del manager.worker_managers["specialist"]
+    observed = api.execute("get", {"plan_id": plan.plan_id})["execution_observation"]
+    assert observed["unknown_bound_node_ids"] == [node]
+    assert observed["nodes"][0]["issue"] == "model_assignment_unavailable"
+    assert observed["nodes"][0]["worker_status"] is None
+    manager.worker_managers["specialist"] = specialist
+    del specialist.store.items[worker_id]
+    observed = api.execute("get", {"plan_id": plan.plan_id})["execution_observation"]
+    assert observed["unknown_bound_node_ids"] == [node]
+    assert observed["nodes"][0]["issue"] == "worker_missing"
+    specialist.store.items[worker_id] = replace(original, status="unrecognized")
+    observed = api.execute("get", {"plan_id": plan.plan_id})["execution_observation"]
+    assert observed["unknown_bound_node_ids"] == [node]
+    assert observed["nodes"][0]["issue"] == "worker_status_unknown"
+    assert observed["nodes"][0]["observed_node_state"] is None
+    assert manager.store.snapshot(plan.plan_id) == before
+    assert len(specialist.created) == 1 and not default.created

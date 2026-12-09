@@ -670,6 +670,18 @@ class OrchestrationStore:
         seq=c.execute('SELECT COALESCE(MAX(sequence),0)+1 FROM orchestration_events WHERE plan_id=?',(plan_id,)).fetchone()[0]
         c.execute('INSERT INTO orchestration_events VALUES(?,?,?,?,?,?)',(plan_id,seq,new_id('orchestration_event'),utc_now_iso(),event_type,stable_json_dumps(payload)))
 
+_WORKER_NODE_STATES = {
+    "created": "runnable",
+    "queued": "queued",
+    "working": "working",
+    "completed": "completed",
+    "failed": "failed",
+    "canceled": "canceled",
+    "cancellation_requested": "working",
+    "input_required": "blocked",
+}
+
+
 class OrchestrationManager:
     """Mechanical executor for an orchestrator-authored durable worker graph.
 
@@ -960,6 +972,66 @@ class OrchestrationManager:
             input_mapping=input_mapping,
         )
 
+    def observe_execution(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        """Read bound workers without syncing, dispatching, or changing the graph.
+
+        Worker stores and the supplied plan snapshot are separate reads. These
+        are durable observations, not proof of running processes or a globally
+        atomic scheduling/admission decision.
+        """
+        observations = []
+        for node in snapshot["nodes"]:
+            worker_id = node.get("worker_id")
+            model_key = (node.get("model_key") or "default").strip() or "default"
+            item = {
+                "node_id": node["node_id"],
+                "worker_id": worker_id,
+                "model_key": model_key,
+                "stored_node_state": node["state"],
+                "worker_status": None,
+                "observed_node_state": None,
+                "worker_updated_at": None,
+                "worker_archived_at": None,
+                "state_matches_worker": None,
+                "issue": None,
+            }
+            if worker_id:
+                manager = self._worker_manager(model_key)
+                if manager is None:
+                    item["issue"] = "model_assignment_unavailable"
+                else:
+                    try:
+                        worker = manager.store.get(worker_id)
+                    except FileNotFoundError:
+                        item["issue"] = "worker_missing"
+                    else:
+                        if getattr(worker, "model_key", model_key) != model_key:
+                            item["issue"] = "worker_model_mismatch"
+                        else:
+                            item["worker_status"] = worker.status
+                            item["worker_updated_at"] = getattr(worker, "updated_at", None)
+                            item["worker_archived_at"] = getattr(worker, "archived_at", None)
+                            mapped = _WORKER_NODE_STATES.get(worker.status)
+                            if mapped is None:
+                                item["issue"] = "worker_status_unknown"
+                            else:
+                                item["observed_node_state"] = mapped
+                                item["state_matches_worker"] = mapped == node["state"]
+            observations.append(item)
+        return {
+            "plan_revision": snapshot["plan"].revision,
+            "basis": "separate durable worker reads; not process liveness or admission",
+            "nodes": observations,
+            "stale_node_ids": [
+                item["node_id"] for item in observations
+                if item["state_matches_worker"] is False
+            ],
+            "unknown_bound_node_ids": [
+                item["node_id"] for item in observations
+                if item["worker_id"] and item["observed_node_state"] is None
+            ],
+        }
+
     def sync(self, plan_id: str) -> dict[str, Any]:
         """Project mechanically observable worker state back into the plan."""
         snap = self.store.snapshot(plan_id)
@@ -988,16 +1060,7 @@ class OrchestrationManager:
                     {"node_id": node["node_id"], "worker_id": worker_id},
                 )
                 continue
-            mapped = {
-                "created": "runnable",
-                "queued": "queued",
-                "working": "working",
-                "completed": "completed",
-                "failed": "failed",
-                "canceled": "canceled",
-                "cancellation_requested": "working",
-                "input_required": "blocked",
-            }.get(worker.status, "blocked")
+            mapped = _WORKER_NODE_STATES.get(worker.status, "blocked")
             if mapped != node["state"]:
                 self.store.set_node_state(plan_id, node["node_id"], mapped)
                 if mapped in {"completed", "failed", "canceled", "blocked"}:

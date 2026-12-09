@@ -157,7 +157,12 @@ class OrchestrationApi:
                 "plans": [asdict(item) for item in self.manager.store.list_plans()],
             }
         if operation == "get":
-            return {"version": self.version, **self._snapshot(_required_text(args, "plan_id"))}
+            snapshot = self.manager.store.snapshot(_required_text(args, "plan_id"))
+            return {
+                "version": self.version,
+                **self._snapshot_from(snapshot),
+                "execution_observation": self.manager.observe_execution(snapshot),
+            }
         if operation == "node.add":
             resources = args.get("resources")
             if resources is not None and not isinstance(resources, dict):
