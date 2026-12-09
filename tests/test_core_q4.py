@@ -358,6 +358,150 @@ def test_metadata_waiter_rechecks_scope_after_lock(make_config):
             t.__exit__(None, None, None)
 
 
+class _BundleFixtureHelper(FakeBooking):
+    """Portable fixture for the existing get/credential/response helper contract."""
+
+    def __init__(self, project, resident, **kw):
+        super().__init__(project, resident, **kw)
+        self.id = None
+        self.row = None
+        self.key = kw["request_key"]
+        self.args = None
+        self.clock = lambda: 100.0
+        self.rpc_calls = []
+        self.remote = {
+            "id": "bk_" + "b" * 32, "project": PROJECT, "request_key": self.key,
+            "state": "active", "desired": 1, "generation": 2, "end_at": 200.0,
+            "preemptible": 0, "blockers": [],
+            "claims": {"nitro/managed-jobs": "shared", RESOURCE: "shared"},
+            "spec": {"options": [{"nitro/managed-jobs": "shared", RESOURCE: "shared"}],
+                     "preemptible": False},
+        }
+        self.after_credential = None
+
+    def rpc(self, op, args):
+        self.rpc_calls.append((op, dict(args)))
+        if op == "get":
+            assert args == {"booking_id": "bk_" + "b" * 32}
+            return copy.deepcopy(self.remote)
+        if op == "credential":
+            assert args == {"booking_id": self.remote["id"], "resource": RESOURCE}
+            if self.after_credential:
+                self.after_credential(self.remote)
+            return {"credential": "PRIVATE_SYNTHETIC_CREDENTIAL"}
+        raise AssertionError("Child may never request/release or modify a parent booking")
+
+    def credential(self):
+        assert self.row["state"] == "active" and self.clock() < self.args["end_at"]
+        return self.rpc("credential", {"booking_id": self.id, "resource": self.resource})["credential"]
+
+    @contextmanager
+    def response(self, path, body=None, *, method, timeout):
+        assert self.credential() == "PRIVATE_SYNTHETIC_CREDENTIAL"
+        with super().response(path, body, method=method, timeout=timeout) as response:
+            yield response
+
+
+def _bundle_binding():
+    from swaag.core_q4 import ManagedBundleBinding
+    return ManagedBundleBinding("bk_" + "b" * 32, "distinct-managed-job", 2)
+
+
+def test_managed_bundle_uses_existing_generation_and_parent_owns_release(make_config):
+    cfg = profile(make_config)
+    binding = _bundle_binding()
+    t = CoreQ4Transport(factory=_BundleFixtureHelper, managed_bundle=binding)
+    with t:
+        assert t.evidence()["booking_lifecycle"] == "parent_owned_managed_bundle"
+        assert not t.evidence()["local_detached"]
+        assert LlamaCppClient(cfg).context_limit_resolution()[0] == 16384
+        assert [x[0] for x in t.booking.rpc_calls] == ["get", "get", "credential", "get"]
+        assert len(t.booking.calls) == 1
+        assert t.booking.remote["state"] == "active"
+    receipt = t.cli_booking_observation()
+    assert receipt["booking_id"] == binding.booking_id and receipt["generation"] == 2
+    assert receipt["local_detached"] and receipt["release_state"] is None
+    assert not receipt["lease_terminal_observed"]
+    assert t.booking.remote["state"] == "active" and t.booking.closed == 0
+    assert "PRIVATE_SYNTHETIC_CREDENTIAL" not in json.dumps(receipt)
+    with pytest.raises(RuntimeError, match="active_booking_required"):
+        t.booking.credential()
+    assert [x[0] for x in t.booking.rpc_calls] == ["get", "get", "credential", "get"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"project": "another-project"},
+    {"request_key": "different-key"},
+    {"id": "bk_" + "a" * 32},
+    {"generation": 3},
+    {"generation": True},
+    {"state": "denied"},
+    {"state": "suspended"},
+    {"desired": 0},
+    {"claims": {RESOURCE: "shared"}},
+    {"claims": {RESOURCE: "exclusive", "nitro/managed-jobs": "shared"}},
+    {"claims": {RESOURCE: "shared", "nitro/managed-jobs": "shared", "thor": "exclusive"}},
+    {"spec": {"options": [{RESOURCE: "shared"}], "preemptible": False}},
+    {"spec": {"options": [{"nitro/managed-jobs": "shared", RESOURCE: "shared"}],
+              "preemptible": True}},
+    {"preemptible": 1},
+    {"end_at": 99.0},
+    {"end_at": float("inf")},
+    {"blockers": [{"reason": "unavailable"}]},
+    {"resource_withdrawals": [{"resource": RESOURCE, "message": "withdrawn"}]},
+])
+def test_managed_bundle_refuses_unverified_parent_without_request_or_release(make_config, changes):
+    class BadBundle(_BundleFixtureHelper):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.remote.update(changes)
+
+    t = CoreQ4Transport(factory=BadBundle, managed_bundle=_bundle_binding())
+    with pytest.raises(RuntimeError, match="managed_bundle_binding_unverified"):
+        t.__enter__()
+    assert current_transport() is None
+    assert [x[0] for x in t.booking.rpc_calls] == ["get"]
+    assert not t.booking.calls and not t.cli_booking_observation()["lease_terminal_observed"]
+
+
+@pytest.mark.parametrize("change", ["before_credential", "after_credential"])
+def test_managed_bundle_generation_change_blocks_http_without_replay(make_config, change):
+    cfg = profile(make_config)
+    t = CoreQ4Transport(factory=_BundleFixtureHelper, managed_bundle=_bundle_binding())
+    with t:
+        if change == "before_credential":
+            t.booking.remote["generation"] = 3
+        else:
+            t.booking.after_credential = lambda row: row.update(generation=3)
+        with pytest.raises(ModelClientError, match="managed_bundle_binding_unverified"):
+            LlamaCppClient(cfg).context_limit_resolution()
+        assert not t.booking.calls
+        # The local attachment is fenced even if a later read would look
+        # healthy. No fresh credential, request or release is attempted.
+        t.booking.remote["generation"] = 2
+        t.booking.after_credential = None
+        before = list(t.booking.rpc_calls)
+        with pytest.raises(ModelClientError, match="active_booking_required"):
+            LlamaCppClient(cfg).context_limit_resolution()
+        assert t.booking.rpc_calls == before
+    assert not any(op in ("request", "release") for op, _ in t.booking.rpc_calls)
+    assert sum(op == "credential" for op, _ in t.booking.rpc_calls) == int(change == "after_credential")
+
+
+def test_managed_bundle_binding_is_explicit_and_never_implicit_fallback():
+    from swaag.core_q4 import ManagedBundleBinding
+    with pytest.raises(ValueError):
+        ManagedBundleBinding("invalid", "key", 1)
+    with pytest.raises(ValueError):
+        ManagedBundleBinding("bk_" + "b" * 32, "key", False)
+    with pytest.raises(ValueError):
+        ManagedBundleBinding("bk_" + "b" * 32, "key", 0)
+    with pytest.raises(ValueError):
+        CoreQ4Transport(managed_bundle=_bundle_binding(), request_key="wrong")
+    with pytest.raises(ValueError):
+        CoreQ4Transport(managed_bundle={"booking_id": "bk_" + "b" * 32})
+
+
 def test_native_scalar_and_full_chat_counts_use_same_booked_tokenizer(make_config):
     cfg = profile(make_config)
     with CoreQ4Transport(factory=FakeBooking) as t:

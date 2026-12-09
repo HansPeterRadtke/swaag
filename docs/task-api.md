@@ -239,6 +239,34 @@ performed. The current context capacity comes from the admitted resident's
 per-slot properties, rather than a larger advertised training context or
 a silent truncation to an old configured limit.
 
+For a broker-managed Nitro CPU job that also needs the Q4 resident, an
+explicit Python-only `ManagedBundleBinding(booking_id, request_key, generation)`
+can be supplied to `CoreQ4Transport(managed_bundle=binding)`. This attaches to
+an **already active**, caller-owned nonpreemptible atomic bundle containing
+exactly shared `nitro/managed-jobs` and shared `thor/resident-qwen-q4`.
+The parent must obtain that combined grant, submit the actual managed job,
+verify the job identity and current generation, and release the bundle
+only after the job and its requests have finished. The adapter does not
+submit a job, request a second reservation, recover a denial, implicitly
+select a bundle from the environment, or release the parent's resources.
+
+The adapter uses the fixed installed helper's existing project-scoped
+`get`, `credential` and direct response operations. It verifies the
+exact project, booking ID, request key, generation, scope, policy and
+deadline; a fresh matching read brackets each credential issuance.
+Any refused or unverified binding or credential permanently fences that
+local attachment. Credentials remain private inside the response path.
+The broker's current permission checks and resident gate still control
+actual access. The nonsecret receipt identifies parent ownership and
+local detach separately from an observed terminal lease; detaching does
+not report release. The ordinary single-model CLI remains unchanged.
+These additional exact checks introduce control-plane round trips;
+they are not a latency improvement or a server-side atomic snapshot.
+The new mode passed 434 selected source and installed regressions,
+including mismatch, withdrawal, expiry, generation-change, no-child-
+release and orchestration checks. Actual mixed-bundle and multi-worker
+acceptance requires a separately admitted live test.
+
 For this booked chat route, messages with leading or trailing whitespace
 are encoded inside an explicit content-boundary envelope. Qwen's template
 otherwise trims those boundaries. The same encoded role messages go to

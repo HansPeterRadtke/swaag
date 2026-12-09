@@ -19,12 +19,13 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from importlib import resources
 from urllib.parse import urlsplit
 
 PROJECT = "owner-20261128-swaag-core"
 RESOURCE = "thor/resident-qwen-q4"
+MANAGED_CPU = "nitro/managed-jobs"
 BASE = "http://10.8.0.7:14829"
 ALIAS = "qwen38-q4-default"
 HELPER = Path("/opt/infra-resource-broker/client-runtime/current/resource_broker_shared_client.py")
@@ -59,6 +60,109 @@ def _installed_factory():
     return mod.SharedBooking
 
 
+@dataclass(frozen=True, slots=True)
+class ManagedBundleBinding:
+    """Explicit identity of a parent-owned, already admitted Nitro/Q4 bundle.
+
+    This is not a request or credential. It cannot change a booking's scope,
+    recover a denied operation, or transfer ownership of the parent job.
+    """
+    booking_id: str
+    request_key: str
+    generation: int
+
+    def __post_init__(self):
+        if (type(self.booking_id) is not str
+                or re.fullmatch(r"bk_[a-f0-9]{32}", self.booking_id) is None
+                or type(self.request_key) is not str
+                or re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", self.request_key) is None
+                or type(self.generation) is not int or self.generation <= 0):
+            raise ValueError("Invalid managed bundle binding")
+
+    def claims(self):
+        return {MANAGED_CPU: "shared", RESOURCE: "shared"}
+
+
+def _managed_bundle_factory(base, binding):
+    """Use the installed helper's authorized direct response path.
+
+    ProjectAPI get/credential are the existing broker operations. The
+    caller owns the bundle lifecycle; this child issues neither request
+    nor release, including on entry failure or an uncertain response.
+    """
+    class ManagedBundleBooking(base):
+        def _verified_row(self):
+            row = self.rpc("get", {"booking_id": binding.booking_id})
+            spec = row.get("spec") if isinstance(row, dict) else None
+            end = row.get("end_at") if isinstance(row, dict) else None
+            if (not isinstance(spec, dict)
+                    or row.get("id") != binding.booking_id
+                    or row.get("project") != PROJECT
+                    or row.get("request_key") != binding.request_key
+                    or row.get("state") != "active"
+                    or row.get("desired") not in (True, 1)
+                    or type(row.get("generation")) is not int
+                    or row["generation"] != binding.generation
+                    or row.get("claims") != binding.claims()
+                    or spec.get("options") != [binding.claims()]
+                    or spec.get("preemptible") is not False
+                    or row.get("preemptible") not in (False, 0)
+                    or row.get("resource_withdrawals", [])
+                    or row.get("blockers", [])
+                    or type(end) not in (int, float)
+                    or not math.isfinite(end) or self.clock() >= end
+                    or (self.args is not None and end != self.args["end_at"])):
+                raise RuntimeError("managed_bundle_binding_unverified")
+            return row
+
+        def __enter__(self):
+            if self.entered:
+                raise RuntimeError("booking_context_not_reusable")
+            self.entered = True
+            self._bundle_detached = False
+            # A fresh project-scoped read, not a local grant or a new request.
+            try:
+                row = self._verified_row()
+            except BaseException:
+                self._bundle_detached = True
+                raise
+            self.row = row
+            self.id = binding.booking_id
+            self.args = {"end_at": row["end_at"]}
+            return self
+
+        def credential(self):
+            if (not self.entered or getattr(self, "_bundle_detached", True)
+                    or self.id != binding.booking_id or self.row is None):
+                raise RuntimeError("active_booking_required")
+            # The broker issues a generation-bound credential and the
+            # resident gate remains authoritative. Bracket credential
+            # issuance with fresh reads so a rebound generation cannot be
+            # presented as the originally attached identity. No token is
+            # persisted or returned to the caller of response().
+            try:
+                self.row = self._verified_row()
+                token = super().credential()
+                self.row = self._verified_row()
+            except BaseException:
+                # A refusal or uncertain binding is terminal for this local
+                # attachment. Never recover by opening another booking.
+                self._bundle_detached = True
+                raise
+            return token
+
+        def close(self):
+            self._bundle_detached = True
+            # Do not release or drain the parent's CPU/model allocation.
+            # None explicitly means no child release was attempted.
+            return None
+
+        def __exit__(self, *_):
+            self.close()
+
+    return ManagedBundleBooking
+
+
 # Exact, nonsecret reason codes emitted by the installed Infra helper.
 # Unknown exceptions remain unverified; never forward arbitrary exception text.
 _METADATA_CONTROL_CODES = frozenset({
@@ -67,6 +171,7 @@ _METADATA_CONTROL_CODES = frozenset({
     "unsupported_service_request", "booking_binding_unverified",
     "active_booking_unverified", "booking_scope_unverified",
     "booking_result_unverified", "control_packet_too_large",
+    "managed_bundle_binding_unverified",
 })
 
 
@@ -363,8 +468,16 @@ class _Stream:
 
 
 class CoreQ4Transport:
-    def __init__(self, *, factory=None, request_key=None, duration_seconds=1800):
+    def __init__(self, *, factory=None, request_key=None, duration_seconds=1800,
+                 managed_bundle: ManagedBundleBinding | None = None):
+        if managed_bundle is not None:
+            if type(managed_bundle) is not ManagedBundleBinding:
+                raise ValueError("Invalid managed bundle binding")
+            if request_key is not None and request_key != managed_bundle.request_key:
+                raise ValueError("Managed bundle request identity differs")
+            request_key = managed_bundle.request_key
         self.factory = factory
+        self.managed_bundle = managed_bundle
         self.request_key = request_key
         self.duration_seconds = duration_seconds
         self.booking = None
@@ -393,6 +506,8 @@ class CoreQ4Transport:
                 raise RuntimeError("Core Q4 booking scope is not reentrant")
             self._entered = True
             factory = self.factory or _installed_factory()
+            if self.managed_bundle is not None:
+                factory = _managed_bundle_factory(factory, self.managed_bundle)
             self.booking = factory(PROJECT, "q4", request_key=self.request_key,
                                    duration_seconds=self.duration_seconds,
                                    connection_factory=self._connection)
@@ -407,7 +522,7 @@ class CoreQ4Transport:
                 row = self.booking.row
                 if (self.booking.resource != RESOURCE or self.booking.project != PROJECT
                         or row.get("state") != "active"
-                        or row.get("claims") != {RESOURCE: "shared"}):
+                        or row.get("claims") != self._expected_claims()):
                     raise RuntimeError("Core Q4 active booking identity unverified")
                 _ACTIVE = self
             except BaseException:
@@ -436,13 +551,23 @@ class CoreQ4Transport:
                     if _ACTIVE is self:
                         _ACTIVE = None
 
+    def _expected_claims(self):
+        return (self.managed_bundle.claims() if self.managed_bundle is not None
+                else {RESOURCE: "shared"})
+
+    def _lifecycle_evidence(self):
+        if self.managed_bundle is None:
+            return {}
+        return {"booking_lifecycle": "parent_owned_managed_bundle",
+                "local_detached": bool(getattr(self.booking, "_bundle_detached", False))}
+
     def evidence(self):
         if self.booking is None:
             raise RuntimeError("Core Q4 booking not initialized")
         row = self.booking.row
         return {"project": PROJECT, "resource": RESOURCE, "booking_id": self.booking.id,
                 "generation": row.get("generation"), "state": row.get("state"),
-                "release_state": self._release_state}
+                "release_state": self._release_state, **self._lifecycle_evidence()}
 
     def cli_booking_observation(self):
         """Nonsecret lifecycle evidence, including failed/uncertain admission.
@@ -462,7 +587,10 @@ class CoreQ4Transport:
             and self.request_key is not None
             and row.get("id") == ident and row.get("project") == PROJECT
             and row.get("request_key") == self.request_key
-            and row.get("claims") in ({}, {RESOURCE: "shared"})
+            and row.get("claims") in ({}, self._expected_claims())
+            and (self.managed_bundle is None
+                 or (ident == self.managed_bundle.booking_id
+                     and row.get("generation") == self.managed_bundle.generation))
         )
         state = row.get("state") if bound else None
         if not isinstance(state, str) or state not in _BOOKING_STATES:
@@ -482,6 +610,7 @@ class CoreQ4Transport:
             "generation": generation, "state": state,
             "release_state": release,
             "lease_terminal_observed": terminal,
+            **self._lifecycle_evidence(),
         }
 
     def _connection(self, host, port, timeout):
