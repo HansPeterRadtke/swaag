@@ -354,3 +354,49 @@ vector copies are refused in surviving supported records. The review does
 not verify the old model's actual embedding fidelity or infer semantic
 similarity; it relies on separately reviewed dispositions and source
 quiescence. It does not activate or delete any live storage.
+
+### Offline original worker and inference derivative review
+
+The internal execution-deletion reviewer covers the exact six tables in
+the worker and inference stores, together with all active canonical
+journals in the reviewed root. It requires an independently reviewed
+event-count/tail commitment for each journal and a complete exact digest
+and explicit disposition for every database row. The original source
+remains unchanged. The bounded format requires closed, supported SQLite
+files, non-archived terminal workers and terminal inference requests.
+Unknown schema, unreviewed sessions, active runs, inconsistent worker
+lifecycle, routing or inference outcomes, orphan links, or skipped
+stream-worthy events within a worker cursor fail closed.
+
+The selected synthetic deletion generation uses the existing canonical
+compiler. Unrelated rows and shared inference-fairness records are
+retained exactly. A worker link and its corresponding stream event must
+be retired when their canonical source becomes a gap, rebound to the
+exact replacement identity/hash when a surviving source's hash changes,
+or retained unchanged when the source does not change. Explicitly
+reviewed selected-session worker and request payload retirement keeps
+opaque identities, original terminal outcomes and mechanical timestamps
+rather than the old text/digests. Each original inference attempt has
+a recorded observation that distinguishes missing dispatch evidence,
+a recorded response, explicit no-send failure and unresolved or
+conservatively fenced failure. None is permission to replay a request.
+Retained content receives conservative known-copy and structured
+source-reference checks across the reviewed sessions; semantic closure
+is not inferred.
+
+The supplemental artifact consists of one staged canonical journal,
+its existing quarantine marker and an exact execution-projection JSON
+file. It is not a replacement executable worker/inference database or
+a complete composite history bundle. Its independent fence commits to
+the new canonical generation and exact new projection bytes. Staging
+never overwrites a root; admission refuses extra files, links, rollback
+and unsupported projection shapes. Ordinary mutable stores and runtime
+remain refused. The artifact does not carry the unrelated journals
+themselves, archive shards, communication and orchestration-plan stores,
+preemption records, attachments, other agent data, external copies or
+backups. Their separate reviewed coverage, coordinated live retirement,
+cross-store atomicity, executable restore and physical erasure remain
+unimplemented. Current conservative bounds are 64 active journals,
+20,000 total journal events, 20,000 total execution rows and 64 MiB
+each for source journal bytes, encoded original rows and the new
+projection. The existing per-store snapshot size limit also applies.
