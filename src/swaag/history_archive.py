@@ -14,7 +14,7 @@ from typing import Iterable, Iterator
 
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.types import HistoryEvent
-from swaag.events import HISTORY_DELETION_GAP
+from swaag.events import HISTORY_DELETION_GAP, verify_event_integrity
 from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.utils import validate_storage_identifier
 
@@ -89,6 +89,17 @@ def _direct_file(path: Path, *, allow_missing: bool = False) -> None:
         raise ArchiveStorageError("Archive file is unverified") from None
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ArchiveStorageError("Archive file must be a direct single-link regular file")
+
+
+def _event_from_row(row) -> HistoryEvent:
+    return HistoryEvent(
+        id=str(row["event_id"]), sequence=int(row["sequence"]),
+        session_id=str(row["session_id"]), timestamp=str(row["timestamp"]),
+        type=str(row["event_type"]), version=1,
+        payload=json.loads(str(row["payload_json"])),
+        metadata=json.loads(str(row["metadata_json"])),
+        prev_hash=row["prev_hash"], hash=str(row["event_hash"]),
+    )
 
 
 class HistoryArchiveStore:
@@ -275,14 +286,7 @@ class HistoryArchiveStore:
         sql += " ORDER BY sequence DESC" if reverse else " ORDER BY sequence"
         with self._shard_connection(entry) as connection:
             for row in connection.execute(sql, params):
-                yield HistoryEvent(
-                    id=str(row["event_id"]), sequence=int(row["sequence"]),
-                    session_id=str(row["session_id"]), timestamp=str(row["timestamp"]),
-                    type=str(row["event_type"]), version=1,
-                    payload=json.loads(str(row["payload_json"])),
-                    metadata=json.loads(str(row["metadata_json"])),
-                    prev_hash=row["prev_hash"], hash=str(row["event_hash"]),
-                )
+                yield _event_from_row(row)
 
     def read_events(self, ref: str, *, start_sequence: int = 1,
                     end_sequence: int | None = None) -> list[HistoryEvent]:
@@ -302,4 +306,29 @@ class HistoryArchiveStore:
                 "SELECT sequence,event_type,content FROM events_fts WHERE events_fts MATCH ? ORDER BY bm25(events_fts) LIMIT ?",
                 (match, limit),
             ).fetchall()
+            # FTS is a derived index, not the source of historical text.
+            # Validate every returned hit against the exact event in this
+            # same shard; a lexical mismatch may otherwise select unrelated
+            # canonical context even when its full hash chain is valid.
+            seen = set()
+            for row in rows:
+                sequence = row["sequence"]
+                if (type(sequence) is not int or not 1 <= sequence <= entry.event_count
+                        or sequence in seen):
+                    raise ArchiveStorageError("Archive search candidate identity is invalid")
+                seen.add(sequence)
+                original = connection.execute(
+                    "SELECT * FROM events WHERE session_id=? AND sequence=?",
+                    (entry.session_id, sequence),
+                ).fetchone()
+                if original is None:
+                    raise ArchiveStorageError("Archive search candidate has no source event")
+                try:
+                    event = _event_from_row(original)
+                    verify_event_integrity(event, event.prev_hash)
+                    content = json.dumps({"type": event.event_type, "payload": event.payload}, sort_keys=True)
+                except (ValueError, TypeError, KeyError, OverflowError):
+                    raise ArchiveStorageError("Archive search candidate source is invalid") from None
+                if row["event_type"] != event.event_type or row["content"] != content:
+                    raise ArchiveStorageError("Archive search candidate differs from source event")
         return [dict(row) for row in rows]

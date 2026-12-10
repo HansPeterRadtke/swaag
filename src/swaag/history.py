@@ -29,7 +29,7 @@ from swaag.questions import question_record, normalize_question, QUESTION_FIELDS
 from swaag.redaction import redact_for_persistence
 from swaag.environment.state import EnvironmentState, ProcessRecord, ShellSessionState, WorkspaceState
 from swaag.heartbeat import validate_worker_phase, validate_worker_substate
-from swaag.history_archive import HistoryArchiveStore
+from swaag.history_archive import ArchiveStorageError, HistoryArchiveStore
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.events import (
     ALLOWED_EVENT_TYPES, READABLE_EVENT_TYPES, EventSchemaError, create_event, verify_event_integrity,
@@ -2813,7 +2813,10 @@ class HistoryStore:
         if archived_entry is not None:
             query = " ".join(part for part in [query_text.strip(), topic_hint.strip()] if part.strip())
             candidate_limit = max(max_results * 4, 16)
-            hits = archive_store.search(session_id, query, limit=candidate_limit + 1)
+            try:
+                hits = archive_store.search(session_id, query, limit=candidate_limit + 1)
+            except ArchiveStorageError as exc:
+                raise HistoryCorruptionError("Archived search candidate integrity failed") from exc
             candidate_limit_reached = len(hits) > candidate_limit
             hits = hits[:candidate_limit]
             if end_sequence is not None:

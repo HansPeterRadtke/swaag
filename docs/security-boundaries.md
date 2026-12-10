@@ -380,6 +380,21 @@ unchanged; the candidate has no old shard and cannot execute. This is not
 retirement of actual archive files, backup admission, restore activation,
 physical erasure, or support for an archived-only or multiple-session history.
 
+### Archived lexical search candidate integrity
+
+Archive FTS rows are derived, not authoritative history. Before returning
+any selected hit, the reader requires an exact integer sequence within the
+catalogued range, no duplicate selected sequence, and a matching event in
+the same shard. It verifies the event's own hash and compares the lexical
+type and full stored content against its canonical event serialization.
+A missing, forged or inconsistent candidate fails closed rather than
+selecting unrelated history or exposing index-only text. The ordinary
+history search also verifies the canonical chain when retrieving the
+selected events. The direct archive search check is bounded by the hits,
+not a whole-index completeness or independent whole-chain guarantee; it
+does not certify concurrent arbitrary filesystem modification or restore
+authority. No source event or index is repaired by a search.
+
 ### Offline original worker and inference derivative review
 
 The internal execution-deletion reviewer covers the exact six tables in
