@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, contextmanager
 
 import json
 import os
 import shutil
 import sqlite3
+import stat
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,6 +65,32 @@ class ArchiveEntry:
     archived_at: str
 
 
+class ArchiveStorageError(RuntimeError):
+    """An archive locator or filesystem observation is not authoritative."""
+
+
+def _direct_directory(path: Path) -> None:
+    try:
+        mode = path.lstat().st_mode
+    except OSError:
+        raise ArchiveStorageError("Archive directory is unverified") from None
+    if not stat.S_ISDIR(mode):
+        raise ArchiveStorageError("Archive directory is not a direct directory")
+
+
+def _direct_file(path: Path, *, allow_missing: bool = False) -> None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if allow_missing:
+            return
+        raise ArchiveStorageError("Archive file is absent") from None
+    except OSError:
+        raise ArchiveStorageError("Archive file is unverified") from None
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ArchiveStorageError("Archive file must be a direct single-link regular file")
+
+
 class HistoryArchiveStore:
     """Immutable per-session SQLite shards. Exact source events remain authoritative."""
 
@@ -73,17 +100,27 @@ class HistoryArchiveStore:
         self.catalog_path = self.archive_root / "catalog.sqlite3"
         self._deletion_guard = DeletionCandidateGuard(self.root)
         self._require_not_deletion_candidate()
-        self.archive_root.mkdir(parents=True, exist_ok=True)
+        # Do not let an archive-root link redirect catalog initialization.
+        try:
+            self.archive_root.lstat()
+        except FileNotFoundError:
+            self.archive_root.mkdir(parents=True, exist_ok=True)
+        _direct_directory(self.archive_root)
         self._init_catalog()
 
     def _require_not_deletion_candidate(self) -> None:
         self._deletion_guard.require()
 
-    def _catalog(self) -> AbstractContextManager[sqlite3.Connection]:
+    def _require_catalog_path(self) -> None:
         self._require_not_deletion_candidate()
+        _direct_directory(self.archive_root)
+        _direct_file(self.catalog_path, allow_missing=True)
+
+    def _catalog(self) -> AbstractContextManager[sqlite3.Connection]:
+        self._require_catalog_path()
         return managed_sqlite_connection(
             self.catalog_path,
-            before_open=self._require_not_deletion_candidate,
+            before_open=self._require_catalog_path,
             pragmas=('PRAGMA journal_mode=WAL',),
         )
 
@@ -106,8 +143,14 @@ class HistoryArchiveStore:
         self._require_not_deletion_candidate()
         now = datetime.now(timezone.utc)
         month_dir = self.archive_root / now.strftime("%Y-%m")
-        month_dir.mkdir(parents=True, exist_ok=True)
+        _direct_directory(self.archive_root)
+        try:
+            month_dir.lstat()
+        except FileNotFoundError:
+            month_dir.mkdir(exist_ok=True)
+        _direct_directory(month_dir)
         shard = month_dir / f"{session_id}.sqlite3"
+        _direct_file(shard, allow_missing=True)
         tmp = shard.with_suffix(".tmp.sqlite3")
         tmp.unlink(missing_ok=True)
         connection = sqlite3.connect(tmp)
@@ -146,15 +189,64 @@ class HistoryArchiveStore:
             rows = connection.execute("SELECT * FROM archived_sessions ORDER BY archived_at DESC").fetchall()
         return [ArchiveEntry(**dict(row)) for row in rows]
 
+    def _validated_shard(self, entry: ArchiveEntry) -> Path:
+        self._require_not_deletion_candidate()
+        try:
+            sid = validate_storage_identifier(entry.session_id, label="session_id")
+            stamp = datetime.fromisoformat(entry.archived_at)
+            if stamp.utcoffset() != timezone.utc.utcoffset(stamp):
+                raise ValueError("archive time is not UTC")
+            if type(entry.event_count) is not int or entry.event_count < 1:
+                raise ValueError("invalid event count")
+            month = self.archive_root / stamp.strftime("%Y-%m")
+            expected = month / f"{sid}.sqlite3"
+            # Compare the exact lexical location, not the result of resolving
+            # an untrusted catalog path. Legacy relative paths remain valid
+            # relative to the same configured working directory.
+            if Path(entry.shard_path).absolute() != expected.absolute():
+                raise ValueError("catalog locator differs from its session")
+        except (ValueError, TypeError, OverflowError):
+            raise ArchiveStorageError("Archive catalog locator is unverified") from None
+        _direct_directory(self.archive_root)
+        _direct_directory(month)
+        _direct_file(expected)
+        return expected.absolute()
+
+    @contextmanager
+    def _shard_connection(self, entry: ArchiveEntry):
+        path = self._validated_shard(entry)
+
+        def before_open():
+            if self._validated_shard(entry) != path:
+                raise ArchiveStorageError("Archive locator changed before opening")
+
+        # Use a literal, escaped file URI, never interpolate catalog text.
+        uri = path.as_uri() + "?mode=ro&immutable=1"
+        with managed_sqlite_connection(
+            uri, uri=True, before_open=before_open,
+            pragmas=("PRAGMA query_only=ON", "PRAGMA trusted_schema=OFF"),
+        ) as connection:
+            if connection.execute(
+                "SELECT 1 FROM events WHERE session_id<>? LIMIT 1",
+                (entry.session_id,),
+            ).fetchone() is not None:
+                raise ArchiveStorageError("Archive contains a foreign session")
+            yield connection
+
+    def _checked_entry(self, row) -> ArchiveEntry:
+        entry = ArchiveEntry(**dict(row))
+        self._validated_shard(entry)
+        return entry
+
     def resolve(self, ref: str) -> ArchiveEntry | None:
         with self._catalog() as connection:
             row = connection.execute("SELECT * FROM archived_sessions WHERE session_id=?", (ref,)).fetchone()
             if row is not None:
-                return ArchiveEntry(**dict(row))
+                return self._checked_entry(row)
             rows = connection.execute("SELECT * FROM archived_sessions WHERE lower(session_name)=lower(?)", (ref,)).fetchall()
         if len(rows) > 1:
             raise ValueError(f"Archived session name is ambiguous: {ref}")
-        return ArchiveEntry(**dict(rows[0])) if rows else None
+        return self._checked_entry(rows[0]) if rows else None
 
     def iter_events(self, ref: str, *, start_sequence: int = 1,
                     end_sequence: int | None = None,
@@ -163,7 +255,6 @@ class HistoryArchiveStore:
         entry = self.resolve(ref)
         if entry is None:
             raise FileNotFoundError(f"Unknown archived session: {ref}")
-        uri = f"file:{entry.shard_path}?mode=ro&immutable=1"
         sql = "SELECT * FROM events WHERE sequence>=?"
         params: list[object] = [start_sequence]
         if end_sequence is not None:
@@ -182,7 +273,7 @@ class HistoryArchiveStore:
             )
             params.extend((receipt_control_id, receipt_control_id))
         sql += " ORDER BY sequence DESC" if reverse else " ORDER BY sequence"
-        with managed_sqlite_connection(uri, uri=True) as connection:
+        with self._shard_connection(entry) as connection:
             for row in connection.execute(sql, params):
                 yield HistoryEvent(
                     id=str(row["event_id"]), sequence=int(row["sequence"]),
@@ -206,8 +297,7 @@ class HistoryArchiveStore:
         if not terms:
             return []
         match = " OR ".join(f'"{term}"' for term in terms)
-        uri = f"file:{entry.shard_path}?mode=ro&immutable=1"
-        with managed_sqlite_connection(uri, uri=True) as connection:
+        with self._shard_connection(entry) as connection:
             rows = connection.execute(
                 "SELECT sequence,event_type,content FROM events_fts WHERE events_fts MATCH ? ORDER BY bm25(events_fts) LIMIT ?",
                 (match, limit),

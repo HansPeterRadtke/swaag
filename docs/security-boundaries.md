@@ -12,7 +12,15 @@ Runtime state belongs under the configured sessions root. Session-scoped filesys
 
 ## History reconstruction boundary
 
-Direct and reverse history reads validate the selected index rows against the canonical event identities, including exact receipt-filter membership and sequence boundaries. A missing, altered, or unexpected selected row fails closed instead of silently substituting index contents for the original conversation. Warm reads retain compact, bounded identity metadata; oversized cold range scans can spill sequence/hash references to temporary storage without copying event payloads into that spill. Archived reads verify the stored chain and count under the archive's existing trust boundary.
+Direct and reverse history reads validate the selected index rows against the canonical event identities, including exact receipt-filter membership and sequence boundaries. A missing, altered, or unexpected selected row fails closed instead of silently substituting index contents for the original conversation. Warm reads retain compact, bounded identity metadata; oversized cold range scans can spill sequence/hash references to temporary storage without copying event payloads into that spill. Archived reads verify the stored chain and count under the archive's existing trust boundary. The ordinary archive reader now binds a catalog
+entry to its exact configured archive directory, UTC archive month, and
+session storage identifier. It refuses redirected catalog/shard locations,
+symlinked archive directories and nonregular or multiply linked database
+files before opening them. The shard connection uses a literal escaped
+read-only URI, rechecks quarantine and locator at entry, and refuses foreign
+session rows. This corrects static locator substitution, not arbitrary
+concurrent hostile filesystem changes or coherent rewriting of canonical
+archives and their indexes.
 
 Full-text history search uses its index to propose candidates, but checks their canonical identities and payloads before serving them. Mixed-session or noncontiguous canonical records are rejected before indexing. Search ranking and completeness still depend on the search index; this is not a proof that every relevant result is found.
 
