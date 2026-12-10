@@ -3,8 +3,27 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from swaag.history import HistoryStore
 from swaag.cli import main
+
+@pytest.fixture(autouse=True)
+def isolated_cli_test_storage(tmp_path, monkeypatch):
+    """No CLI test may initialize the configured owner's persistent stores."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SWAAG_CONFIG", raising=False)
+    for key, value in {
+        "SWAAG__SESSIONS__ROOT": str(tmp_path / "sessions"),
+        "SWAAG__AGENT_DATA__ROOT": str(tmp_path / "agent-data"),
+        "SWAAG__LOGGING__FILE_PATH": str(tmp_path / "operations.jsonl"),
+        "SWAAG__TOOLS__READ_ROOTS": json.dumps([str(tmp_path)]),
+        "SWAAG__MODEL__BASE_URL": "http://127.0.0.1:9999",
+        "SWAAG__MODEL__CACHE_ENABLED": "false",
+        "SWAAG__RETRIEVAL__BACKEND": "unavailable",
+    }.items():
+        monkeypatch.setenv(key, value)
+
 
 
 

@@ -47,6 +47,7 @@ class AttachmentStore:
             raise ValueError("attachment original_name must not be empty")
         digest = hashlib.sha256(data).hexdigest()
         target = self._blob_path(digest)
+        self._deletion_guard.require()
         ensure_dir(target.parent)
         try:
             descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -87,6 +88,7 @@ class AttachmentStore:
         return path.read_bytes()
 
     def public_metadata(self, reference: AttachmentReference) -> dict:
+        self._deletion_guard.require()
         payload = asdict(reference)
         payload.pop("storage_ref", None)
         return payload

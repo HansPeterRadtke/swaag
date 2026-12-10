@@ -12044,6 +12044,14 @@ class AgentRuntime:
             preview_chars=policy.preview_chars,
         )
 
+    def _require_checkpoint_history(self, state: SessionState) -> None:
+        # Check canonical execution authority before touching the workspace.
+        # The short stable control fence also rejects an absent or archived
+        # active source. This preflight is not a filesystem-wide transaction.
+        self.history._require_executable_history(state.session_id)
+        with session_control_lock(self.history, state.session_id):
+            self.history._require_writable_history(state.session_id)
+
     def create_code_checkpoint(
         self,
         state: SessionState,
@@ -12051,6 +12059,7 @@ class AgentRuntime:
         label: str = "",
         workspace_root: str | None = None,
     ) -> dict[str, Any]:
+        self._require_checkpoint_history(state)
         environment = AgentEnvironment(self.config, state)
         root = (
             Path(workspace_root).expanduser().resolve()
@@ -12091,6 +12100,7 @@ class AgentRuntime:
         checkpoint_ref: str = "latest",
         workspace_root: str | None = None,
     ) -> dict[str, Any]:
+        self._require_checkpoint_history(state)
         if not state.code_checkpoints:
             raise RuntimeError("No code checkpoints are available")
         if checkpoint_ref in {"latest", ""}:

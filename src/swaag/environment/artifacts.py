@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 
 from swaag.fsops import ensure_dir, write_text
+from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.utils import new_id, scoped_storage_path, sha256_text, utc_now_iso
 
 
@@ -30,6 +31,8 @@ class TextArtifactStore:
 
     def __init__(self, sessions_root: Path, session_id: str):
         self.sessions_root = Path(sessions_root).expanduser().resolve()
+        self._deletion_guard = DeletionCandidateGuard(self.sessions_root)
+        self._deletion_guard.require()
         session_root = scoped_storage_path(
             self.sessions_root,
             session_id,
@@ -48,6 +51,7 @@ class TextArtifactStore:
         return self.root / f"{artifact_id}.json"
 
     def create(self, text: str, *, kind: str) -> TextArtifact:
+        self._deletion_guard.require()
         if self.archive_root.exists():
             raise RuntimeError(f"Cannot add an artifact to archived session: {self.session_id}")
         ensure_dir(self.root)
@@ -69,6 +73,7 @@ class TextArtifactStore:
 
     def create_from_file(self, source: Path, *, kind: str) -> TextArtifact:
         """Persist exact bytes with bounded memory; text views disclose decoding policy."""
+        self._deletion_guard.require()
         if self.archive_root.exists():
             raise RuntimeError(f"Cannot add an artifact to archived session: {self.session_id}")
         ensure_dir(self.root)
@@ -119,6 +124,7 @@ class TextArtifactStore:
         return size_chars, size_bytes, digest.hexdigest()
 
     def get(self, artifact_id: str) -> TextArtifact:
+        self._deletion_guard.require()
         if not artifact_id or "/" in artifact_id or "\\" in artifact_id or ".." in artifact_id:
             raise ValueError("invalid artifact_id")
         archived_metadata_path = self.archive_root / f"{artifact_id}.json"
@@ -154,6 +160,7 @@ class TextArtifactStore:
         if max_chars <= 0:
             raise ValueError("max_chars must be positive")
         artifact = self.get(artifact_id)
+        self._deletion_guard.require()
         start = min(start_offset, artifact.size_chars)
         end = min(artifact.size_chars, start + max_chars)
         # Character offsets remain stable across Unicode and CRLF boundaries.
@@ -182,6 +189,7 @@ class TextArtifactStore:
         }
 
     def archive(self) -> int:
+        self._deletion_guard.require()
         if not self.root.exists():
             return 0
         if self.archive_root.exists():

@@ -10,7 +10,9 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Sequence
 
-from swaag.config import load_config
+from swaag.config import AgentConfig, load_config
+from swaag.history_quarantine import deletion_candidate_observed
+from swaag.history import HistoryStore
 from swaag.communication import CommunicationService
 from swaag.mcp import McpAdapter
 from swaag.operations_log import configure_operations_log
@@ -270,8 +272,8 @@ def _run_doctor(runtime: AgentRuntime, emit_json: bool, session_ref: str | None)
     return 0
 
 
-def _run_sessions(runtime: AgentRuntime, emit_json: bool) -> int:
-    entries = runtime.history.list_session_entries()
+def _run_sessions(history: HistoryStore, emit_json: bool) -> int:
+    entries = history.list_session_entries()
     if emit_json:
         print(stable_json_dumps(entries, indent=2))
         return 0
@@ -321,6 +323,61 @@ def _parse_history_args(values: list[str]) -> tuple[str, str, str]:
     return "show", values[0], ""
 
 
+def _print_history_events(history: HistoryStore, session_id: str, tail: int,
+                          event_types: list[str]) -> int:
+    events = history.read_history(session_id)
+    if event_types:
+        allowed = set(event_types)
+        events = [event for event in events if event.event_type in allowed]
+    if tail > 0:
+        events = events[-tail:]
+    for event in events:
+        print(stable_json_dumps(asdict(event)))
+    return 0
+
+
+def _print_history_detail(result: dict, max_results: int) -> int:
+    if max_results > 0:
+        matches = result.get("matches", [])
+        if len(matches) > max_results:
+            result["result_limit_reached"] = True
+        result["matches"] = matches[:max_results]
+        result["match_count"] = len(result["matches"])
+        result["result_limit"] = min(
+            int(result.get("result_limit", max_results)),
+            max_results,
+        )
+    print(stable_json_dumps(result, indent=2))
+    return 0
+
+
+def _run_staged_history_cli(config: AgentConfig, args) -> int:
+    """No ordinary runtime, operation log, provider, or coordination stores."""
+    if args.command not in {"sessions", "history"}:
+        print("ERROR: Staged history deletion candidate is read-only.", file=sys.stderr)
+        return 1
+    history = HistoryStore(config.sessions.root, write_projections=False,
+                           require_deletion_candidate=True)
+    if args.command == "sessions":
+        return _run_sessions(history, args.json)
+    mode, session_ref, extra = _parse_history_args(args.history_args)
+    if mode not in {"show", "detail"}:
+        print("ERROR: Staged history deletion candidate is read-only.", file=sys.stderr)
+        return 1
+    session_id = history.resolve_session_ref(session_ref, latest_if_none=(session_ref in {"", "latest"}))
+    if session_id is None:
+        print(f"ERROR: Session not found: {session_ref!r}", file=sys.stderr)
+        return 1
+    if mode == "show":
+        return _print_history_events(history, session_id, args.tail, args.event_type)
+    policy = config.history_search
+    result = history.query_history_details(
+        session_id, extra, topic_hint=args.topic, max_results=policy.max_results,
+        token_score=policy.token_score, exact_score=policy.exact_score,
+        type_bonus=policy.type_bonus, preview_chars=policy.preview_chars)
+    return _print_history_detail(result, args.max_results)
+
+
 def _run_history(
     runtime: AgentRuntime,
     history_args: list[str],
@@ -348,15 +405,7 @@ def _run_history(
         return 0 if result['source_eligible'] else 3
 
     if mode == "show":
-        events = runtime.history.read_history(session_id)
-        if event_types:
-            allowed = set(event_types)
-            events = [event for event in events if event.event_type in allowed]
-        if tail > 0:
-            events = events[-tail:]
-        for event in events:
-            print(stable_json_dumps(asdict(event)))
-        return 0
+        return _print_history_events(runtime.history, session_id, tail, event_types)
     if mode == "replay":
         state = runtime.history.rebuild_from_history(session_id)
         print(stable_json_dumps(asdict(state), indent=2))
@@ -382,18 +431,7 @@ def _run_history(
             query_text=extra,
             topic_hint=topic,
         )
-        if max_results > 0:
-            matches = result.get("matches", [])
-            if len(matches) > max_results:
-                result["result_limit_reached"] = True
-            result["matches"] = matches[:max_results]
-            result["match_count"] = len(result["matches"])
-            result["result_limit"] = min(
-                int(result.get("result_limit", max_results)),
-                max_results,
-            )
-        print(stable_json_dumps(result, indent=2))
-        return 0
+        return _print_history_detail(result, max_results)
     raise SystemExit(f"Unhandled history mode: {mode}")
 
 
@@ -511,6 +549,13 @@ def _run_communication(runtime: AgentRuntime, args) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    config = load_config(args.config)
+    if deletion_candidate_observed(config.sessions.root):
+        try:
+            return _run_staged_history_cli(config, args)
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
 
     otlp_export_runtime = None
     if (
@@ -521,7 +566,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         otlp_export_runtime = configure_otlp_export_from_environment()
 
-    config = load_config(args.config)
     if args.command in {"ask", "chat"}:
         if args.root is not None:
             # Only a direct CLI parameter changes explicit workspace authority.
@@ -576,7 +620,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             _print_tools(runtime)
             return 0
         if args.command == "sessions":
-            return _run_sessions(runtime, args.json)
+            return _run_sessions(runtime.history, args.json)
         if args.command == "rename":
             return _run_rename(runtime, args.session, args.new_name)
         if args.command == "control":

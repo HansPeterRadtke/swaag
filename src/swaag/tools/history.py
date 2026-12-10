@@ -236,7 +236,8 @@ class HistorySearchTool(Tool):
         cfg = context.config.history_search
         requested = validated_input["max_results"] or cfg.max_results
         max_results = max(1, min(int(requested), int(cfg.max_results)))
-        store = HistoryStore(context.config.sessions.root, write_projections=False)
+        store = HistoryStore(context.config.sessions.root, write_projections=False,
+                             require_deletion_candidate=context.history_inspection_only)
         session_ref = _active_session_ref(validated_input["session_ref"], context)
         search_end_sequence = _search_end_before_current_action(
             store,
@@ -378,7 +379,8 @@ class HistoryWindowTool(Tool):
         return {"history_window_read"}
 
     def execute(self, validated_input: dict[str, Any], context: ToolContext) -> ToolExecutionResult:
-        store = HistoryStore(context.config.sessions.root, write_projections=False)
+        store = HistoryStore(context.config.sessions.root, write_projections=False,
+                             require_deletion_candidate=context.history_inspection_only)
         session_ref = _active_session_ref(validated_input["session_ref"], context)
         session_id = store.resolve_session_ref(session_ref, latest_if_none=False)
         if session_id is None:
@@ -498,7 +500,8 @@ class HistoryAnalyzeTool(Tool):
         return None
 
     def execute(self, validated_input: dict[str, Any], context: ToolContext) -> ToolExecutionResult:
-        store = HistoryStore(context.config.sessions.root, write_projections=False)
+        store = HistoryStore(context.config.sessions.root, write_projections=False,
+                             require_deletion_candidate=context.history_inspection_only)
         session_ref = _active_session_ref(validated_input["session_ref"], context)
         search_end_sequence = _search_end_before_current_action(
             store,

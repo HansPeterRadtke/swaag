@@ -8,24 +8,28 @@ from pathlib import Path
 from swaag.events import DELETION_CANDIDATE_MANIFEST
 
 
+def deletion_candidate_observed(root: Path) -> bool:
+    """Only verified absence of the marker permits ordinary storage access."""
+    marker = Path(root).expanduser() / DELETION_CANDIDATE_MANIFEST
+    try:
+        # lstat also observes a dangling symlink; inaccessible is not absent.
+        marker.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
 class DeletionCandidateGuard:
     """A per-store fence that remains closed after quarantine is observed."""
 
     def __init__(self, root: Path):
-        self._marker = Path(root).expanduser() / DELETION_CANDIDATE_MANIFEST
+        self._root = Path(root).expanduser()
         self._quarantined = False
 
     def require(self) -> None:
         if not self._quarantined:
-            try:
-                # lstat observes a dangling symlink as well as a normal
-                # marker. Only confirmed absence permits ordinary use.
-                self._marker.lstat()
-            except FileNotFoundError:
-                return
-            except OSError:
-                # An inaccessible marker is not a verified absence.
-                self._quarantined = True
-            else:
-                self._quarantined = True
-        raise RuntimeError("Staged history deletion candidate is quarantined")
+            self._quarantined = deletion_candidate_observed(self._root)
+        if self._quarantined:
+            raise RuntimeError("Staged history deletion candidate is quarantined")

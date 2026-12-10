@@ -19,6 +19,7 @@ from weakref import WeakValueDictionary
 
 from swaag.capacity import positive_capacity, require_capacity
 from swaag.session_lock import exclusive_control_mutation, session_execution_lock, session_control_lock
+from swaag.history_quarantine import deletion_candidate_observed
 from swaag.control_retirement import (
     CONTROL_RETIREMENT_MIGRATION, ControlPayloadRetired, ControlRetirementIncomplete,
     RetiredControl, projection_paths, inspect_projection, remove_verified_projection,
@@ -548,10 +549,11 @@ class HistoryStore:
         event_observer: Callable[[HistoryEvent], None] | None = None,
         secret_values: Iterable[str] = (),
         max_pending_controls: int = 256,
+        require_deletion_candidate: bool = False,
     ):
         self.max_pending_controls = positive_capacity(max_pending_controls, "max_pending_controls")
         self.root = Path(root).expanduser()
-        self.write_projections = write_projections
+        self.write_projections = write_projections and not require_deletion_candidate
         self.event_observer = event_observer
         self.secret_values = tuple(str(item) for item in secret_values if str(item))
         # Verified JSONL state within this process. The complete history is
@@ -562,7 +564,9 @@ class HistoryStore:
         # edits invalidate this cache and trigger full integrity validation.
         self._verified_jsonl_stats = _verified_jsonl_stats_for(self.root)
         self._candidate_observation = None
-        self._candidate_quarantined = False
+        # Explicit inspection never falls back to creating an ordinary store
+        # if the marker disappears between the caller probe and this open.
+        self._candidate_quarantined = require_deletion_candidate
         if not self.is_deletion_candidate():
             _ensure_directory(self.root)
             self._init_sqlite_history()
@@ -571,7 +575,7 @@ class HistoryStore:
     def is_deletion_candidate(self) -> bool:
         # Once observed, removing a marker cannot authorize this instance.
         # This is not a durable external tamper fence for a fresh process.
-        if os.path.lexists(self.root / DELETION_CANDIDATE_MANIFEST):
+        if not self._candidate_quarantined and deletion_candidate_observed(self.root):
             self._candidate_quarantined = True
         return self._candidate_quarantined
 

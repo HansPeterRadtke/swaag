@@ -13,7 +13,8 @@ from swaag.tools.agent_workspace import AGENT_WORKSPACE_TOOLS
 from swaag.tools.artifacts import ARTIFACT_TOOLS
 from swaag.tools.attachments import ATTACHMENT_TOOLS
 from swaag.tools.builtin import BUILTIN_TOOLS
-from swaag.tools.history import HISTORY_TOOLS
+from swaag.history_quarantine import deletion_candidate_observed
+from swaag.tools.history import HISTORY_TOOLS, HistorySearchTool, HistoryWindowTool, HistoryAnalyzeTool
 from swaag.tools.prompt_instructions import PROMPT_INSTRUCTION_TOOLS
 from swaag.tools.background_work import BACKGROUND_WORK_TOOLS
 from swaag.tools.questions import QUESTION_TOOLS
@@ -23,6 +24,9 @@ from swaag.tools.terminal import TERMINAL_TOOLS
 from swaag.tools.control import CONTROL_TOOLS
 from swaag.tools.orchestration import ORCHESTRATION_TOOLS
 from swaag.types import SessionState, ToolExecutionResult, ToolInvocation
+
+
+_HISTORY_INSPECTION_TYPES = (HistorySearchTool, HistoryWindowTool, HistoryAnalyzeTool)
 
 
 class LoadToolsTool(Tool):
@@ -272,7 +276,10 @@ class ToolRegistry:
         tool_call_id: str | None = None,
     ) -> tuple[Tool, ToolContext, ToolInvocation]:
         tool = self.get(name)
-        capabilities = dict(runtime_capabilities or {})
+        inspection_only = deletion_candidate_observed(config.sessions.root)
+        if inspection_only and type(tool) not in _HISTORY_INSPECTION_TYPES:
+            raise RuntimeError("Staged history deletion candidate is read-only; ordinary tools are refused")
+        capabilities = {} if inspection_only else dict(runtime_capabilities or {})
         configured_names = set(config.tools.enabled)
         if name != "load_tools" and name not in configured_names:
             raise PermissionError(f"Tool is not enabled by configuration: {name}")
@@ -290,11 +297,12 @@ class ToolRegistry:
         context = ToolContext(
             config=config,
             session_state=session_copy,
-            environment=AgentEnvironment(config, session_copy),
-            semantic_call=semantic_call,
-            delegated_tools=tuple(delegated_tools),
+            environment=None if inspection_only else AgentEnvironment(config, session_copy),
+            semantic_call=None if inspection_only else semantic_call,
+            delegated_tools=() if inspection_only else tuple(delegated_tools),
             runtime_capabilities=capabilities,
             tool_call_id=tool_call_id,
+            history_inspection_only=inspection_only,
         )
         validated = tool.validate(raw_input)
         effective_kind = tool.effective_kind(validated)
@@ -306,6 +314,12 @@ class ToolRegistry:
         return tool, context, invocation
 
     def execute_prepared(self, tool: Tool, context: ToolContext, invocation: ToolInvocation) -> ToolExecutionResult:
+        if context.history_inspection_only:
+            if (type(tool) not in _HISTORY_INSPECTION_TYPES
+                    or context.environment is not None or context.semantic_call is not None):
+                raise RuntimeError("Invalid quarantined history inspection context")
+        elif deletion_candidate_observed(context.config.sessions.root):
+            raise RuntimeError("Staged history deletion candidate is read-only; prepared execution is refused")
         timeout = tool.execution_timeout_seconds(context)
         if timeout is None:
             # Runtime-backed semantic tools own individually bounded model calls and

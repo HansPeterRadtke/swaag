@@ -414,3 +414,31 @@ is not silently adopted or repaired. All link additions and the cursor
 advance remain in one database transaction. This is a structural and
 existing-reference guard, not independent proof of a caller-supplied
 event's original content or repair of unseen pre-existing corruption.
+
+
+### Inspection-only CLI and remaining direct payload boundaries
+
+Staged deletion candidates may be listed and queried by the ordinary CLI
+only through the verified history inspection reader (session listing,
+history show/detail). This route does not initialize the agent runtime,
+operations log, telemetry exporter, provider, or coordination stores.
+The marker probe and explicit inspection-only open fail closed on an
+inaccessible or disappearing marker; the latter cannot create a fresh
+ordinary history root. Other CLI commands refuse candidate storage.
+Direct text artifact and attachment metadata APIs use the existing
+sticky quarantine guard, including payload reads, writes and archival.
+Code checkpoint creation and restoration verify canonical execution
+and active source authority before touching workspace files. This is a
+cooperating preflight, not a transaction spanning an arbitrary external
+filesystem change, a complete inventory of all derivatives, or live
+deletion/restore authorization. CLI fixtures explicitly isolate storage
+and operation logs from owner roots.
+
+Direct registry inspection of a quarantined history is restricted to the
+exact built-in history search, window and analysis tools, subject to normal
+configuration and permission checks. These contexts construct no ordinary
+agent environment, expose no delegated capability or semantic provider,
+and require candidate inspection even if the marker disappears before the
+prepared invocation runs. Other prepared tools are refused if quarantine
+is observed before execution. This does not constitute a cross-process
+transaction or permission to restore or activate a deletion candidate.

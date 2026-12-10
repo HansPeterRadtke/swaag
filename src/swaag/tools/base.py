@@ -95,17 +95,20 @@ class SemanticCallRequest:
 class ToolContext:
     config: AgentConfig
     session_state: SessionState
-    environment: "AgentEnvironment"
+    environment: "AgentEnvironment | None"
     semantic_call: Callable[[SemanticCallRequest], dict[str, Any]] | None = None
     delegated_tools: tuple["DelegatedToolSpec", ...] = ()
     runtime_capabilities: dict[str, object] = field(default_factory=dict)
     tool_call_id: str | None = None
+    history_inspection_only: bool = False
 
     @property
     def read_roots(self) -> list[Path]:
         return self.config.tools.read_roots
 
     def call_semantic(self, request: SemanticCallRequest) -> dict[str, Any]:
+        if self.history_inspection_only:
+            raise RuntimeError("Quarantined history cannot authorize semantic calls")
         if self.semantic_call is None:
             raise RuntimeError(
                 "This model-backed capability requires the AgentRuntime semantic-call service"
