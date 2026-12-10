@@ -355,6 +355,23 @@ not verify the old model's actual embedding fidelity or infer semantic
 similarity; it relies on separately reviewed dispositions and source
 quiescence. It does not activate or delete any live storage.
 
+### Offline original archive-copy review
+
+The explicit projected-deletion reviewer can account for one closed, private
+in-root archive shard that is an exact prefix of the reviewed active canonical
+journal. An independent transient review binds the full original catalog and
+shard bytes, month and prefix length. The catalog must contain exactly the
+same session, historical name, in-root path, event count and valid UTC archive
+month. Every original event row and lexical row must match the prefix and
+exact v1 archive schema; SQLite extent, integrity and lexical-index consistency
+are checked without writing to the source. Unknown entries, sidecars, links,
+foreign sessions, stale reviews, relocated catalog references and inconsistent
+copies are refused. Original archive file commitments are transient known-copy
+checks, not part of the staged deletion fence. The original archive is retained
+unchanged; the candidate has no old shard and cannot execute. This is not
+retirement of actual archive files, backup admission, restore activation,
+physical erasure, or support for an archived-only or multiple-session history.
+
 ### Offline original worker and inference derivative review
 
 The internal execution-deletion reviewer covers the exact six tables in

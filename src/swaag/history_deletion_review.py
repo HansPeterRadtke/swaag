@@ -10,7 +10,6 @@ inventory is terminal and explicitly reviewed for retirement or retention.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from contextlib import closing
 import hashlib
 import json
 import os
@@ -28,7 +27,7 @@ from swaag.history import _CONTROL_ACCEPTANCE_EVENT_TYPES, ACTIVE_RUN_FILE_NAME
 from swaag.history_deletion_admission import (
     CompositeDeletionFence, CompositeDeletionError, RetiredControlRecord,
     RetiredOperationRecord, _file_stamp, _checked_snapshot, _MAX_DB_BYTES,
-    _MAX_RECEIPTS, _event_row, _fts_row, _require_rows, _schema,
+    _MAX_RECEIPTS, _event_row, _fts_row, _require_rows,
     _CONTROL_KEYS, _OPERATION_KEYS, _receipt_digest, _strict_receipt_json,
     RetainedReceiptCommitment, _validated_retained_row, _check_receipt_references,
 )
@@ -43,8 +42,9 @@ from swaag.history_deletion_projections import (
     ProjectionDisposition, scan_session_sources, require_reviewed_session_projections,
 )
 from swaag.history_privacy import RetiredOperation
-from swaag.history_archive import _ARCHIVE_CATALOG_MIGRATIONS
-from swaag.sqlite_schema import apply_sqlite_migrations
+from swaag.history_deletion_archive import (
+    ArchiveSourceReview, scan_archive_sources, require_reviewed_archive_source,
+)
 from swaag.session_lock import SESSION_CONTROL_LOCK_DIRECTORY
 from swaag.types import HistoryEvent
 from swaag.utils import stable_json_dumps, validate_storage_identifier
@@ -94,12 +94,12 @@ def _read_original_events(path: Path, session_id: str):
     return tuple(events)
 
 
-def _source_stamps(root: Path, sid: str):
+def _source_stamps(root: Path, sid: str, archive_review: ArchiveSourceReview | None = None):
     if (root.resolve()!=root or os.path.lexists(root/DELETION_CANDIDATE_MANIFEST)
             or os.path.lexists(root/sid/ACTIVE_RUN_FILE_NAME)):
         raise CompositeDeletionError("original snapshot is indirect, staged or not quiescent")
     # This first-generation compiler deliberately refuses other sessions,
-    # archives, and unknown root-level stores. Known per-session projections
+    # unreviewed archive copies, and unknown root-level stores. Known per-session projections
     # are not the authority; the original remains untouched outside the new
     # candidate. Their full cross-store retirement is a separate operation.
     paths = {
@@ -119,16 +119,7 @@ def _source_stamps(root: Path, sid: str):
         if name=="derived_embeddings.sqlite3" and not os.path.lexists(path):
             continue
         paths[path]=_file_stamp(path,directory=False,max_bytes=_MAX_DB_BYTES)
-    archive=root/"archives"
-    if os.path.lexists(archive):
-        paths[archive]=_file_stamp(archive,directory=True)
-        with os.scandir(archive) as entries:
-            for entry in entries:
-                if entry.name!="catalog.sqlite3":
-                    raise CompositeDeletionError("archived source is outside the supported review scope")
-        catalog=archive/"catalog.sqlite3"
-        if os.path.lexists(catalog):
-            paths[catalog]=_file_stamp(catalog,directory=False,max_bytes=_MAX_DB_BYTES)
+    paths.update(scan_archive_sources(root,sid,archive_review))
     # The stable receipt/journal lock is mechanical empty metadata, not
     # history content. Review only the exact private empty lock belonging
     # to this one supported original; reject extra, unsafe or nonempty files.
@@ -148,22 +139,6 @@ def _source_stamps(root: Path, sid: str):
 
 
 def _check_other_supported_stores(root,sid,stamps):
-    catalog=root/"archives"/"catalog.sqlite3"
-    if catalog in stamps:
-        with closing(sqlite3.connect(catalog.as_uri()+"?mode=ro&immutable=1",uri=True)) as db:
-            db.execute("PRAGMA query_only=ON")
-            with closing(sqlite3.connect(":memory:")) as clean:
-                apply_sqlite_migrations(clean,store_name="archive catalog",
-                                        migrations=_ARCHIVE_CATALOG_MIGRATIONS)
-                _require_rows(db,"SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name",
-                              _schema(clean),"original archive schema")
-            if db.execute("PRAGMA user_version").fetchone()[0]!=len(_ARCHIVE_CATALOG_MIGRATIONS):
-                raise CompositeDeletionError("unsupported original archive catalog")
-            if (db.execute("PRAGMA page_count").fetchone()[0]
-                    * db.execute("PRAGMA page_size").fetchone()[0]!=catalog.stat().st_size
-                    or list(db.execute("PRAGMA integrity_check"))!=[("ok",)]):
-                raise CompositeDeletionError("original archive catalog integrity failed")
-            _require_rows(db,"SELECT * FROM archived_sessions",(),"original archive inventory")
     embedding=root/"derived_embeddings.sqlite3"
     if embedding in stamps:
         with _checked_snapshot(embedding) as db:
@@ -408,11 +383,13 @@ def compile_reviewed_projected_deletion(
     operation_dispositions: Sequence[ReceiptDisposition],
     projection_dispositions: Sequence[ProjectionDisposition],
     embedding_review: EmbeddingSourceReview | None = None,
+    archive_review: ArchiveSourceReview | None = None,
 ) -> tuple[tuple[HistoryEvent,...],CompositeDeletionFence,tuple[dict,...],tuple[dict,...]]:
     """Mixed review with explicit complete supported per-session file proof.
 
     A present original semantic index additionally requires an explicit
-    file/row/cursor review. Original review digests are transient, not
+    file/row/cursor review. One in-root archived copy requires explicit
+    exact catalog/shard/prefix review. Original review digests are transient, not
     post-deletion hashes.
     The isolated result keeps canonical surviving records and exact retained
     terminal rows, not executable projections or independent external data.
@@ -424,7 +401,7 @@ def compile_reviewed_projected_deletion(
         selected_message_sequences=selected_message_sequences,
         control_dispositions=control_dispositions,operation_dispositions=operation_dispositions,
         allow_retention=True,projection_dispositions=projection_dispositions,
-        embedding_review=embedding_review)
+        embedding_review=embedding_review,archive_review=archive_review)
 
 
 def _compile_reviewed(
@@ -436,6 +413,7 @@ def _compile_reviewed(
     allow_retention: bool,
     projection_dispositions: Sequence[ProjectionDisposition] | None = None,
     embedding_review: EmbeddingSourceReview | None = None,
+    archive_review: ArchiveSourceReview | None = None,
 ):
     """Compile the supported bundle against its actual reviewed originals.
 
@@ -448,12 +426,13 @@ def _compile_reviewed(
     sid=validate_storage_identifier(session_id,label="session_id")
     root=Path(original_snapshot).absolute()
     try:
-        before=_source_stamps(root,sid)
+        before=_source_stamps(root,sid,archive_review)
         original=_read_original_events(root/sid/"complete_history.jsonl",sid)
         candidate,canonical=compile_canonical_deletion_candidate(
             original,session_id=sid,deletion_id=deletion_id,
             dispositions=event_dispositions,
             selected_message_sequences=selected_message_sequences)
+        archive_hashes=require_reviewed_archive_source(root,sid,before,original,archive_review)
         _check_other_supported_stores(root,sid,before)
         controls=_reviewed_rows(root,"history.sqlite3","control_messages",_CONTROL_KEYS,
                                 control_dispositions,sid,original,allow_retention=allow_retention)
@@ -472,6 +451,7 @@ def _compile_reviewed(
         retired_hashes={item.expected_row_sha256 for item in
                         (*control_dispositions,*operation_dispositions) if item.retire}
         retired_hashes.update(projection_hashes)
+        retired_hashes.update(archive_hashes)
         embedding_lineage=None
         if projection_dispositions is not None:
             embedding_lineage=require_reviewed_embedding_source(
@@ -495,7 +475,7 @@ def _compile_reviewed(
             controls,_CONTROL_KEYS,kept_controls,lineage,retired_controls,retired_operations,vector_signatures)
         retained_operations,operation_commitments=_review_retained(
             operations,_OPERATION_KEYS,kept_operations,lineage,retired_controls,retired_operations,vector_signatures)
-        if before!=_source_stamps(root,sid):
+        if before!=_source_stamps(root,sid,archive_review):
             raise CompositeDeletionError("original snapshot changed during receipt review")
         fence=CompositeDeletionFence(canonical,reviewed_controls,reviewed_operations,
                                      control_commitments,operation_commitments)

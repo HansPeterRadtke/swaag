@@ -37,6 +37,24 @@ _ARCHIVE_CATALOG_MIGRATIONS = (
 )
 
 
+# Preserve the exact existing v1 schema, including the SQL stored by SQLite.
+_ARCHIVE_SHARD_SCHEMA = """
+                CREATE TABLE events (
+                    session_id TEXT NOT NULL,
+                    sequence INTEGER NOT NULL,
+                    event_id TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL,
+                    prev_hash TEXT,
+                    event_hash TEXT NOT NULL,
+                    PRIMARY KEY(session_id, sequence)
+                );
+                CREATE VIRTUAL TABLE events_fts USING fts5(sequence UNINDEXED, event_type, content, tokenize='unicode61');
+                """
+
+
 @dataclass(slots=True, frozen=True)
 class ArchiveEntry:
     session_id: str
@@ -94,23 +112,7 @@ class HistoryArchiveStore:
         tmp.unlink(missing_ok=True)
         connection = sqlite3.connect(tmp)
         try:
-            connection.executescript(
-                """
-                CREATE TABLE events (
-                    session_id TEXT NOT NULL,
-                    sequence INTEGER NOT NULL,
-                    event_id TEXT NOT NULL,
-                    timestamp TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    metadata_json TEXT NOT NULL,
-                    prev_hash TEXT,
-                    event_hash TEXT NOT NULL,
-                    PRIMARY KEY(session_id, sequence)
-                );
-                CREATE VIRTUAL TABLE events_fts USING fts5(sequence UNINDEXED, event_type, content, tokenize='unicode61');
-                """
-            )
+            connection.executescript(_ARCHIVE_SHARD_SCHEMA)
             for event in events:
                 payload = json.dumps(event.payload, sort_keys=True, separators=(",", ":"))
                 metadata = json.dumps(event.metadata, sort_keys=True, separators=(",", ":"))

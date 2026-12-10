@@ -530,6 +530,34 @@ def _file_stamp(path: Path, *, directory: bool, max_bytes: int = 0):
     return (st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+def _exact_database_digest(path: Path, expected_stamp):
+    """Stream a closed bounded database, without following a file symlink."""
+    if _file_stamp(path,directory=False,max_bytes=_MAX_DB_BYTES)!=expected_stamp:
+        raise CompositeDeletionError("original database changed")
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    with os.fdopen(fd,"rb") as stream:
+        def identity():
+            st=os.fstat(stream.fileno())
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid()
+                    or st.st_nlink!=1 or st.st_mode & 0o077):
+                raise CompositeDeletionError("unsafe original database")
+            return (st.st_dev,st.st_ino,st.st_mode,st.st_size,st.st_mtime_ns,st.st_ctime_ns)
+        if identity()!=expected_stamp:
+            raise CompositeDeletionError("original database changed during open")
+        h=hashlib.sha256()
+        total=0
+        while chunk:=stream.read(1024*1024):
+            total+=len(chunk)
+            if total>expected_stamp[3]:
+                raise CompositeDeletionError("original database grew during review")
+            h.update(chunk)
+        if total!=expected_stamp[3] or identity()!=expected_stamp:
+            raise CompositeDeletionError("original database changed during read")
+    if _file_stamp(path,directory=False,max_bytes=_MAX_DB_BYTES)!=expected_stamp:
+        raise CompositeDeletionError("original database changed after read")
+    return h.hexdigest()
+
+
 def _require_directory_entries(path: Path, expected: set[str], error: str):
     remaining = set(expected)
     # Reject an unknown child immediately instead of allocating an unbounded
