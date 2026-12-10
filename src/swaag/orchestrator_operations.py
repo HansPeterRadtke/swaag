@@ -9,13 +9,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import sqlite3
 import time
 from pathlib import Path
 
-from swaag.events import DELETION_CANDIDATE_MANIFEST
+from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 
 
@@ -74,7 +73,7 @@ class OperationPayloadRetired(RuntimeError):
 class OrchestratorOperations:
     def __init__(self, root: Path):
         self.path = Path(root) / "orchestrator_operations.sqlite3"
-        self._candidate_quarantined = False
+        self._deletion_guard = DeletionCandidateGuard(self.path.parent)
         self._require_not_deletion_candidate()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
@@ -82,10 +81,7 @@ class OrchestratorOperations:
                 db, store_name="orchestrator operations", migrations=_OPERATION_MIGRATIONS)
 
     def _require_not_deletion_candidate(self) -> None:
-        if os.path.lexists(self.path.parent / DELETION_CANDIDATE_MANIFEST):
-            self._candidate_quarantined = True
-        if self._candidate_quarantined:
-            raise RuntimeError("Staged history deletion candidate is quarantined")
+        self._deletion_guard.require()
 
     def connect(self):
         self._require_not_deletion_candidate()

@@ -13,7 +13,8 @@ from typing import Iterable, Iterator
 
 from swaag.sqlite_schema import apply_sqlite_migrations, managed_sqlite_connection
 from swaag.types import HistoryEvent
-from swaag.events import HISTORY_DELETION_GAP, DELETION_CANDIDATE_MANIFEST
+from swaag.events import HISTORY_DELETION_GAP
+from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.utils import validate_storage_identifier
 
 
@@ -52,16 +53,13 @@ class HistoryArchiveStore:
         self.root = Path(root).expanduser()
         self.archive_root = self.root / "archives"
         self.catalog_path = self.archive_root / "catalog.sqlite3"
-        self._candidate_quarantined = False
+        self._deletion_guard = DeletionCandidateGuard(self.root)
         self._require_not_deletion_candidate()
         self.archive_root.mkdir(parents=True, exist_ok=True)
         self._init_catalog()
 
     def _require_not_deletion_candidate(self) -> None:
-        if os.path.lexists(self.root / DELETION_CANDIDATE_MANIFEST):
-            self._candidate_quarantined = True
-        if self._candidate_quarantined:
-            raise RuntimeError("Staged history deletion candidate is quarantined")
+        self._deletion_guard.require()
 
     def _catalog(self) -> AbstractContextManager[sqlite3.Connection]:
         self._require_not_deletion_candidate()

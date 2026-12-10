@@ -424,7 +424,11 @@ history show/detail). This route does not initialize the agent runtime,
 operations log, telemetry exporter, provider, or coordination stores.
 The marker probe and explicit inspection-only open fail closed on an
 inaccessible or disappearing marker; the latter cannot create a fresh
-ordinary history root. Other CLI commands refuse candidate storage.
+ordinary history root. Other CLI commands refuse candidate storage. The archive, embedding, and
+orchestrator-operation stores use the same sticky, fail-closed marker
+observation: an inaccessible marker is not evidence of its absence. An
+existing store and a deferred connection are refused before further I/O,
+and later disappearance of an observed marker cannot reopen that instance.
 Direct text artifact and attachment metadata APIs use the existing
 sticky quarantine guard, including payload reads, writes and archival.
 Code checkpoint creation and restoration verify canonical execution
