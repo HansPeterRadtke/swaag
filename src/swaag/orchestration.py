@@ -1279,7 +1279,10 @@ class OrchestrationManager:
                 objective = self._objective_with_inputs(plan_id, node)
                 worker = manager.create(
                     objective,
-                    name=f"plan:{plan_id}:{node['node_id']}",
+                    # A node can have several distinct worker attempts. Its
+                    # stable plan/node identity is not a unique session name.
+                    # Never rename or reuse a previous worker's history.
+                    name=f"plan:{plan_id}:{node['node_id']}:{new_id('attempt')}",
                     inference_weight=float(node["priority"]),
                     **({"completion_mode": "continuous"} if node.get("completion_mode") == "continuous" else {}),
                 )
