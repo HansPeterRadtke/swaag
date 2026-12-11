@@ -497,3 +497,19 @@ row. The explicit read-only coverage check scans the closed shard; ordinary
 bounded queries do not promise whole-index completeness or independent proof
 of every internal FTS posting in an already damaged archive. This is not
 selective deletion, restore authorization, or physical erasure certification.
+
+### Fresh-byte sealed offline deletion bundle
+
+The separate internal sealed staging/admission API builds a new composite
+deletion candidate through the existing reviewed logical staging workflow,
+then binds all five exact closed files (manifest, journal, three databases)
+to an independently retained external SHA-256/size inventory. It refuses to
+re-seal a pre-existing root. Admission requires that trusted seal as well
+as all existing logical and quarantine checks; identical logical SQLite
+rows/schema do not justify accepting changed file bytes, including residual
+payload in unused pages. An exact relocated private copy can be verified
+without rewriting it. This is a bounded fresh-generation byte-integrity
+contract, not proof of physical erasure, semantic copy closure, current
+owner authorization or freshness of an independently supplied seal. The
+original and older backups are NOT deleted or activated by this API.
+Unsealed logical verification remains a distinct limited diagnostic.
