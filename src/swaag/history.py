@@ -2719,6 +2719,12 @@ class HistoryStore:
         )
         if archive.read_events(session_id) != events:
             raise HistoryCorruptionError("Archive readback differs from canonical history")
+        # A complete canonical event copy is not enough to retire the active
+        # source: the new shard must also have one exact lexical row per event.
+        try:
+            archive.verify_lexical_coverage(session_id)
+        except ArchiveStorageError as exc:
+            raise HistoryCorruptionError("Archive lexical readback differs from canonical history") from exc
         artifact_count = 0
         if remove_active:
             if (self._jsonl_file_stamp(path) != stamp
@@ -2814,13 +2820,12 @@ class HistoryStore:
             query = " ".join(part for part in [query_text.strip(), topic_hint.strip()] if part.strip())
             candidate_limit = max(max_results * 4, 16)
             try:
-                hits = archive_store.search(session_id, query, limit=candidate_limit + 1)
+                hits = archive_store.search(session_id, query, limit=candidate_limit + 1,
+                                            end_sequence=end_sequence)
             except ArchiveStorageError as exc:
                 raise HistoryCorruptionError("Archived search candidate integrity failed") from exc
             candidate_limit_reached = len(hits) > candidate_limit
             hits = hits[:candidate_limit]
-            if end_sequence is not None:
-                hits = [item for item in hits if int(item["sequence"]) <= end_sequence]
             ranking_candidate_count = len(hits)
             result_limit_reached = candidate_limit_reached or len(hits) > max_results
             hits = hits[:max_results]

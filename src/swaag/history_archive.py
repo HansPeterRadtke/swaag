@@ -178,6 +178,9 @@ class HistoryArchiveStore:
                     "INSERT INTO events_fts(sequence, event_type, content) VALUES (?, ?, ?)",
                     (event.sequence, event.event_type, json.dumps({"type": event.event_type, "payload": event.payload}, sort_keys=True)),
                 )
+            # Check the FTS posting structure while this new shard is still
+            # private and writable. Do not repair or rewrite an old archive.
+            connection.execute("INSERT INTO events_fts(events_fts) VALUES ('integrity-check')")
             connection.execute("PRAGMA user_version=1")
             connection.commit()
         finally:
@@ -293,7 +296,44 @@ class HistoryArchiveStore:
         return list(self.iter_events(ref, start_sequence=start_sequence,
                                     end_sequence=end_sequence))
 
-    def search(self, ref: str, query: str, *, limit: int = 8) -> list[dict[str, object]]:
+    def verify_lexical_coverage(self, ref: str) -> int:
+        """Check exact event/FTS row coverage of a closed archive, read-only.
+
+        This deliberately scans the shard once at an explicit integrity or
+        publication boundary, not on every bounded search. It checks row
+        content and the event chain, not every internal FTS posting.
+        """
+        entry = self.resolve(ref)
+        if entry is None:
+            raise FileNotFoundError(f"Unknown archived session: {ref}")
+        previous = None
+        count = 0
+        try:
+            with self._shard_connection(entry) as connection:
+                originals = connection.execute("SELECT * FROM events ORDER BY sequence")
+                lexical = connection.execute(
+                    "SELECT sequence,event_type,content FROM events_fts ORDER BY sequence,rowid")
+                for row in originals:
+                    count += 1
+                    event = _event_from_row(row)
+                    indexed = lexical.fetchone()
+                    if (event.session_id != entry.session_id or event.sequence != count
+                            or indexed is None or type(indexed["sequence"]) is not int
+                            or indexed["sequence"] != count
+                            or indexed["event_type"] != event.event_type
+                            or indexed["content"] != json.dumps(
+                                {"type": event.event_type, "payload": event.payload}, sort_keys=True)):
+                        raise ArchiveStorageError("Archive lexical coverage differs from source")
+                    verify_event_integrity(event, previous)
+                    previous = event.hash
+                if count != entry.event_count or lexical.fetchone() is not None:
+                    raise ArchiveStorageError("Archive lexical coverage is incomplete or excessive")
+        except (sqlite3.Error, ValueError, TypeError, KeyError, OverflowError):
+            raise ArchiveStorageError("Archive lexical coverage is unverified") from None
+        return count
+
+    def search(self, ref: str, query: str, *, limit: int = 8,
+               end_sequence: int | None = None) -> list[dict[str, object]]:
         entry = self.resolve(ref)
         if entry is None:
             raise FileNotFoundError(f"Unknown archived session: {ref}")
@@ -302,10 +342,16 @@ class HistoryArchiveStore:
             return []
         match = " OR ".join(f'"{term}"' for term in terms)
         with self._shard_connection(entry) as connection:
-            rows = connection.execute(
-                "SELECT sequence,event_type,content FROM events_fts WHERE events_fts MATCH ? ORDER BY bm25(events_fts) LIMIT ?",
-                (match, limit),
-            ).fetchall()
+            sql = "SELECT sequence,event_type,content FROM events_fts WHERE events_fts MATCH ?"
+            params: list[object] = [match]
+            if end_sequence is not None:
+                # The cutoff is part of candidate eligibility, not a filter
+                # on an already exhausted ranking budget.
+                sql += " AND sequence<=?"
+                params.append(end_sequence)
+            sql += " ORDER BY bm25(events_fts) LIMIT ?"
+            params.append(limit)
+            rows = connection.execute(sql, params).fetchall()
             # FTS is a derived index, not the source of historical text.
             # Validate every returned hit against the exact event in this
             # same shard; a lexical mismatch may otherwise select unrelated

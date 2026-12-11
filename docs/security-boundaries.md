@@ -486,3 +486,14 @@ and require candidate inspection even if the marker disappears before the
 prepared invocation runs. Other prepared tools are refused if quarantine
 is observed before execution. This does not constitute a cross-process
 transaction or permission to restore or activate a deletion candidate.
+
+Archived lexical retrieval applies a requested historical sequence cutoff
+before the bounded ranking candidate selection. Future hits must not consume
+an earlier history query's result budget. Newly written private archive shards
+check FTS posting integrity before publication. Before retiring a canonical
+active journal, the archive readback checks exact event/FTS row coverage and
+the linked event chain, refusing an omitted, duplicated or mismatched lexical
+row. The explicit read-only coverage check scans the closed shard; ordinary
+bounded queries do not promise whole-index completeness or independent proof
+of every internal FTS posting in an already damaged archive. This is not
+selective deletion, restore authorization, or physical erasure certification.
