@@ -7792,6 +7792,11 @@ class AgentRuntime:
         if not messages[0]["content"].strip():
             raise ModelClientError("Model call system message must not be blank")
 
+    def _booked_metadata_timing_scope(self):
+        transport = getattr(self.client, "booked_transport", None)
+        observer = getattr(transport, "metadata_timing_scope", None)
+        return observer() if self.config.model.core_q4_required and callable(observer) else nullcontext(None)
+
     def _compile_context(
         self,
         state: SessionState | None,
@@ -7824,41 +7829,44 @@ class AgentRuntime:
             self._inject_system_prompt_contributors(state, assembly)
         activity("serializing_prompt", f"serializing {assembly.kind} prompt")
         self._require_system_prompt(assembly)
-        self._materialize_prompt_protocol(assembly)
-        activity("measuring_context", f"measuring {assembly.kind} context")
-        context_limit, context_limit_source = (
-            self._resolve_context_limit(state)
-            if context_limit_resolution is None
-            else context_limit_resolution
-        )
-        booked_accounting = None
-        booked_protocol = None
-        if self.config.model.core_q4_required:
-            booked_protocol = next((artifact.sha256 for artifact in assembly.prompt_artifacts
-                if artifact.source == "prompt_protocol:server_chat_template"), None)
-            booked_accounting = getattr(self.client, "verify_booked_prompt_accounting", None)
-            if booked_protocol is None or not callable(booked_accounting):
-                raise ModelQ4MetadataError(method="GET", path="/props",
-                                           reason_code="metadata_booked_accounting_unavailable")
-            # Full chat count was freshly observed by the renderer. Do not
-            # let the history-aware scalar cache replace it with an older
-            # count from an earlier rendering of the same visible messages.
-            with self._token_count_cache_lock:
-                self._token_count_cache.pop(sha256_text(assembly.prompt_text), None)
-        tokenization_scope = getattr(self.client, "tokenization_scope", None)
-        with tokenization_scope() if callable(tokenization_scope) else nullcontext():
-            compilation = self.context_compiler.compile(
-                assembly,
-                contract,
-                self._counter(state),
-                minimum_output_tokens=minimum_output_tokens,
-                desired_output_tokens=desired_output_tokens,
-                context_limit=context_limit,
-                context_limit_source=context_limit_source,
-                diagnostic_fitting_breakdown=booked_accounting is not None,
+        with self._booked_metadata_timing_scope() as timing:
+            self._materialize_prompt_protocol(assembly)
+            activity("measuring_context", f"measuring {assembly.kind} context")
+            context_limit, context_limit_source = (
+                self._resolve_context_limit(state)
+                if context_limit_resolution is None
+                else context_limit_resolution
             )
-        if booked_accounting is not None:
-            booked_accounting(assembly.prompt_text, booked_protocol, compilation.report)
+            booked_accounting = None
+            booked_protocol = None
+            if self.config.model.core_q4_required:
+                booked_protocol = next((artifact.sha256 for artifact in assembly.prompt_artifacts
+                    if artifact.source == "prompt_protocol:server_chat_template"), None)
+                booked_accounting = getattr(self.client, "verify_booked_prompt_accounting", None)
+                if booked_protocol is None or not callable(booked_accounting):
+                    raise ModelQ4MetadataError(method="GET", path="/props",
+                                               reason_code="metadata_booked_accounting_unavailable")
+                # Full chat count was freshly observed by the renderer. Do not
+                # let the history-aware scalar cache replace it with an older
+                # count from an earlier rendering of the same visible messages.
+                with self._token_count_cache_lock:
+                    self._token_count_cache.pop(sha256_text(assembly.prompt_text), None)
+            tokenization_scope = getattr(self.client, "tokenization_scope", None)
+            with tokenization_scope() if callable(tokenization_scope) else nullcontext():
+                compilation = self.context_compiler.compile(
+                    assembly,
+                    contract,
+                    self._counter(state),
+                    minimum_output_tokens=minimum_output_tokens,
+                    desired_output_tokens=desired_output_tokens,
+                    context_limit=context_limit,
+                    context_limit_source=context_limit_source,
+                    diagnostic_fitting_breakdown=booked_accounting is not None,
+                )
+            if booked_accounting is not None:
+                booked_accounting(assembly.prompt_text, booked_protocol, compilation.report)
+        if timing is not None:
+            compilation.booked_metadata_timing = timing.snapshot()
         activity(
             "context_fit" if compilation.report.fits else "context_overflow",
             (
@@ -10333,6 +10341,7 @@ class AgentRuntime:
                 )
                 continue
             self._record_inference_started(state, acquired)
+            dispatch_metadata_timing = None
             try:
                 if self.config.model.core_q4_required:
                     checker = getattr(self.client, "verify_booked_dispatch", None)
@@ -10342,8 +10351,11 @@ class AgentRuntime:
                     # Recheck after queue acquisition and before recording a
                     # provider dispatch. The exact frozen wire request is
                     # bound to the measured template, count and slot budget.
-                    checker(prepared.assembly.prompt_text, protocol_artifact.sha256,
-                            prepared.report, frozen_request)
+                    with self._booked_metadata_timing_scope() as timing:
+                        checker(prepared.assembly.prompt_text, protocol_artifact.sha256,
+                                prepared.report, frozen_request)
+                    if timing is not None:
+                        dispatch_metadata_timing = timing.snapshot()
                 if self._runtime_snapshot_changed(state, prepared.runtime_snapshot):
                     raise ActionValidationError(
                         "System task state changed before action dispatch. The stale request was not sent. "
@@ -10374,6 +10386,8 @@ class AgentRuntime:
                     "requested_contract_mode": prepared.contract.mode,
                     "effective_contract_mode": resolved_contract.mode,
                     "context_provenance": context_provenance,
+                    **({"booked_dispatch_metadata_timing": dispatch_metadata_timing}
+                       if dispatch_metadata_timing is not None else {}),
                 },
             )
             self._heartbeat(

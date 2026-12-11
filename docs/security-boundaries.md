@@ -518,3 +518,21 @@ contract, not proof of physical erasure, semantic copy closure, current
 owner authorization or freshness of an independently supplied seal. The
 original and older backups are NOT deleted or activated by this API.
 Unsealed logical verification remains a distinct limited diagnostic.
+
+### Booked core metadata timing
+
+Successful context compilation and the independent post-queue dispatch
+preflight retain separate local timing summaries for their existing metadata
+helper calls. Fixed method/path aggregates contain attempt and transport
+completion counts, lock wait and helper elapsed nanoseconds. The phase
+partition is reported only for calls with exactly one observed connection
+factory and a returned response: before factory, factory to helper-returned
+response, and response through helper exit. This is local elapsed time,
+including broker control and transport overhead, not a credential-only or
+provider queue measurement. Missing observations have an explicit coverage
+denominator. Summaries contain no request bodies, response text, credentials,
+or arbitrary exception strings. Scopes are thread-local; nested scopes are
+inclusive, and generation streams are excluded. Transport completion is not
+semantic validity of the decoded response. Existing per-request authorization,
+native tokenizer identity bookends, exact budgets, and fresh dispatch
+verification remain unchanged. No timing observation authorizes replay.

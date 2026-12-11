@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from importlib import resources
 from urllib.parse import urlsplit
@@ -497,6 +498,61 @@ class _Stream:
             self.owner._finish(self)
 
 
+@dataclass(slots=True)
+class _MetadataAttempt:
+    """Local milestones of one actual existing helper invocation, no payloads."""
+    start_ns: int
+    lock_wait_ns: int
+    factory_ns: int | None = None
+    factory_count: int = 0
+    response_ns: int | None = None
+    completed: bool = False
+
+
+class _MetadataTimingScope:
+    """Bounded fixed-route aggregates, not provider or credential authority."""
+    def __init__(self):
+        self.started_ns = time.monotonic_ns()
+        self.elapsed_ns = None
+        self.rows = {}
+
+    def record(self, method, path, attempt, end_ns):
+        key = (method, path)
+        row = self.rows.setdefault(key, {
+            "method": method, "path": path, "attempts": 0,
+            "transport_completed": 0, "lock_wait_ns": 0,
+            "helper_elapsed_ns": 0, "factory_observed": 0,
+            "response_observed": 0, "complete_phase_observations": 0,
+            "complete_phase_elapsed_ns": 0, "before_connection_factory_ns": 0,
+            "connection_factory_to_response_ns": 0, "response_to_exit_ns": 0,
+        })
+        elapsed = end_ns - attempt.start_ns
+        row["attempts"] += 1
+        row["transport_completed"] += int(attempt.completed)
+        row["lock_wait_ns"] += attempt.lock_wait_ns
+        row["helper_elapsed_ns"] += elapsed
+        row["factory_observed"] += int(attempt.factory_count > 0)
+        row["response_observed"] += int(attempt.response_ns is not None)
+        if (attempt.factory_count == 1 and attempt.factory_ns is not None
+                and attempt.response_ns is not None
+                and attempt.start_ns <= attempt.factory_ns <= attempt.response_ns <= end_ns):
+            row["complete_phase_observations"] += 1
+            row["complete_phase_elapsed_ns"] += elapsed
+            row["before_connection_factory_ns"] += attempt.factory_ns - attempt.start_ns
+            row["connection_factory_to_response_ns"] += attempt.response_ns - attempt.factory_ns
+            row["response_to_exit_ns"] += end_ns - attempt.response_ns
+
+    def finish(self):
+        self.elapsed_ns = time.monotonic_ns() - self.started_ns
+
+    def snapshot(self):
+        if self.elapsed_ns is None:
+            raise RuntimeError("Metadata timing scope is still active")
+        return {"schema": "booked_metadata_timing_v1",
+                "scope_elapsed_ns": self.elapsed_ns,
+                "routes": [dict(row) for _, row in sorted(self.rows.items())]}
+
+
 class CoreQ4Transport:
     def __init__(self, *, factory=None, request_key=None, duration_seconds=1800,
                  managed_bundle: ManagedBundleBinding | None = None):
@@ -512,6 +568,7 @@ class CoreQ4Transport:
         self.duration_seconds = duration_seconds
         self.booking = None
         self._lock = threading.RLock()
+        self._metadata_timing_local = threading.local()
         self._stream = None
         self._entered = False
         self._release_state = None
@@ -648,7 +705,30 @@ class CoreQ4Transport:
             raise RuntimeError("Core Q4 broker helper selected an unexpected endpoint")
         if self._stream is not None:
             return self._stream.connection(host, port, timeout)
+        attempt = getattr(self._metadata_timing_local, "attempt", None)
+        if attempt is not None:
+            attempt.factory_count += 1
+            if attempt.factory_ns is None:
+                attempt.factory_ns = time.monotonic_ns()
         return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    @contextmanager
+    def metadata_timing_scope(self):
+        """Observe existing calls on this thread; never add or authorize a call.
+
+        Nested scopes retain inclusive aggregates. Other threads and generation
+        streams are excluded. Complete phase sums have their own denominator;
+        missing factory/response observations are not zero-duration phases.
+        """
+        local = self._metadata_timing_local
+        previous = getattr(local, "scopes", ())
+        scope = _MetadataTimingScope()
+        local.scopes = (*previous, scope)
+        try:
+            yield scope
+        finally:
+            scope.finish()
+            local.scopes = previous
 
     def _path(self, config, url, method, *, generation=False):
         self.validate_config(config)
@@ -671,7 +751,11 @@ class CoreQ4Transport:
             raise ValueError("Unexpected booked GET body")
         body = None if json is None else self._encode(json)
         seconds = max(1, min(120, math.ceil(max(timeout) if isinstance(timeout, tuple) else timeout)))
+        local = self._metadata_timing_local
+        scopes = getattr(local, "scopes", ())
+        lock_started = time.monotonic_ns() if scopes else None
         with self._lock:
+            lock_acquired = time.monotonic_ns() if scopes else None
             # Initial route validation precedes lock acquisition. An exited
             # scope must not reach the helper while waiting for that lock.
             if current_transport() is not self:
@@ -681,19 +765,36 @@ class CoreQ4Transport:
                 raise RuntimeError("Metadata request during active booked generation")
             from swaag.model import ModelQ4MetadataError
             started = time.monotonic()
+            attempt = None
+            previous_attempt = getattr(local, "attempt", None)
+            if scopes:
+                stamp = time.monotonic_ns()
+                attempt = _MetadataAttempt(stamp, lock_acquired - lock_started)
+                local.attempt = attempt
             try:
                 with self.booking.response(path, body, method=method, timeout=seconds) as response:
+                    if attempt is not None:
+                        attempt.response_ns = time.monotonic_ns()
                     raw = response.read(MAX_METADATA_BYTES + 1)
                     if len(raw) > MAX_METADATA_BYTES:
                         raise ModelQ4MetadataError(method=method, path=path,
                                                    reason_code="metadata_response_too_large")
-                    return _Buffered(raw, response.status, method, path)
+                    buffered = _Buffered(raw, response.status, method, path)
+                if attempt is not None:
+                    attempt.completed = True
+                return buffered
             except ModelQ4MetadataError:
                 raise
             except Exception as exc:
                 raise _metadata_failure(
                     exc, method, path, elapsed_seconds=round(time.monotonic() - started, 6),
                 ) from None
+            finally:
+                if attempt is not None:
+                    end = time.monotonic_ns()
+                    local.attempt = previous_attempt
+                    for scope in scopes:
+                        scope.record(method, path, attempt, end)
 
     @staticmethod
     def _encode(value):

@@ -23,6 +23,7 @@ class ContextCompilation:
     serialized_prompt_sha256: str
     serialized_components: list[dict[str, Any]]
     component_accounting: str = "prefix_difference"
+    booked_metadata_timing: dict[str, Any] | None = None
 
     @property
     def overflow_tokens(self) -> int:
@@ -38,7 +39,7 @@ class ContextCompilation:
         )
 
     def accounting(self) -> dict[str, Any]:
-        return {
+        result = {
             "call_kind": self.plan.call_kind,
             "budget_class": self.plan.budget_class,
             "context_limit": self.report.context_limit,
@@ -61,6 +62,9 @@ class ContextCompilation:
             "components": self.serialized_components,
             "component_accounting": self.component_accounting,
         }
+        if self.booked_metadata_timing is not None:
+            result["booked_metadata_timing"] = self.booked_metadata_timing
+        return result
 
 
 class ContextCompiler:
