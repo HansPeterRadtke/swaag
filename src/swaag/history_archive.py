@@ -39,7 +39,10 @@ _ARCHIVE_CATALOG_MIGRATIONS = (
 
 
 # Preserve the exact existing v1 schema, including the SQL stored by SQLite.
-_ARCHIVE_SHARD_SCHEMA = """
+_ARCHIVE_FTS_DDL = (
+    "CREATE VIRTUAL TABLE events_fts USING fts5(sequence UNINDEXED, event_type, content, tokenize='unicode61')"
+)
+_ARCHIVE_SHARD_SCHEMA = f"""
                 CREATE TABLE events (
                     session_id TEXT NOT NULL,
                     sequence INTEGER NOT NULL,
@@ -52,7 +55,7 @@ _ARCHIVE_SHARD_SCHEMA = """
                     event_hash TEXT NOT NULL,
                     PRIMARY KEY(session_id, sequence)
                 );
-                CREATE VIRTUAL TABLE events_fts USING fts5(sequence UNINDEXED, event_type, content, tokenize='unicode61');
+                {_ARCHIVE_FTS_DDL};
                 """
 
 
@@ -299,10 +302,14 @@ class HistoryArchiveStore:
     def verify_lexical_coverage(self, ref: str) -> int:
         """Check exact event/FTS row coverage of a closed archive, read-only.
 
-        This deliberately scans the shard once at an explicit integrity or
-        publication boundary, not on every bounded search. It checks row
-        content and the event chain, not every internal FTS posting.
+        This deliberately scans the shard at an explicit integrity or
+        publication boundary, not on every bounded search. The supported
+        native SQLite integrity pragma checks internal FTS postings against
+        stored content, in addition to the exact event and lexical rows.
+        It does not repair the archive or fence arbitrary concurrent writers.
         """
+        if sqlite3.sqlite_version_info < (3, 51, 3):
+            raise ArchiveStorageError("Archive lexical verification requires supported SQLite")
         entry = self.resolve(ref)
         if entry is None:
             raise FileNotFoundError(f"Unknown archived session: {ref}")
@@ -310,6 +317,19 @@ class HistoryArchiveStore:
         count = 0
         try:
             with self._shard_connection(entry) as connection:
+                declaration = connection.execute(
+                    "SELECT sql FROM sqlite_schema WHERE type='table' AND name='events_fts'"
+                ).fetchone()
+                if declaration is None or declaration[0] != _ARCHIVE_FTS_DDL:
+                    raise ArchiveStorageError("Archive lexical index schema is unverified")
+                # FTS content rows can look exact while the inverted index
+                # omits or misdirects hits. Native integrity_check invokes
+                # FTS5's integrity hook on our supported SQLite. Unlike the
+                # special INSERT command, this is valid on a read-only shard
+                # and needs no mutable full-database copy.
+                if [tuple(row) for row in connection.execute(
+                        "PRAGMA integrity_check(1)")] != [("ok",)]:
+                    raise ArchiveStorageError("Archive lexical posting integrity is unverified")
                 originals = connection.execute("SELECT * FROM events ORDER BY sequence")
                 lexical = connection.execute(
                     "SELECT sequence,event_type,content FROM events_fts ORDER BY sequence,rowid")

@@ -2678,6 +2678,9 @@ class HistoryStore:
             existing = archive.resolve(session_id)
             if existing is None or existing.session_id != session_id:
                 raise HistoryCorruptionError("Canonical archive identity is unverified")
+            # An already archived journal is not a new successful archive
+            # result if its derived lexical postings are no longer valid.
+            self._require_archive_lexical_coverage(archive, session_id)
             return {**asdict(existing), "artifact_count": 0}
         if remove_active:
             # A previously accepted receipt whose queue acknowledgement was
@@ -2721,10 +2724,7 @@ class HistoryStore:
             raise HistoryCorruptionError("Archive readback differs from canonical history")
         # A complete canonical event copy is not enough to retire the active
         # source: the new shard must also have one exact lexical row per event.
-        try:
-            archive.verify_lexical_coverage(session_id)
-        except ArchiveStorageError as exc:
-            raise HistoryCorruptionError("Archive lexical readback differs from canonical history") from exc
+        self._require_archive_lexical_coverage(archive, session_id)
         artifact_count = 0
         if remove_active:
             if (self._jsonl_file_stamp(path) != stamp
@@ -2748,6 +2748,13 @@ class HistoryStore:
             self._verified_jsonl_stats.recovery_put(session_id, None)
             self._verified_jsonl_stats.source_index_put(session_id, None, None)
         return {**asdict(entry), "artifact_count": artifact_count}
+
+    @staticmethod
+    def _require_archive_lexical_coverage(archive: HistoryArchiveStore, session_id: str) -> None:
+        try:
+            archive.verify_lexical_coverage(session_id)
+        except ArchiveStorageError as exc:
+            raise HistoryCorruptionError("Archive lexical readback differs from canonical history") from exc
 
     def list_archived_sessions(self) -> list[dict[str, Any]]:
         if self.is_deletion_candidate():

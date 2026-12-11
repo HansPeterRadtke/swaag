@@ -493,10 +493,15 @@ an earlier history query's result budget. Newly written private archive shards
 check FTS posting integrity before publication. Before retiring a canonical
 active journal, the archive readback checks exact event/FTS row coverage and
 the linked event chain, refusing an omitted, duplicated or mismatched lexical
-row. The explicit read-only coverage check scans the closed shard; ordinary
-bounded queries do not promise whole-index completeness or independent proof
-of every internal FTS posting in an already damaged archive. This is not
-selective deletion, restore authorization, or physical erasure certification.
+row. The explicit coverage check on the closed shard also requires the exact
+v1 FTS5 declaration and the supported SQLite native read-only
+`PRAGMA integrity_check` result. This detects internal posting/content
+mismatches even if every logical FTS row still matches the canonical events.
+The idempotent already-archived readback applies the same check; neither
+path repairs a damaged shard. Ordinary bounded searches still do not scan
+the whole index, and this check is not independent proof of source truth,
+a fence against arbitrary concurrent writers, selective deletion, restore
+authorization, or physical erasure certification.
 
 ### Fresh-byte sealed offline deletion bundle
 
