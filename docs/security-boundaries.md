@@ -536,3 +536,14 @@ inclusive, and generation streams are excluded. Transport completion is not
 semantic validity of the decoded response. Existing per-request authorization,
 native tokenizer identity bookends, exact budgets, and fresh dispatch
 verification remain unchanged. No timing observation authorizes replay.
+
+Model-request context provenance links matching durable evidence, not merely
+another compilation with the same numerical token budget. The prompt record
+must match exact serialized text, contract name, components, native role
+ranges, prompt artifacts and budget. A compilation record must also match the
+full budget, serialized prompt hash/length, and ordered component accounting
+including the constraint-schema text hash. Incomplete historical accounting
+remains unlinked. Multiple identical records can still exist; the latest
+matching evidence reference is not proof of a uniquely causal compiler
+invocation. This diagnostic identity check does not alter model admission,
+tokenization, permissions or replay authority.

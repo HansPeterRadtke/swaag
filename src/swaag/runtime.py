@@ -8113,9 +8113,55 @@ class AgentRuntime:
         state: SessionState,
         prepared: PreparedCall,
     ) -> dict[str, Any]:
-        """Link a request to the exact durable compilation and prompt records."""
+        """Link content-identical durable accounting, never guess from budget equality.
+
+        These are matching evidence references, not proof of the causal
+        compilation instance when several records have identical content.
+        Missing or legacy incomplete identity evidence stays unlinked.
+        """
         expected = asdict(prepared.report)
-        matching_prompt_sha256 = sha256_text(prepared.assembly.prompt_text)
+        assembly = prepared.assembly
+        matching_prompt_sha256 = sha256_text(assembly.prompt_text)
+        expected_prompt_fields = {
+            "contract": prepared.contract.name,
+            "prompt": assembly.prompt_text,
+            "prompt_sha256": matching_prompt_sha256,
+            "prompt_artifacts": [asdict(item) for item in assembly.prompt_artifacts],
+            "components": [asdict(item) for item in assembly.components],
+            "message_ranges": [asdict(item) for item in assembly.message_ranges],
+            "budget_report": expected,
+        }
+        components = [
+            *assembly.components,
+            PromptComponent(
+                name="constraint_schema",
+                category="constraint_schema",
+                text=stable_json_dumps(prepared.contract.json_schema or {}, indent=None),
+                include_in_context=False,
+            ),
+        ]
+        expected_accounting = None
+        if len(components) == len(prepared.report.breakdown):
+            expected_accounting = {
+                key: value for key, value in expected.items() if key != "breakdown"
+            }
+            expected_accounting.update(
+                serialized_prompt_chars=len(assembly.prompt_text),
+                serialized_prompt_sha256=matching_prompt_sha256,
+                components=[
+                    {**asdict(item), "index": index,
+                     "chars": len(component.text), "sha256": sha256_text(component.text)}
+                    for index, (component, item) in enumerate(
+                        zip(components, prepared.report.breakdown, strict=True))
+                ],
+            )
+
+        def exact_fields(actual, fields):
+            # Comparing serialized JSON also distinguishes booleans from
+            # integers, and refuses missing rather than inferred fields.
+            return (isinstance(actual, dict) and fields.keys() <= actual.keys()
+                    and stable_json_dumps({k: actual[k] for k in fields})
+                    == stable_json_dumps(fields))
         candidates = self.history.iter_history_reverse(
             state.session_id,
             end_sequence=state.event_count,
@@ -8130,10 +8176,7 @@ class AgentRuntime:
             if str(payload.get("prompt_mode", "")) != prepared.prompt_mode:
                 continue
             if event.event_type == "prompt_built" and prompt_event is None:
-                if (
-                    payload.get("budget_report") == expected
-                    and payload.get("prompt_sha256") == matching_prompt_sha256
-                ):
+                if exact_fields(payload, expected_prompt_fields):
                     prompt_event = event
             elif (
                 prompt_event is not None
@@ -8141,18 +8184,8 @@ class AgentRuntime:
                 and event.event_type == "context_compiled"
             ):
                 accounting = payload.get("accounting")
-                if isinstance(accounting, dict) and all(
-                    accounting.get(key) == expected.get(key)
-                    for key in (
-                        "context_limit",
-                        "input_tokens",
-                        "reserved_response_tokens",
-                        "safety_margin_tokens",
-                        "required_tokens",
-                        "exact",
-                        "fits",
-                    )
-                ):
+                if (expected_accounting is not None
+                        and exact_fields(accounting, expected_accounting)):
                     context_event = event
             if context_event is not None:
                 break
