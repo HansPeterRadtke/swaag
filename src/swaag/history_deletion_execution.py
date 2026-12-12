@@ -30,6 +30,7 @@ from swaag.history_deletion_candidate import (
 from swaag.history_deletion_review import _read_original_events
 from swaag.history_privacy import PrivacyRestoreError, _snapshot, _snapshot_stamp
 from swaag.inference import INFERENCE_TERMINAL_STATES, _INFERENCE_STORE_MIGRATIONS
+from swaag.preemption import _PREEMPTION_STORE_MIGRATIONS
 from swaag.types import HistoryEvent
 from swaag.utils import stable_json_dumps, validate_storage_identifier
 from swaag.workers import (
@@ -52,10 +53,27 @@ _TABLE_KEYS = {
     "inference_requests": ("request_id",),
     "inference_fair_state": ("backend_key", "source"),
 }
+_PREEMPTION_KEYS = {
+    "active_calls": ("session_id",),
+    "preemptions": ("preemption_id",),
+    "run_cancellations": ("session_id", "run_id"),
+}
+_BASE_TABLES = frozenset(_TABLE_KEYS)
+_TABLE_KEYS.update(_PREEMPTION_KEYS)
 _DATABASES = (
     ("workers.sqlite3", _WORKER_STORE_MIGRATIONS, tuple(_TABLE_KEYS)[:4]),
-    ("inference_requests.sqlite3", _INFERENCE_STORE_MIGRATIONS, tuple(_TABLE_KEYS)[4:]),
+    ("inference_requests.sqlite3", _INFERENCE_STORE_MIGRATIONS, tuple(_TABLE_KEYS)[4:6]),
 )
+_PREEMPTION_DATABASE = ("model_preemption.sqlite3", _PREEMPTION_STORE_MIGRATIONS,
+                        tuple(_PREEMPTION_KEYS))
+_PREEMPTION_OBSERVATIONS = frozenset({
+    "no_interruption_recorded", "interruption_recorded",
+    "replay_recorded", "replay_invalidated", "turn_cancellation_recorded",
+})
+_PREEMPTION_CONTENT = {
+    "preemptions": ("message", "source", "reply"),
+    "run_cancellations": ("reason",),
+}
 _WORKER_STATES = WORKER_TERMINAL_STATES | {
     "created", "queued", "working", "cancellation_requested", "input_required",
 }
@@ -71,6 +89,9 @@ _RETIRED_KEYS = {
     "worker_history_links": ("worker_id","session_id","history_sequence","worker_event_id"),
     "inference_requests": ("request_id","session_id","run_id","call_id","status","attempt_count",
                            "queued_at","started_at","completed_at","updated_at","cancellation_requested_at"),
+    "preemptions": ("preemption_id","session_id","call_id","status",
+                    "target_changed","created_at","updated_at"),
+    "run_cancellations": ("session_id","run_id","status","requested_at","updated_at"),
 }
 _ATTEMPT_OBSERVATIONS = {
     "no_dispatch_recorded", "unresolved_original", "response_recorded",
@@ -165,7 +186,7 @@ class ExecutionProjectionFence:
         return cls(CanonicalDeletionFence.from_payload(payload["canonical"]), payload["projection_sha256"])
 
 
-def _source_stamps(root, reviews):
+def _source_stamps(root, reviews, include_preemption=False):
     if root.resolve() != root or os.path.lexists(root / DELETION_CANDIDATE_MANIFEST):
         _error("execution source is indirect or already quarantined")
     result = {root: _file_stamp(root, directory=True)}
@@ -184,7 +205,8 @@ def _source_stamps(root, reviews):
                 if (os.path.lexists(path/"complete_history.jsonl")
                         or os.path.lexists(path/ACTIVE_RUN_FILE_NAME)) and child.name not in reviewed:
                     _error("execution original contains an unreviewed active journal")
-    for name, _, _ in _DATABASES:
+    databases = (*_DATABASES, _PREEMPTION_DATABASE) if include_preemption else _DATABASES
+    for name, _, _ in databases:
         result[root/name] = _snapshot_stamp(root/name)
     total = 0
     for review in reviews:
@@ -201,7 +223,7 @@ def _source_stamps(root, reviews):
     return result
 
 
-def _rows(root, dispositions):
+def _rows(root, dispositions, include_preemption=False):
     if len(dispositions) > _MAX_ROWS:
         _error("execution row review exceeds the supported bound")
     wanted = {}
@@ -212,7 +234,8 @@ def _rows(root, dispositions):
     tables = {}
     actions = {}
     count = size = 0
-    for name, migrations, names in _DATABASES:
+    databases = (*_DATABASES, _PREEMPTION_DATABASE) if include_preemption else _DATABASES
+    for name, migrations, names in databases:
         with _snapshot(root/name, migrations) as db:
             if db.execute("PRAGMA foreign_key_check").fetchone() is not None:
                 _error("execution source contains broken foreign keys")
@@ -499,6 +522,127 @@ def _inference_relationships(tables, journals, workers):
     return result
 
 
+def _preemption_relationships(tables, journals):
+    """Review the closed local coordinator; never infer provider quiescence.
+
+    This version supports ordinary canceled turns and exact local
+    communication-preemption observations. Other cancellation paths without
+    matching canonical terminal evidence are deliberately unsupported.
+    """
+    if tables["active_calls"]:
+        _error("execution preemption store contains an active model call")
+    requests = {r["call_id"]: r for r in tables["inference_requests"]}
+    if len(requests)!=len(tables["inference_requests"]):
+        _error("execution preemption review has ambiguous model call identities")
+    preemptions = {r["preemption_id"]: r for r in tables["preemptions"]}
+    cancellations = {_key("run_cancellations", r): r for r in tables["run_cancellations"]}
+    interrupted = {}
+    resolutions = {}
+    cancellation_calls = set()
+    turns = {}
+    for sid, events in journals.items():
+        for event in events:
+            payload = event.payload
+            if event.type in {"turn_started", "turn_cancelled", "turn_finished"}:
+                run = payload.get("run_id")
+                if isinstance(run, str):
+                    turns.setdefault((sid,run), []).append(event)
+            if event.type not in {"model_call_preempted", "model_call_replayed",
+                                  "model_call_replay_invalidated"}:
+                continue
+            identity = payload.get("preemption_id")
+            call = payload.get("call_id")
+            request = requests.get(call)
+            if request is None or request["session_id"] != sid or request["call_kind"] != payload.get("kind"):
+                _error("preemption event lacks its exact inference identity")
+            request_hash=payload.get("request_sha256")
+            if (not isinstance(identity, str) or not isinstance(request_hash,str)
+                    or _HASH.fullmatch(request_hash) is None):
+                _error("preemption event has no supported identity or request commitment")
+            if identity.startswith("run_cancellation:"):
+                run = identity[len("run_cancellation:"):]
+                if (event.type != "model_call_preempted"
+                        or payload.get("reason") != "run_cancellation_requested"
+                        or (sid,run) not in cancellations or request["run_id"] != run
+                        or request["status"] != "cancelled"
+                        or (sid,run,call) in cancellation_calls):
+                    _error("model interruption differs from reviewed run cancellation")
+                cancellation_calls.add((sid,run,call))
+                continue
+            row = preemptions.get(identity)
+            if row is None or row["session_id"] != sid or row["call_id"] != call:
+                _error("canonical interruption lacks its exact coordinator row")
+            if event.type == "model_call_preempted":
+                if identity in interrupted:
+                    _error("duplicate original preemption observation")
+                interrupted[identity] = event
+            else:
+                prior = interrupted.get(identity)
+                if (prior is None or identity in resolutions
+                        or prior.payload.get("request_sha256") != payload.get("request_sha256")):
+                    _error("preemption resolution lacks unique matching prior observation")
+                if event.type=="model_call_replayed":
+                    recorded=payload.get("request")
+                    raw=payload.get("request_json")
+                    if not isinstance(recorded,dict):
+                        _error("recorded replay lacks its original request evidence")
+                    if raw is not None and (
+                            not isinstance(raw,str)
+                            or _strict_receipt_json(raw)!=recorded
+                            or hashlib.sha256(raw.encode("utf-8")).hexdigest()!=request_hash):
+                        _error("recorded replay bytes differ from their commitment")
+                resolutions[identity] = event
+    observations = {}
+    for identity,row in preemptions.items():
+        _opaque(identity,"preemption")
+        request = requests.get(row["call_id"])
+        if (row["session_id"] not in journals or request is None
+                or request["session_id"] != row["session_id"]
+                or row["status"] not in {"completed","failed"}
+                or type(row["target_changed"]) is not int or row["target_changed"] not in (0,1)
+                or not isinstance(row["message"],str) or not row["message"]
+                or not isinstance(row["source"],str) or not row["source"]
+                or row["reply"] is not None and not isinstance(row["reply"],str)):
+            _error("preemption row is nonterminal, malformed or outside exact reviewed inference")
+        for field in ("created_at","updated_at"):
+            _stamp_time(row[field])
+        if datetime.fromisoformat(row["created_at"]) > datetime.fromisoformat(row["updated_at"]):
+            _error("preemption row timestamps are reversed")
+        prior = interrupted.get(identity)
+        resolution = resolutions.get(identity)
+        if row["status"]=="completed" and prior is None:
+            _error("completed preemption lacks canonical interruption evidence")
+        if resolution is not None:
+            changed = resolution.type=="model_call_replay_invalidated"
+            if row["status"]!="completed" or row["target_changed"]!=int(changed):
+                _error("preemption resolution contradicts coordinator outcome")
+            state="replay_invalidated" if changed else "replay_recorded"
+        else:
+            state="interruption_recorded" if prior is not None else "no_interruption_recorded"
+        observations["preemptions",(identity,)]=state
+    for key,row in cancellations.items():
+        sid,run=key
+        if (sid not in journals or not run.startswith(sid+":")
+                or row["status"]!="completed" or not isinstance(row["reason"],str)
+                or not row["reason"]):
+            _error("run cancellation is nonterminal or outside the reviewed session")
+        _opaque(run[len(sid)+1:],"run")
+        for field in ("requested_at","updated_at"):
+            _stamp_time(row[field])
+        if datetime.fromisoformat(row["requested_at"]) > datetime.fromisoformat(row["updated_at"]):
+            _error("run cancellation timestamps are reversed")
+        history=turns.get(key, [])
+        if ([e.type for e in history]!=["turn_started","turn_cancelled"]
+                or not isinstance(history[-1].payload.get("reason"),str)
+                or not (datetime.fromisoformat(history[0].timestamp)
+                        <=datetime.fromisoformat(row["requested_at"])
+                        <=datetime.fromisoformat(history[-1].timestamp)
+                        <=datetime.fromisoformat(row["updated_at"]))):
+            _error("run cancellation lacks exact original canceled turn evidence")
+        observations["run_cancellations",key]="turn_cancellation_recorded"
+    return observations
+
+
 def _cross_check(value, sid, selected, lineage):
     # Sequence numbers are local to a session. Do not interpret an unrelated
     # row's own sequence as the selected session's sequence.
@@ -519,7 +663,8 @@ def _cross_check(value, sid, selected, lineage):
     walk(value)
 
 
-def _project(tables,actions,journals,selected,events,fence,workers,inference_notes):
+def _project(tables,actions,journals,selected,events,fence,workers,inference_notes,
+             preemption_notes):
     original=journals[selected]
     retired=set(fence.gap_sequences)
     old_hashes={e.hash for e in original[min(retired)-1:]}
@@ -538,6 +683,8 @@ def _project(tables,actions,journals,selected,events,fence,workers,inference_not
             if table=="worker_history_cursors" or table=="inference_fair_state" or sid!=selected:
                 if action!="retain":
                     _error("unrelated or shared mechanical row must be retained")
+            if table in _PREEMPTION_CONTENT and sid==selected and action!="retire":
+                _error("selected coordinator payload requires explicit retirement")
             is_ref=(table=="worker_history_links" or table=="worker_events" and row["event_type"]=="worker_history_event")
             if is_ref:
                 payload=_strict_receipt_json(row["payload_json"]) if table=="worker_events" else row
@@ -568,6 +715,10 @@ def _project(tables,actions,journals,selected,events,fence,workers,inference_not
                     old_hashes.add(hashlib.sha256(row["payload_json"].encode()).hexdigest())
                 elif table=="inference_requests":
                     text_fields=("error",)
+                elif table in _PREEMPTION_CONTENT:
+                    # Routing labels are removed with the payload, but are
+                    # not a private-text selector (e.g. "communication").
+                    text_fields=tuple(k for k in _PREEMPTION_CONTENT[table] if k!="source")
                 else:
                     text_fields=()
                 for k in text_fields:
@@ -593,6 +744,9 @@ def _project(tables,actions,journals,selected,events,fence,workers,inference_not
                     entry["status_transition"]={k:payload[k] for k in ("from_status","to_status","run_count")}
             if table=="inference_requests":
                 entry["attempt_observations"]=inference_notes[row["request_id"]]
+                entry["replay_forbidden"]=True
+            if table in _PREEMPTION_CONTENT:
+                entry["observation"]=preemption_notes[table,_key(table,row)]
                 entry["replay_forbidden"]=True
             out.append((sid,entry))
         projected[table]=out
@@ -629,13 +783,19 @@ def compile_reviewed_execution_projection(
     original_snapshot: Path, *, journals: Sequence[JournalReview], selected_session_id: str,
     deletion_id: str, event_dispositions: Sequence[EventDisposition],
     selected_message_sequences: Sequence[int], row_dispositions: Sequence[ExecutionRowReview],
+    include_preemption: bool = False,
 ):
     """Review all six tables and explicitly named original active journals.
 
     Complete per-row and source reviews must be supplied by the caller.
-    This component does not inventory other stores, archived journals,
-    external effects, semantic copies or backups. Its output cannot execute.
+    The optional v2 review includes all three model-preemption tables
+    and requires explicit row dispositions. Omitting it retains the older
+    six-table v1 contract, not evidence that preemption copies are absent.
+    Other stores, archived journals, external effects, semantic copies and
+    backups remain outside this artifact. Its output cannot execute.
     """
+    if type(include_preemption) is not bool:
+        raise TypeError("explicit preemption review flag must be boolean")
     root=Path(original_snapshot).expanduser().absolute()
     selected=validate_storage_identifier(selected_session_id,label="session_id")
     if (not 1<=len(journals)<=_MAX_SESSIONS or any(not isinstance(r,JournalReview) for r in journals)
@@ -643,7 +803,7 @@ def compile_reviewed_execution_projection(
             or selected not in {r.session_id for r in journals}):
         _error("execution journal review is incomplete or duplicated")
     try:
-        before=_source_stamps(root,journals)
+        before=_source_stamps(root,journals,include_preemption)
         originals={}
         count=0
         for review in journals:
@@ -656,13 +816,14 @@ def compile_reviewed_execution_projection(
         events,canonical=compile_canonical_deletion_candidate(
             originals[selected],session_id=selected,deletion_id=deletion_id,
             dispositions=event_dispositions,selected_message_sequences=selected_message_sequences)
-        tables,actions=_rows(root,row_dispositions)
+        tables,actions=_rows(root,row_dispositions,include_preemption)
         workers=_worker_relationships(tables,originals)
         notes=_inference_relationships(tables,originals,workers)
-        records=_project(tables,actions,originals,selected,events,canonical,workers,notes)
-        if before!=_source_stamps(root,journals):
+        preemption_notes=_preemption_relationships(tables,originals) if include_preemption else {}
+        records=_project(tables,actions,originals,selected,events,canonical,workers,notes,preemption_notes)
+        if before!=_source_stamps(root,journals,include_preemption):
             _error("execution original snapshot changed during verification")
-        projection={"version":1,"kind":"offline_execution_derivative_projection",
+        projection={"version":2 if include_preemption else 1,"kind":"offline_execution_derivative_projection",
                     "canonical":canonical.to_payload(),
                     "other_journals":[{"session_id":r.session_id,"event_count":r.event_count,
                                        "tail_sha256":r.tail_sha256} for r in sorted(journals,key=lambda r:r.session_id)
@@ -677,11 +838,11 @@ def compile_reviewed_execution_projection(
 def _validate_projection_shape(projection, expected):
     if (not isinstance(projection,dict)
             or set(projection)!={"version","kind","canonical","other_journals","records"}
-            or type(projection["version"]) is not int or projection["version"]!=1
+            or type(projection["version"]) is not int or projection["version"] not in (1,2)
             or projection["kind"]!="offline_execution_derivative_projection"
             or projection["canonical"]!=expected.canonical.to_payload()
             or not isinstance(projection["records"],dict)
-            or set(projection["records"])!=set(_TABLE_KEYS)
+            or set(projection["records"])!=(set(_TABLE_KEYS) if projection["version"]==2 else _BASE_TABLES)
             or not isinstance(projection["other_journals"],list)
             or len(projection["other_journals"])>=_MAX_SESSIONS):
         _error("unsupported execution projection shape")
@@ -691,6 +852,17 @@ def _validate_projection_shape(projection, expected):
         if review.session_id in seen or review.session_id==expected.canonical.session_id:
             _error("mixed or duplicate retained journal identity")
         seen.add(review.session_id)
+    projected_calls={}
+    if projection["version"]==2:
+        if projection["records"]["active_calls"]!=[]:
+            _error("execution projection contains active model calls")
+        for entry in projection["records"]["inference_requests"]:
+            row=entry["row"]
+            call=row["call_id"]
+            _opaque(call,"model_call")
+            if call in projected_calls or row["session_id"] not in seen|{expected.canonical.session_id}:
+                _error("ambiguous projected inference identity")
+            projected_calls[call]=row
     total=0
     for table,records in projection["records"].items():
         if not isinstance(records,list):
@@ -745,6 +917,51 @@ def _validate_projection_shape(projection, expected):
                             or type(note["attempt"]) is not int or note["attempt"]!=i
                             or note["observation"] not in _ATTEMPT_OBSERVATIONS):
                         _error("invalid original attempt observation")
+            if table in _PREEMPTION_CONTENT:
+                fields|={"observation","replay_forbidden"}
+                sid=row.get("session_id")
+                selected=expected.canonical.session_id
+                required="retire" if sid==selected else "retain"
+                wanted=set(_RETIRED_KEYS[table])
+                if action=="retain":
+                    wanted.update(_PREEMPTION_CONTENT[table])
+                if (sid not in seen|{selected} or action!=required or set(row)!=wanted
+                        or entry.get("replay_forbidden") is not True
+                        or entry.get("observation") not in _PREEMPTION_OBSERVATIONS):
+                    _error("invalid coordinator projection or replay boundary")
+                if table=="run_cancellations":
+                    if (row["status"]!="completed" or entry["observation"]!="turn_cancellation_recorded"
+                            or not isinstance(row["run_id"],str) or not row["run_id"].startswith(sid+":")):
+                        _error("invalid canceled-run projection")
+                    _opaque(row["run_id"][len(sid)+1:],"run")
+                    for field in ("requested_at","updated_at"):
+                        _stamp_time(row[field])
+                    if datetime.fromisoformat(row["requested_at"])>datetime.fromisoformat(row["updated_at"]):
+                        _error("reversed projected cancellation timestamps")
+                    if action=="retain" and (not isinstance(row["reason"],str) or not row["reason"]):
+                        _error("invalid retained cancellation reason")
+                else:
+                    _opaque(row["preemption_id"],"preemption")
+                    _opaque(row["call_id"],"model_call")
+                    observation=entry["observation"]
+                    request=projected_calls.get(row["call_id"])
+                    if request is None or request["session_id"]!=sid:
+                        _error("projected preemption has no exact inference identity")
+                    if (row["status"] not in {"completed","failed"}
+                            or type(row["target_changed"]) is not int or row["target_changed"] not in (0,1)
+                            or observation=="turn_cancellation_recorded"
+                            or row["status"]=="completed" and observation=="no_interruption_recorded"
+                            or observation in {"replay_recorded","replay_invalidated"} and
+                               (row["status"]!="completed" or row["target_changed"]!=int(observation=="replay_invalidated"))):
+                        _error("invalid preemption projection outcome")
+                    for field in ("created_at","updated_at"):
+                        _stamp_time(row[field])
+                    if datetime.fromisoformat(row["created_at"])>datetime.fromisoformat(row["updated_at"]):
+                        _error("reversed projected preemption timestamps")
+                    if action=="retain" and (not isinstance(row["message"],str) or not row["message"]
+                            or not isinstance(row["source"],str) or not row["source"]
+                            or row["reply"] is not None and not isinstance(row["reply"],str)):
+                        _error("invalid retained preemption payload")
             if set(entry)!=fields:
                 _error("execution projection contains unsupported entry fields")
 

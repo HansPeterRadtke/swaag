@@ -561,3 +561,24 @@ output or replay authority. All projected attempts remain replay-forbidden,
 and the projection remains a quarantined, non-executable supplemental artifact.
 Unsupported histories with ambiguous attempt numbering or missing exact
 identity are not silently repaired or authorized for restoration.
+
+### Optional closed model-preemption review
+
+The execution projection has a version-two opt-in for the three exact
+model-preemption tables in addition to the existing six worker/inference
+tables. Every original row still requires an independent exact disposition.
+Active model calls, nonterminal requests, unsupported schema, unreviewed
+sessions and inconsistent canonical interruption identities fail closed.
+For ordinary canceled turns, a completed run-cancellation row must match
+its exact canonical started/canceled run. Selected coordinator rows must
+be explicitly retired, preserving identities, terminal observations and
+timestamps without original message, reply, routing label or cancellation
+reason. Unrelated rows remain exact. Known retired message/reply/reason
+copies are checked against the reviewed canonical and derivative content.
+A historical replay record is an observation, not new replay authority.
+Completed local cancellation is not proof of provider physical stop.
+Other cancellation paths without the supported canonical turn evidence
+remain refused. Version one still verifies only its original six tables.
+Neither version is a complete deletion bundle or executable restore;
+other stores, external effects, backups and semantic copy closure remain
+separate. No original or live coordinator is modified.
