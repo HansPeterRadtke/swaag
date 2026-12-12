@@ -41,7 +41,7 @@ from swaag.history_deletion_embeddings import (
 from swaag.history_deletion_projections import (
     ProjectionDisposition, scan_session_sources, require_reviewed_session_projections,
 )
-from swaag.history_privacy import RetiredOperation
+from swaag.history_privacy import RetiredOperation, PrivacyRestoreError
 from swaag.history_deletion_archive import (
     ArchiveSourceReview, scan_archive_sources, require_reviewed_archive_source,
 )
@@ -94,7 +94,8 @@ def _read_original_events(path: Path, session_id: str):
     return tuple(events)
 
 
-def _source_stamps(root: Path, sid: str, archive_review: ArchiveSourceReview | None = None):
+def _source_stamps(root: Path, sid: str, archive_review: ArchiveSourceReview | None = None,
+                   *, include_execution: bool = False):
     if (root.resolve()!=root or os.path.lexists(root/DELETION_CANDIDATE_MANIFEST)
             or os.path.lexists(root/sid/ACTIVE_RUN_FILE_NAME)):
         raise CompositeDeletionError("original snapshot is indirect, staged or not quiescent")
@@ -110,6 +111,13 @@ def _source_stamps(root: Path, sid: str, archive_review: ArchiveSourceReview | N
     }
     allowed={sid,"archives","history.sqlite3","orchestrator_operations.sqlite3",
              "derived_embeddings.sqlite3", SESSION_CONTROL_LOCK_DIRECTORY}
+    if include_execution:
+        # Exact closed execution-store schemas and row commitments are
+        # reviewed by the integrated compiler, not by a generic allowlist.
+        execution_names=("workers.sqlite3","inference_requests.sqlite3","model_preemption.sqlite3")
+        allowed.update(execution_names)
+        for name in execution_names:
+            paths[root/name]=_file_stamp(root/name,directory=False,max_bytes=_MAX_DB_BYTES)
     with os.scandir(root) as entries:
         for entry in entries:
             if entry.name not in allowed:
@@ -414,6 +422,7 @@ def _compile_reviewed(
     projection_dispositions: Sequence[ProjectionDisposition] | None = None,
     embedding_review: EmbeddingSourceReview | None = None,
     archive_review: ArchiveSourceReview | None = None,
+    execution_row_dispositions=None,
 ):
     """Compile the supported bundle against its actual reviewed originals.
 
@@ -425,8 +434,11 @@ def _compile_reviewed(
     """
     sid=validate_storage_identifier(session_id,label="session_id")
     root=Path(original_snapshot).absolute()
+    include_execution=execution_row_dispositions is not None
+    if include_execution and projection_dispositions is None:
+        raise TypeError("explicit original projection inventory required for integrated review")
     try:
-        before=_source_stamps(root,sid,archive_review)
+        before=_source_stamps(root,sid,archive_review,include_execution=include_execution)
         original=_read_original_events(root/sid/"complete_history.jsonl",sid)
         candidate,canonical=compile_canonical_deletion_candidate(
             original,session_id=sid,deletion_id=deletion_id,
@@ -464,6 +476,43 @@ def _compile_reviewed(
         if embedding_lineage is not None:
             lineage["selected_texts"]=tuple(sorted(set(lineage["selected_texts"])|set(embedding_lineage.texts)))
             vector_signatures=embedding_lineage.vector_signatures
+        execution_result=None
+        if include_execution:
+            # Local import avoids a dependency cycle: the execution reviewer
+            # shares the exact canonical journal reader in this module.
+            from swaag.history_deletion_execution import (
+                _rows, _worker_relationships, _inference_relationships,
+                _preemption_relationships, _project, _projection_bytes,
+                ExecutionProjectionFence,
+            )
+            originals={sid:original}
+            tables,actions=_rows(root,execution_row_dispositions,True)
+            workers=_worker_relationships(tables,originals)
+            notes=_inference_relationships(tables,originals,workers)
+            preemption=_preemption_relationships(tables,originals)
+            records,execution_lineage=_project(tables,actions,originals,sid,candidate,
+                                                canonical,workers,notes,preemption)
+            # Known retired payloads and references from both reviewers must
+            # be checked across the complete retained output, not merely
+            # within the individual derivative classes.
+            for field in ("changed_hashes","retired_ids"):
+                lineage[field].update(execution_lineage[field])
+            lineage["selected_texts"]=tuple(sorted(
+                set(lineage["selected_texts"])|set(execution_lineage["selected_texts"])))
+            for entries in records.values():
+                for entry in entries:
+                    row=entry["row"]
+                    applicable=lineage if entry["action"]!="retire" else dict(lineage,retired=set())
+                    _check_reviewed_retention(row,applicable,retired_controls,
+                                              retired_operations,vector_signatures)
+                    if "payload_json" in row:
+                        _check_reviewed_retention(_strict_receipt_json(row["payload_json"]),
+                                                  applicable,retired_controls,
+                                                  retired_operations,vector_signatures)
+            projection={"version":2,"kind":"offline_execution_derivative_projection",
+                        "canonical":canonical.to_payload(),"other_journals":[],"records":records}
+            execution_result=(projection,ExecutionProjectionFence(
+                canonical,hashlib.sha256(_projection_bytes(projection)).hexdigest()))
         # Exact receipt-row lineage applies to surviving canonical records
         # as well as retained ledgers. Rebuilt event hashes are not the
         # original identities and gap markers have no original payload.
@@ -475,10 +524,12 @@ def _compile_reviewed(
             controls,_CONTROL_KEYS,kept_controls,lineage,retired_controls,retired_operations,vector_signatures)
         retained_operations,operation_commitments=_review_retained(
             operations,_OPERATION_KEYS,kept_operations,lineage,retired_controls,retired_operations,vector_signatures)
-        if before!=_source_stamps(root,sid,archive_review):
+        if before!=_source_stamps(root,sid,archive_review,include_execution=include_execution):
             raise CompositeDeletionError("original snapshot changed during receipt review")
         fence=CompositeDeletionFence(canonical,reviewed_controls,reviewed_operations,
                                      control_commitments,operation_commitments)
-        return candidate,fence,retained_controls,retained_operations
-    except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,RecursionError,ControlRetirementIncomplete):
+        result=(candidate,fence,retained_controls,retained_operations)
+        return (*result,*execution_result) if include_execution else result
+    except (OSError,sqlite3.Error,ValueError,TypeError,KeyError,RecursionError,ControlRetirementIncomplete,
+            PrivacyRestoreError):
         raise CompositeDeletionError("original snapshot or receipt review is unverified") from None

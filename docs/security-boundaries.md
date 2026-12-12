@@ -582,3 +582,29 @@ remain refused. Version one still verifies only its original six tables.
 Neither version is a complete deletion bundle or executable restore;
 other stores, external effects, backups and semantic copy closure remain
 separate. No original or live coordinator is modified.
+
+### Integrated closed single-session deletion review
+
+The integrated reviewer requires one exact closed original with the
+supported conversation, receipt, per-session, embedding/archive, and
+all three execution stores. It combines the recognized retired
+execution and receipt/embedding lineage before checking surviving
+canonical events and retained rows in both sets of stores. Exact
+copies of selected cancellation text in retained control receipts,
+retired operation messages in retained worker payloads, and known
+retired embedding arrays in execution payloads are refused.
+All source dispositions are explicit. Legacy standalone APIs keep
+their narrower scope. Unknown stores, additional sessions and
+unsupported projections fail closed.
+
+The paired staging API builds two quarantined child artifacts (sealed
+history and version-two execution projection) under an additional
+canonical quarantine marker. Both must match the same trusted
+canonical generation; the exact paired fence is retained outside
+the bundle. Verification is read-only and refuses missing, mixed,
+changed or additional files, unsupported execution scope and
+re-capture of an existing destination. No writable restoration,
+full semantic copy closure, arbitrary concurrent-writer fence,
+backup erasure, fresh deletion authority or physical erasure is
+established. Only the history child supports existing read-only
+history inspection; neither child nor outer bundle can execute.

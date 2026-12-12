@@ -769,7 +769,7 @@ def _project(tables,actions,journals,selected,events,fence,workers,inference_not
                 _cross_check(row,sid,selected,lineage)
                 if "payload_json" in row:
                     _cross_check(_strict_receipt_json(row["payload_json"]),sid,selected,lineage)
-    return {table:[entry for _,entry in entries] for table,entries in projected.items()}
+    return {table:[entry for _,entry in entries] for table,entries in projected.items()}, lineage
 
 
 def _projection_bytes(projection):
@@ -820,7 +820,7 @@ def compile_reviewed_execution_projection(
         workers=_worker_relationships(tables,originals)
         notes=_inference_relationships(tables,originals,workers)
         preemption_notes=_preemption_relationships(tables,originals) if include_preemption else {}
-        records=_project(tables,actions,originals,selected,events,canonical,workers,notes,preemption_notes)
+        records,_=_project(tables,actions,originals,selected,events,canonical,workers,notes,preemption_notes)
         if before!=_source_stamps(root,journals,include_preemption):
             _error("execution original snapshot changed during verification")
         projection={"version":2 if include_preemption else 1,"kind":"offline_execution_derivative_projection",
@@ -992,21 +992,27 @@ def require_execution_projection(root: Path, expected: ExecutionProjectionFence)
 
     This admits only this supplemental artifact, not general restoration.
     """
+    _read_verified_execution_projection(root,expected)
+
+
+def _projection_stamps(root, expected):
+    sid=expected.canonical.session_id
+    if root.resolve()!=root:
+        _error("execution projection root is indirect")
+    result={root:_file_stamp(root,directory=True),root/sid:_file_stamp(root/sid,directory=True)}
+    _require_directory_entries(root,{DELETION_CANDIDATE_MANIFEST,sid,PROJECTION_FILE},"unsupported execution projection root entries")
+    _require_directory_entries(root/sid,{"complete_history.jsonl"},"unsupported execution projection session entries")
+    for p,n in ((root/DELETION_CANDIDATE_MANIFEST,512*1024),(root/sid/"complete_history.jsonl",_MAX_BYTES),(root/PROJECTION_FILE,_MAX_BYTES)):
+        result[p]=_file_stamp(p,directory=False,max_bytes=n)
+    return result
+
+
+def _read_verified_execution_projection(root: Path, expected: ExecutionProjectionFence):
     if not isinstance(expected,ExecutionProjectionFence):
         raise TypeError("independently trusted execution projection fence required")
     root=Path(root).absolute()
-    sid=expected.canonical.session_id
-    def stamps():
-        if root.resolve()!=root:
-            _error("execution projection root is indirect")
-        result={root:_file_stamp(root,directory=True),root/sid:_file_stamp(root/sid,directory=True)}
-        _require_directory_entries(root,{DELETION_CANDIDATE_MANIFEST,sid,PROJECTION_FILE},"unsupported execution projection root entries")
-        _require_directory_entries(root/sid,{"complete_history.jsonl"},"unsupported execution projection session entries")
-        for p,n in ((root/DELETION_CANDIDATE_MANIFEST,512*1024),(root/sid/"complete_history.jsonl",_MAX_BYTES),(root/PROJECTION_FILE,_MAX_BYTES)):
-            result[p]=_file_stamp(p,directory=False,max_bytes=n)
-        return result
     try:
-        before=stamps()
+        before=_projection_stamps(root,expected)
         require_canonical_deletion_candidate(root,expected.canonical)
         with (root/PROJECTION_FILE).open("rb") as stream:
             raw=stream.read(_MAX_BYTES+1)
@@ -1014,7 +1020,8 @@ def require_execution_projection(root: Path, expected: ExecutionProjectionFence)
             _error("execution projection differs from its trusted fence")
         payload=json.loads(raw)
         _validate_projection_shape(payload,expected)
-        if (raw!=_projection_bytes(payload) or before!=stamps()):
+        if (raw!=_projection_bytes(payload) or before!=_projection_stamps(root,expected)):
             _error("execution projection is noncanonical or changed during review")
+        return payload
     except (OSError,ValueError,TypeError,KeyError,RecursionError):
         raise CompositeDeletionError("execution projection could not be verified") from None
