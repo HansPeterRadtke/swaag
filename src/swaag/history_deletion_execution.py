@@ -63,7 +63,8 @@ _INFERENCE_EVENTS = {
     "inference_request_queued", "inference_request_started",
     "inference_request_requeued", "inference_request_finished",
 }
-_MODEL_EVENTS = {"model_request_sent", "model_response_received", "model_call_failed"}
+_MODEL_EVENTS = {"model_request_sent", "model_response_received", "model_call_failed",
+                 "model_token_progress", "model_call_preempted"}
 _RETIRED_KEYS = {
     "workers": ("worker_id","session_id","status","created_at","updated_at","started_at","completed_at","run_count"),
     "worker_events": ("worker_id","sequence","event_id","timestamp"),
@@ -73,7 +74,8 @@ _RETIRED_KEYS = {
 }
 _ATTEMPT_OBSERVATIONS = {
     "no_dispatch_recorded", "unresolved_original", "response_recorded",
-    "explicit_no_send_failure", "failure_requiring_conservative_reconciliation",
+    "preempted_original", "explicit_no_send_failure",
+    "failure_requiring_conservative_reconciliation",
 }
 
 
@@ -413,22 +415,66 @@ def _inference_relationships(tables, journals, workers):
                 or any(e.payload.get("source")!=row["source"] or e.payload.get("priority")!=row["priority"]
                        for e in starts)):
             _error("inference lifecycle differs from canonical queue and terminal evidence")
-        # A recorded start is local admission, not proof of dispatch. Keep
-        # each exact started attempt even if its send record is absent.
+        # A recorded start is local admission, not proof of dispatch.
+        # Native successful calls currently record completed inference before
+        # model_response_received; older fixtures may record response first.
+        # Both orders are valid only for the final completed attempt.
         start_sequences={e.payload["attempt"]:e.sequence for e in starts}
+        finish_sequence=finished[0].sequence
+        end_sequences={i:start_sequences.get(i+1,finish_sequence) for i in start_sequences}
+        requeues={}
+        for event in batch:
+            if event.type!="inference_request_requeued":
+                continue
+            attempt=event.payload.get("attempt")
+            if (type(attempt) is not int or attempt not in start_sequences
+                    or attempt in requeues
+                    or not start_sequences[attempt]<event.sequence<end_sequences[attempt]):
+                _error("inference requeue is outside its started attempt")
+            requeues[attempt]=event.sequence
+            end_sequences[attempt]=event.sequence
+        if row["status"]=="completed" and (
+                not starts or row["attempt_count"] in requeues):
+            _error("completed inference lacks a final running attempt")
+        queued_intervals=[(queued[0].sequence,start_sequences.get(1,finish_sequence))]
+        queued_intervals.extend((seq,start_sequences.get(i+1,finish_sequence))
+                                for i,seq in requeues.items())
         attempts={}
+        sent_sequences={}
         for event in dispatch[rid]:
             attempt=event.payload.get("attempt")
-            if type(attempt) is not int or not 1<=attempt<=row["attempt_count"]:
+            if type(attempt) is not int or not 1<=attempt<=_MAX_EVENTS:
                 _error("model attempt is outside its reviewed inference lifecycle")
+            if (event.type=="model_call_preempted" and attempt not in sent_sequences
+                    and any(a<event.sequence<b for a,b in queued_intervals)):
+                # The controller can be canceled while waiting for capacity,
+                # before its loop attempt obtains a native started attempt.
+                # This is local interruption, not provider dispatch evidence.
+                continue
+            if attempt not in start_sequences:
+                _error("model attempt lacks its exact started inference")
             if event.type=="model_request_sent":
-                if attempt in attempts or not start_sequences[attempt]<event.sequence<finished[0].sequence:
+                if (attempt in sent_sequences
+                        or not start_sequences[attempt]<event.sequence<end_sequences[attempt]):
                     _error("duplicate or misordered original model dispatch")
+                sent_sequences[attempt]=event.sequence
                 attempts[attempt]=None
-            else:
-                if attempt not in attempts or attempts[attempt] is not None:
-                    _error("model outcome lacks a unique preceding original dispatch")
-                attempts[attempt]=event
+                continue
+            if (attempt not in sent_sequences or not sent_sequences[attempt]<event.sequence
+                    or attempts[attempt] is not None):
+                _error("model observation lacks a unique open original dispatch")
+            if event.type=="model_response_received":
+                if (attempt!=row["attempt_count"] or row["status"]!="completed"
+                        or attempt in requeues):
+                    _error("model response contradicts its terminal inference outcome")
+            elif event.sequence>=end_sequences[attempt]:
+                _error("model observation follows its closed inference attempt")
+            if event.type=="model_token_progress":
+                continue
+            if (event.type in {"model_call_failed","model_call_preempted"}
+                    and attempt==row["attempt_count"] and row["status"]=="completed"):
+                _error("final model failure or interruption contradicts completed inference")
+            attempts[attempt]=event
         notes=[]
         for attempt in range(1,row["attempt_count"]+1):
             outcome=attempts.get(attempt)
@@ -440,6 +486,8 @@ def _inference_relationships(tables, journals, workers):
                 state="unresolved_original"
             elif outcome.type=="model_response_received":
                 state="response_recorded"
+            elif outcome.type=="model_call_preempted":
+                state="preempted_original"
             elif (outcome.payload.get("model_http_request_sent") is False
                   and not model_failure_requires_reconciliation(outcome.payload)
                   and outcome.payload.get("receipt_no_replay") is not True):

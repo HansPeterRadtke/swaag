@@ -547,3 +547,17 @@ remains unlinked. Multiple identical records can still exist; the latest
 matching evidence reference is not proof of a uniquely causal compiler
 invocation. This diagnostic identity check does not alter model admission,
 tokenization, permissions or replay authority.
+
+Offline execution-derivative review preserves local model-attempt chronology.
+A recorded response is compatible only with the final completed inference
+attempt; both historical response-before-finish and current native
+finish-before-response ordering are supported. Progress and failures or
+preemption after a dispatched attempt must belong to its still-open
+start/send/requeue/finish interval. A completed inference without a durable
+response remains unresolved. Queue-only preemption is not a recorded provider
+dispatch. Dispatched preemption is retained as a distinct local observation
+(preempted_original), not proof of physical provider interruption, successful
+output or replay authority. All projected attempts remain replay-forbidden,
+and the projection remains a quarantined, non-executable supplemental artifact.
+Unsupported histories with ambiguous attempt numbering or missing exact
+identity are not silently repaired or authorized for restoration.
