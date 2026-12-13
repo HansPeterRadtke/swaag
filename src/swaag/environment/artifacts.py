@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 import os
 from pathlib import Path
 import shutil
+import stat
 
 from swaag.fsops import ensure_dir, write_text
 from swaag.history_quarantine import DeletionCandidateGuard
@@ -188,60 +189,142 @@ class TextArtifactStore:
             "text": text,
         }
 
+    @staticmethod
+    def _archive_stamp(path: Path, *, directory: bool = False) -> tuple:
+        info = path.lstat()
+        if path.resolve() != path or (
+            not stat.S_ISDIR(info.st_mode) if directory else
+            not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        ):
+            raise ValueError("Artifact archive requires direct regular files and directories")
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def _archive_inventory(self, root: Path, *, locator_root: Path | None = None):
+        """Read exact pairs without following indirect paths or trusting names.
+
+        The caller must quiesce artifact writers. Stable identity checks
+        detect changes during this read, not arbitrary future mutation.
+        locator_root is the final path represented in staged metadata.
+        """
+        self._deletion_guard.require()
+        locator_root = root if locator_root is None else locator_root
+        before = self._archive_stamp(root, directory=True)
+        paths = {p.name: p for p in root.iterdir()}
+        stamps = {name: self._archive_stamp(p) for name, p in paths.items()}
+        text_ids = {p.stem for p in paths.values() if p.suffix == ".txt"}
+        meta_ids = {p.stem for p in paths.values() if p.suffix == ".json"}
+        if (text_ids != meta_ids or set(paths) !=
+                {f"{i}{suffix}" for i in text_ids for suffix in (".txt", ".json")}):
+            raise ValueError("Artifact archive inventory is incomplete or unsupported")
+        inventory = {}
+        def unique(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("Duplicate artifact metadata field")
+                obj[key] = value
+            return obj
+        for artifact_id in sorted(meta_ids):
+            metadata = paths[artifact_id + ".json"]
+            text = paths[artifact_id + ".txt"]
+            # Metadata is a small fixed-schema description, not the
+            # artifact payload. Payloads remain streamed without a size cap.
+            if metadata.stat().st_size > 1024 * 1024:
+                raise ValueError("Artifact metadata exceeds supported size")
+            payload = json.loads(metadata.read_text(encoding="utf-8"), object_pairs_hook=unique)
+            artifact = TextArtifact(**payload)
+            if (artifact.artifact_id != artifact_id
+                    or artifact.path != str(locator_root / text.name)
+                    or artifact.metadata_path != str(locator_root / metadata.name)
+                    or artifact.decoding_errors not in {"strict", "replace"}
+                    or type(artifact.size_chars) is not int or artifact.size_chars < 0
+                    or (artifact.size_bytes is not None and
+                        (type(artifact.size_bytes) is not int or artifact.size_bytes < 0))):
+                raise ValueError("Artifact archive metadata identity is unverified")
+            chars, size_bytes, digest = self._measure(text, errors=artifact.decoding_errors)
+            if (chars != artifact.size_chars or digest != artifact.sha256
+                    or (artifact.size_bytes is not None and size_bytes != artifact.size_bytes)):
+                raise ValueError("Artifact archive content failed integrity verification")
+            # Only the two location fields may differ between the active
+            # original and its archive. Include exact measured byte identity
+            # even for legacy metadata without size_bytes.
+            identity = {k: v for k, v in payload.items() if k not in {"path", "metadata_path"}}
+            inventory[artifact_id] = (
+                json.dumps(identity, sort_keys=True, separators=(",", ":"), allow_nan=False),
+                size_bytes, digest,
+            )
+        if (self._archive_stamp(root, directory=True) != before
+                or set(p.name for p in root.iterdir()) != set(paths)
+                or any(self._archive_stamp(p) != stamps[name] for name, p in paths.items())):
+            raise ValueError("Artifact archive changed during verification")
+        return inventory
+
+    @staticmethod
+    def _sync_archive_directory(path: Path) -> None:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def verify_archived(self) -> int:
+        """Verify available archived pairs; absence is not full backup coverage."""
+        self._deletion_guard.require()
+        if not os.path.lexists(self.archive_root):
+            return 0
+        return len(self._archive_inventory(self.archive_root))
+
     def archive(self) -> int:
         self._deletion_guard.require()
-        if not self.root.exists():
-            return 0
-        if self.archive_root.exists():
-            active_ids = {path.stem for path in self.root.glob("*.json")}
-            archived_ids = {path.stem for path in self.archive_root.glob("*.json")}
-            archived_text_ids = {
-                path.stem for path in self.archive_root.glob("*.txt")
-            }
-            if active_ids != archived_ids or archived_ids != archived_text_ids:
-                raise ValueError(
-                    f"Artifact archive differs from active session: {self.session_id}"
-                )
-            return len(archived_ids)
+        if not os.path.lexists(self.root):
+            return self.verify_archived()
+        original = self._archive_inventory(self.root)
+        if os.path.lexists(self.archive_root):
+            if (self._archive_inventory(self.archive_root) != original
+                    or self._archive_inventory(self.root) != original):
+                raise ValueError(f"Artifact archive differs from active session: {self.session_id}")
+            return len(original)
+        if self.archive_root.parent.resolve() != self.archive_root.parent:
+            raise ValueError("Artifact archive parent is indirect")
         ensure_dir(self.archive_root.parent)
-        active_metadata_paths = sorted(self.root.glob("*.json"))
-        active_ids = {path.stem for path in active_metadata_paths}
-        active_text_ids = {path.stem for path in self.root.glob("*.txt")}
-        if active_ids != active_text_ids:
-            raise ValueError(
-                f"Active artifact set is incomplete for session: {self.session_id}"
-            )
-        for metadata_path in active_metadata_paths:
-            self.get(metadata_path.stem)
+        self._archive_stamp(self.archive_root.parent, directory=True)
         temporary = self.archive_root.with_name(self.archive_root.name + ".tmp")
-        if temporary.exists():
-            shutil.rmtree(temporary)
-        shutil.copytree(self.root, temporary)
-        metadata_paths = sorted(temporary.glob("*.json"))
-        try:
-            for metadata_path in metadata_paths:
-                payload = json.loads(metadata_path.read_text(encoding="utf-8"))
-                artifact_id = str(payload.get("artifact_id", ""))
-                text_path = temporary / f"{artifact_id}.txt"
-                if artifact_id != metadata_path.stem or not text_path.is_file():
-                    raise ValueError(
-                        f"Invalid artifact set while archiving session: {self.session_id}"
-                    )
-                final_text = self.archive_root / text_path.name
-                final_metadata = self.archive_root / metadata_path.name
-                payload["path"] = str(final_text)
-                payload["metadata_path"] = str(final_metadata)
-                write_text(
-                    metadata_path,
-                    json.dumps(payload, indent=2, sort_keys=True) + "\n",
-                    encoding="utf-8",
-                )
-            os.replace(temporary, self.archive_root)
-        except BaseException:
-            if temporary.exists():
-                shutil.rmtree(temporary)
-            raise
-        for path in self.archive_root.rglob("*"):
-            path.chmod(0o755 if path.is_dir() else 0o444)
-        self.archive_root.chmod(0o755)
-        return len(metadata_paths)
+        # A previous interrupted staging directory is evidence. Never
+        # delete an unknown previous attempt to make a retry look clean.
+        if os.path.lexists(temporary):
+            raise ValueError("Unreconciled artifact archive staging directory")
+        temporary.mkdir(mode=0o700, exist_ok=False)
+        # Exclusive output files; an interrupted attempt remains available
+        # for independent reconciliation. The original is never removed here.
+        for artifact_id in original:
+            source = self.root / (artifact_id + ".txt")
+            target = temporary / source.name
+            with source.open("rb") as incoming, target.open("xb") as outgoing:
+                shutil.copyfileobj(incoming, outgoing, length=65536)
+                outgoing.flush()
+                os.fsync(outgoing.fileno())
+            metadata = self.root / (artifact_id + ".json")
+            payload = json.loads(metadata.read_text(encoding="utf-8"))
+            payload["path"] = str(self.archive_root / source.name)
+            payload["metadata_path"] = str(self.archive_root / metadata.name)
+            with (temporary / metadata.name).open("x", encoding="utf-8") as outgoing:
+                outgoing.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+                outgoing.flush()
+                os.fsync(outgoing.fileno())
+        if (self._archive_inventory(temporary, locator_root=self.archive_root) != original
+                or self._archive_inventory(self.root) != original):
+            raise ValueError("Artifact archive staging differs from active original")
+        for path in temporary.iterdir():
+            path.chmod(0o444)
+        temporary.chmod(0o755)
+        self._sync_archive_directory(temporary)
+        if os.path.lexists(self.archive_root):
+            raise ValueError("Artifact archive appeared during staging")
+        os.rename(temporary, self.archive_root)
+        self._sync_archive_directory(self.archive_root.parent)
+        self._sync_archive_directory(self.archive_root.parent.parent)
+        if (self._archive_inventory(self.archive_root) != original
+                or self._archive_inventory(self.root) != original):
+            raise ValueError("Artifact archive readback differs from active original")
+        return len(original)

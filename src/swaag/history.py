@@ -2772,7 +2772,9 @@ class HistoryStore:
             # An already archived journal is not a new successful archive
             # result if its derived lexical postings are no longer valid.
             self._require_archive_lexical_coverage(archive, session_id)
-            return {**asdict(existing), "artifact_count": 0}
+            from swaag.environment.artifacts import TextArtifactStore
+            artifact_count = TextArtifactStore(self.root, session_id).verify_archived()
+            return {**asdict(existing), "artifact_count": artifact_count}
         if remove_active:
             # A previously accepted receipt whose queue acknowledgement was
             # interrupted remains available for independent reconciliation.

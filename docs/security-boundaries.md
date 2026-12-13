@@ -714,3 +714,19 @@ content, structured content or boolean isError fields are refused rather
 than normalized into successful receipts. Legacy complete results without a
 resultType remain supported. No automatic multi-round-trip input handling
 or real provider/TLS/authorization acceptance is implied by isolated tests.
+
+Ordinary text-artifact archival verifies the exact direct metadata/text
+pair inventory and streams every original and retained payload for byte
+identity before active history retirement. An existing archive is not
+accepted merely because its filenames match: only the two path fields
+may change, and measured content and all other metadata must agree.
+Unexpected files, missing pairs, indirect/linked files, corrupted data
+and unreconciled staging directories are refused. Fresh copies are
+written exclusively, synchronized and read back; interrupted staging
+is preserved rather than deleted on retry. An already archived history
+checks the available archived artifact pairs on idempotent readback.
+This guards the cooperating quiescent archival workflow; absence of an
+artifact directory is not proof of complete historical backup coverage.
+It does not authorize restoring an executable or deletion candidate root,
+classify arbitrary external writers, or certify every attachment or
+historical backup.
