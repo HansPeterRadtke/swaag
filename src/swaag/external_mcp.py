@@ -373,15 +373,21 @@ class ExternalMcpClient:
         if not self.config.url:
             raise ExternalMcpError(f"MCP server {self.server_name} has no Streamable HTTP URL")
         headers = self._http_headers()
+        # Discovery is read-only. A tool call may have been received even
+        # when a gateway returns an authorization error. Never resend it
+        # automatically, and never follow a redirect with its original body
+        # or provider credentials.
         try:
             response = requests.post(
                 self.config.url,
                 json=request,
                 headers=headers,
                 timeout=float(self.config.timeout_seconds),
+                allow_redirects=False,
             )
             if (
-                response.status_code in {401, 403}
+                request.get("method") == "tools/list"
+                and response.status_code == 401
                 and self.config.credential_command
             ):
                 response = requests.post(
@@ -389,12 +395,13 @@ class ExternalMcpClient:
                     json=request,
                     headers=self._http_headers(force_refresh=True),
                     timeout=float(self.config.timeout_seconds),
+                    allow_redirects=False,
                 )
         except requests.RequestException as exc:
             raise ExternalMcpError(
                 f"MCP HTTP server {self.server_name} unavailable: {type(exc).__name__}: {exc}"
             ) from exc
-        if response.status_code >= 400:
+        if not 200 <= response.status_code < 300:
             body = response.text
             raise ExternalMcpError(
                 f"MCP HTTP server {self.server_name} returned HTTP {response.status_code}: {body[:1000]}",
@@ -402,6 +409,8 @@ class ExternalMcpClient:
                     "http_status": int(response.status_code),
                     "content_type": response.headers.get("content-type", ""),
                     "response_body": body,
+                    "automatic_tool_replay_suppressed": request.get("method") == "tools/call",
+                    "redirect_followed": False,
                 },
             )
         content_type = response.headers.get("content-type", "").lower()
@@ -457,7 +466,11 @@ class ExternalMcpClient:
         )
         if response.get("jsonrpc") != "2.0" or response.get("id") != request["id"]:
             raise ExternalMcpError(f"MCP server {self.server_name} returned an invalid JSON-RPC envelope")
+        if ("error" in response) == ("result" in response):
+            raise ExternalMcpError(f"MCP server {self.server_name} returned ambiguous JSON-RPC outcome")
         error = response.get("error")
+        if "error" in response and not isinstance(error, dict):
+            raise ExternalMcpError(f"MCP server {self.server_name} returned invalid JSON-RPC error")
         if isinstance(error, dict):
             raise ExternalMcpError(
                 f"MCP server {self.server_name} {method} failed: {error.get('code')}: {error.get('message')}"
@@ -500,18 +513,26 @@ class ExternalMcpClient:
 
     def call_tool(self, tool_name: str, arguments: dict[str, Any]) -> ExternalMcpCallResult:
         result = self.request("tools/call", {"name": tool_name, "arguments": arguments})
+        # Do not silently turn an input-required/incomplete result, or
+        # malformed explicit fields, into a successful execution receipt.
+        # Missing resultType retains compatibility with older complete results.
+        if "resultType" in result and result["resultType"] != "complete":
+            raise ExternalMcpError("External MCP tool outcome is not complete",
+                                   evidence={"raw_result": result})
         content = result.get("content", [])
-        if not isinstance(content, list):
-            content = []
         structured = result.get("structuredContent", {})
-        if not isinstance(structured, dict):
-            structured = {"value": structured}
+        is_error = result.get("isError", False)
+        if (type(is_error) is not bool or not isinstance(content, list)
+                or any(not isinstance(item, dict) for item in content)
+                or not isinstance(structured, dict)):
+            raise ExternalMcpError("External MCP tool result has invalid fields",
+                                   evidence={"raw_result": result})
         return ExternalMcpCallResult(
             server_name=self.server_name,
             tool_name=tool_name,
             structured_content=structured,
-            content=[item for item in content if isinstance(item, dict)],
-            is_error=bool(result.get("isError", False)),
+            content=content,
+            is_error=is_error,
             raw_result=result,
         )
 

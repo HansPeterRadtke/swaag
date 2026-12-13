@@ -702,3 +702,15 @@ not independent proof of a physical provider effect. No provider
 transport, authorization, retries or client-delegated execution protocol
 is changed. The rule does not retrospectively reclassify legacy calls
 or provide automatic external reconciliation.
+
+External MCP HTTP requests do not follow redirects. An HTTP 401 or 403
+after tools/call does not establish that the call had no effect and never
+triggers automatic credential refresh and resend of that call. Only read-only
+tools/list retains one forced credential refresh after 401; 403 remains a
+refusal. The current configured endpoint remains authoritative. Non-2xx
+responses retain failure evidence. JSON-RPC responses must have exactly
+one result or error member. Explicit non-complete tool results and malformed
+content, structured content or boolean isError fields are refused rather
+than normalized into successful receipts. Legacy complete results without a
+resultType remain supported. No automatic multi-round-trip input handling
+or real provider/TLS/authorization acceptance is implied by isolated tests.
