@@ -620,3 +620,22 @@ decoding fails closed. Unparseable ordinary text is not interpreted as
 structured JSON. Literal checks remain separate. Arbitrary substrings of
 prose, unknown encodings, approximate numeric vectors and semantic copies
 are not certified absent. No live deletion or restoration authority follows.
+
+### Local tool deadline and durable no-replay boundary
+
+The local threaded tool registry validates finite positive deadlines before
+submitting the callable. A completed callable's own TimeoutError is not
+a controller deadline. If the controller stops waiting, it records whether
+the queued invocation was canceled before it started. Otherwise the thread
+may continue and its completion is unverified. For stateful and side-effect
+tools that uncertain outcome ends the current action/turn before another
+tool or model request. The canonical tool-error flag (not a derived search
+index or a later thread exit) fences automatic same-session runtime and
+worker continuation, including pending controls, revived queues and the
+orchestrator fast-reply entrypoint. No automatic clearing or retry is
+implemented. Existing pure-tool error recovery and caller-managed timeouts
+remain separate. This does not forcibly kill a running tool, establish
+whether an actual external effect occurred, repair legacy generic timeout
+records, cover a process death before the deadline receipt is durable, or
+certify every provider-specific failure. Independent effect reconciliation
+is required; the ordinary resume path cannot supply that authority.

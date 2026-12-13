@@ -192,6 +192,10 @@ class _WorkerModelReplayBlocked(ValueError):
     """Canonical evidence explicitly forbids resuming an original request."""
 
 
+class _WorkerToolReplayBlocked(ValueError):
+    """Recorded uncertain original tool effect forbids automatic continuation."""
+
+
 class WorkerStore:
     """Durable mechanical worker/task state, separate from semantic session history."""
 
@@ -922,6 +926,11 @@ class WorkerManager:
         This is independent of an expiring broker lease or worker status.
         """
         history = self.runtime.history
+        if history.has_unresolved_tool_deadline(session_id):
+            raise _WorkerToolReplayBlocked(
+                "Worker has an uncertain original tool effect after its deadline; "
+                "no automatic retry or resume without independent reconciliation"
+            )
         if (recorded_model_replay_failure(history, session_id) is not None
                 or history.has_unresolved_model_request(session_id)):
             raise _WorkerModelReplayBlocked(
@@ -1678,7 +1687,7 @@ class WorkerManager:
             pending = self.runtime.history.list_pending_control_messages(
                 working.session_id
             )
-            if not pending:
+            if not pending or self.runtime.history.has_unresolved_tool_deadline(working.session_id):
                 return None
             self._sync_history_events(working)
             return self.store.transition(
@@ -1716,7 +1725,7 @@ class WorkerManager:
         self, record: WorkerRecord, cursor: int, phase: str, error: Exception,
     ) -> None:
         """Terminate only this observed lifecycle; never repair or replay history."""
-        replay_blocked = isinstance(error, _WorkerModelReplayBlocked)
+        replay_blocked = isinstance(error, (_WorkerModelReplayBlocked, _WorkerToolReplayBlocked))
         # A corrupt event may contain private or untrusted content. Do not copy
         # exception text from the history reader into a worker/API error.
         error_type = type(error).__name__
@@ -1726,7 +1735,9 @@ class WorkerManager:
             self.store.transition(
                 record.worker_id, "failed", expected={record.status},
                 expected_status_cursor=cursor, error=detail,
-                event_type=("worker_original_model_replay_blocked" if replay_blocked
+                event_type=("worker_original_tool_replay_blocked"
+                            if isinstance(error, _WorkerToolReplayBlocked)
+                            else "worker_original_model_replay_blocked" if replay_blocked
                             else "worker_failed"),
                 event_payload={"startup_phase": phase, "error_type": error_type,
                                "startup_model_dispatch_started": False},

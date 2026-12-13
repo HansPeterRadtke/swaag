@@ -2769,6 +2769,11 @@ class CommunicationService:
         with session_execution_lock(
             self.orchestrator_runtime.history, orchestrator_state.session_id
         ):
+            # A fast reply or plan advance must not bypass the core runtime
+            # fence on an unresolved original local tool effect.
+            self.orchestrator_runtime._require_recorded_tool_recovery_safe(
+                orchestrator_state.session_id
+            )
             self.supervisor.start()
             self.orchestration.advance_active_plans()
             state = self._orchestrator_state()
@@ -2829,7 +2834,8 @@ class CommunicationService:
                     # Every delegated request reaches the unchanged authoritative
                     # action controller, with its full tools, user authority and
                     # evidence checks. The optional fast model cannot execute tools.
-                self.orchestration.advance_active_plans()
+                if result.termination_reason != "tool_deadline_outcome_unknown":
+                    self.orchestration.advance_active_plans()
                 for runtime, request in preemptions:
                     self._complete_runtime_preemption(
                         runtime,

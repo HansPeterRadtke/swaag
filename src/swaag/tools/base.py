@@ -45,6 +45,30 @@ class ToolExecutionError(RuntimeError):
         self.generated_events = list(generated_events or [])
 
 
+class ToolDeadlineExceeded(TimeoutError):
+    """The controller stopped waiting; this is not proof the tool stopped."""
+
+    def __init__(self, tool_name: str, *, timeout_seconds: float,
+                 tool_kind: ToolKind, canceled_before_start: bool):
+        self.effect_outcome_uncertain = (
+            tool_kind != "pure" and not canceled_before_start
+        )
+        self.evidence = {
+            "controller_deadline_exceeded": True,
+            "timeout_seconds": timeout_seconds,
+            "tool_kind": tool_kind,
+            "canceled_before_start": canceled_before_start,
+            "completion_verified": False,
+            "execution_may_continue": not canceled_before_start,
+            "tool_effect_outcome_uncertain": self.effect_outcome_uncertain,
+        }
+        super().__init__(
+            f"Tool deadline expired after {timeout_seconds:g}s: {tool_name}. "
+            + ("Canceled before invocation started." if canceled_before_start
+               else "Invocation may still be running; completion is unverified.")
+        )
+
+
 class SemanticCallContextOverflow(RuntimeError):
     def __init__(self, report: BudgetReport | None):
         super().__init__(

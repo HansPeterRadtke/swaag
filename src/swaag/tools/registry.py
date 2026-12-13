@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import copy
-from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+from concurrent.futures import ThreadPoolExecutor, wait
+import math
 from typing import Callable, Iterable, Mapping
 
 from swaag.config import AgentConfig
 from swaag.delegated_tools import DelegatedToolSpec
 from swaag.environment.environment import AgentEnvironment
-from swaag.tools.base import SemanticCallRequest, Tool, ToolContext, ToolValidationError
+from swaag.tools.base import SemanticCallRequest, Tool, ToolContext, ToolDeadlineExceeded, ToolValidationError
 from swaag.tools.shared_knowledge import SHARED_KNOWLEDGE_TOOLS
 from swaag.tools.agent_workspace import AGENT_WORKSPACE_TOOLS
 from swaag.tools.artifacts import ARTIFACT_TOOLS
@@ -330,19 +331,24 @@ class ToolRegistry:
             tool.validate_output(result.output)
             return result
 
+        # Validate before submitting: invalid configuration must not start
+        # an effectful invocation. Waiting for completion separately also
+        # distinguishes a tool-raised TimeoutError from the controller deadline.
+        timeout_seconds = float(timeout)
+        if isinstance(timeout, bool) or not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError(f"Tool execution timeout must be finite and positive: {tool.name}={timeout_seconds}")
+        kind = tool.effective_kind(invocation.validated_input)
         executor = ThreadPoolExecutor(max_workers=1)
         should_wait = True
         try:
             future = executor.submit(tool.execute, invocation.validated_input, context)
-            timeout_seconds = float(timeout)
-            if timeout_seconds <= 0:
-                raise ValueError(f"Tool execution timeout must be positive: {tool.name}={timeout_seconds}")
-            try:
-                result = future.result(timeout=timeout_seconds)
-            except FuturesTimeoutError as exc:
-                future.cancel()
+            done, _ = wait((future,), timeout=timeout_seconds)
+            if future not in done:
+                canceled = future.cancel()
                 should_wait = False
-                raise TimeoutError(f"Tool timed out after {timeout_seconds:g}s: {tool.name}") from exc
+                raise ToolDeadlineExceeded(tool.name, timeout_seconds=timeout_seconds,
+                                           tool_kind=kind, canceled_before_start=canceled)
+            result = future.result()
         finally:
             executor.shutdown(wait=should_wait, cancel_futures=not should_wait)
         if not isinstance(result, ToolExecutionResult):

@@ -99,12 +99,14 @@ _RECOVERY_EVENT_TYPES = frozenset({
     "retry", "model_call_preempted", "model_call_replayed",
     "model_call_replay_invalidated", "orchestrator_interaction_unavailable",
     "turn_started", "turn_finished", "turn_cancelled", "control_message_processed",
+    "tool_error",
 })
 _RECOVERY_KEYS = (
     "call_id", "attempt", "dispatch_attempt", "preemption_id", "request_sha256",
     "operation", "model_http_request_sent", "provider_effect_uncertain",
     "automatic_retry_suppressed", "receipt_no_replay", "terminal_control_ids",
     "control_id", "termination_reason", "booked_failure_no_replay",
+    "tool_effect_outcome_uncertain",
 )
 
 
@@ -1838,6 +1840,16 @@ class HistoryStore:
     def _model_recovery_metadata(self, session_id: str) -> Iterator[tuple[str, dict[str, Any]]]:
         for row in self._canonical_recovery_rows(session_id):
             yield row.ref.event_type, row.payload()
+
+    def has_unresolved_tool_deadline(self, session_id: str) -> bool:
+        """A recorded effectful deadline is not cleared by late thread exit.
+
+        Read the verified original, not the derived SQL index. No automatic
+        reconciliation or inference from legacy generic TimeoutError records.
+        """
+        return any(row.ref.event_type == "tool_error"
+                   and row.payload().get("tool_effect_outcome_uncertain") is True
+                   for row in self._canonical_recovery_rows(session_id))
 
     def has_unresolved_model_request(self, session_id: str) -> bool:
         """An original dispatch must have an exact, durable resolution.

@@ -124,6 +124,7 @@ from swaag.tokens import (
 from swaag.tools.base import (
     SemanticCallContextOverflow,
     SemanticCallRequest,
+    ToolDeadlineExceeded,
     ToolExecutionError,
     _validate_schema_value,
 )
@@ -637,7 +638,15 @@ class AgentRuntime:
             allow_silent_completion=allow_silent_completion,
         )
 
+    def _require_recorded_tool_recovery_safe(self, session_id: str) -> None:
+        if self.history.has_unresolved_tool_deadline(session_id):
+            raise ValueError(
+                "Session has an uncertain original tool effect after its deadline; "
+                "no automatic replay or continuation without independent reconciliation"
+            )
+
     def _require_recorded_model_recovery_safe(self, session_id: str) -> None:
+        self._require_recorded_tool_recovery_safe(session_id)
         if (recorded_model_replay_failure(self.history, session_id) is not None
                 or self.history.has_unresolved_model_request(session_id)):
             raise ValueError(
@@ -820,6 +829,7 @@ class AgentRuntime:
 
     @exclusive_session_turn
     def run_pending_controls_in_session(self, state: SessionState) -> TurnResult | None:
+        self._require_recorded_tool_recovery_safe(state.session_id)
         self._refresh_state_from_history(state)
         self._deliver_due_wakeups(state)
         apply_revision_controls(self, state)
@@ -1723,6 +1733,23 @@ class AgentRuntime:
                             and message.metadata.get("error_type")), None)
                         if isinstance(last_error, dict):
                             failed_tool_evidence.append((tool_call.tool_name, last_error))
+                            if last_error.get("tool_effect_outcome_uncertain") is True:
+                                self.history.record_event(
+                                    state, "agent_tool_call_completed",
+                                    {"action_index": action_index,
+                                     "tool_call_index": tool_call_index,
+                                     "tool_name": tool_call.tool_name,
+                                     "success": False, "outcome_uncertain": True},
+                                )
+                                return self._finish_turn(
+                                    state,
+                                    "I stopped because a tool exceeded its deadline. Its effect "
+                                    "is not verified and it may still be running. I did not "
+                                    "dispatch further work. Independent reconciliation is required "
+                                    "before continuing this session.",
+                                    tool_results, budget_reports,
+                                    termination_reason="tool_deadline_outcome_unknown",
+                                )
                     if result is None and tool_call.tool_name != "load_tools":
                         # A genuine tool_error is already durable and visible
                         # in the next context. Give the normal combined-action
@@ -11506,6 +11533,9 @@ class AgentRuntime:
                 "error_type": reported_error_type,
                 "evidence": failure_evidence,
             }
+            if isinstance(exc, ToolDeadlineExceeded):
+                error_payload["evidence"] = to_jsonable(exc.evidence)
+                error_payload["tool_effect_outcome_uncertain"] = exc.effect_outcome_uncertain
             tool_error_event = guard.record("tool_error", error_payload)
             guard.require_any("tool_called", "tool_error")
             self._record_message(
@@ -11671,18 +11701,24 @@ class AgentRuntime:
         *,
         session_id: str | None = None,
     ) -> ToolRunResult:
-        state = self.create_or_load_session(session_id)
-        with session_execution_lock(self.history, state.session_id):
-            self._refresh_state_from_history(state)
-            result, error = self._execute_tool_with_error(
-                state,
-                ToolDecision(
-                    action="call_tool",
-                    response="",
-                    tool_name=tool_name,
-                    tool_input=raw_input,
-                ),
-            )
+        # Direct tool invocation must not bypass a durable deadline fence.
+        with (session_execution_lock(self.history, session_id)
+              if session_id is not None else nullcontext()):
+            if session_id is not None and self.history.history_path(session_id).exists():
+                self._require_recorded_tool_recovery_safe(session_id)
+            state = self.create_or_load_session(session_id)
+            with session_execution_lock(self.history, state.session_id):
+                self._require_recorded_tool_recovery_safe(state.session_id)
+                self._refresh_state_from_history(state)
+                result, error = self._execute_tool_with_error(
+                    state,
+                    ToolDecision(
+                        action="call_tool",
+                        response="",
+                        tool_name=tool_name,
+                        tool_input=raw_input,
+                    ),
+                )
         return ToolRunResult(session_id=state.session_id, tool_result=result, error=error)
 
     def _record_booked_failure(
