@@ -108,7 +108,7 @@ _RECOVERY_KEYS = (
     "automatic_retry_suppressed", "receipt_no_replay", "terminal_control_ids",
     "control_id", "termination_reason", "booked_failure_no_replay",
     "tool_effect_outcome_uncertain", "tool_name", "tool_kind", "error_type",
-    "tool_effect_outcome_reason",
+    "tool_effect_outcome_reason", "external_provider_id", "executor",
 )
 
 
@@ -1858,7 +1858,8 @@ class HistoryStore:
     def has_unresolved_tool_effect(self, session_id: str) -> bool:
         """Fence new effectful dispatch intents without an exact later receipt.
 
-        Only the new threaded-dispatch intent is a write-ahead boundary.
+        The explicit local threaded or runtime-external dispatch intent is
+        a write-ahead boundary.
         A legacy tool_called event can precede permission or input validation
         and must not be reinterpreted as proof of execution. A matching
         ordinary terminal error is an observed error receipt, not proof of
@@ -1869,7 +1870,7 @@ class HistoryStore:
         by a later ordinary error.
         """
         rows = self._canonical_recovery_rows(session_id)
-        intents: dict[str, tuple[int, str]] = {}
+        intents: dict[str, tuple[int, str, str, str | None]] = {}
         for row in rows:
             kind, payload = row.ref.event_type, row.payload()
             if (kind in {"tool_error", "tool_effect_verification_failed"}
@@ -1878,12 +1879,19 @@ class HistoryStore:
             if kind != "tool_dispatch_intent":
                 continue
             call_id, name = payload.get("call_id"), payload.get("tool_name")
+            tool_kind = payload.get("tool_kind")
+            provider = payload.get("external_provider_id")
             if (not isinstance(call_id, str) or not call_id
                     or not isinstance(name, str) or not name
-                    or payload.get("tool_kind") not in {"stateful", "side_effect"}
+                    or tool_kind not in {"stateful", "side_effect", "external"}
                     or call_id in intents):
                 return True
-            intents[call_id] = (row.ref.sequence, name)
+            if tool_kind == "external" and (
+                not isinstance(provider, str) or not provider.strip()
+                or payload.get("executor") != "external_runtime"
+            ):
+                return True
+            intents[call_id] = (row.ref.sequence, name, tool_kind, provider)
         if not intents:
             return False
         called: set[str] = set()
@@ -1897,9 +1905,17 @@ class HistoryStore:
             call_id = payload.get("call_id")
             if not isinstance(call_id, str) or call_id not in intents:
                 continue
-            sequence, name = intents[call_id]
+            sequence, name, tool_kind, provider = intents[call_id]
             if payload.get("tool_name") != name:
                 return True
+            if tool_kind == "external":
+                if (payload.get("external_provider_id") != provider
+                        or payload.get("executor") != "external_runtime"):
+                    return True
+                # A generic adapter error never proves that the original
+                # external invocation was not received or had no effect.
+                if kind == "tool_error":
+                    return True
             if kind == "tool_effect_verification_failed":
                 # A recorded negative verifier for this original intent is
                 # unresolved even if old code also wrote a terminal error.

@@ -35,7 +35,7 @@ from swaag.embedding_index import AsyncEmbeddingIndexer, DerivedEmbeddingIndex
 from swaag.embedding_providers import build_embedding_provider
 from swaag.environment.environment import AgentEnvironment
 from swaag.external_tool_adapters import build_runtime_external_tool_manager
-from swaag.external_tools import RuntimeExternalToolError
+from swaag.external_tools import RuntimeExternalToolCallResult, RuntimeExternalToolError
 from swaag.environment.artifacts import TextArtifactStore
 from swaag.evidence_sources import (
     RUNTIME_AUDIT_SEMANTIC_EVENT_TYPES,
@@ -1672,8 +1672,18 @@ class AgentRuntime:
                                 "tool_name": tool_call.tool_name,
                                 "success": result is not None,
                                 "executor": "external_runtime",
+                                **({"outcome_uncertain": True} if result is None else {}),
                             },
                         )
+                        if result is None:
+                            return self._finish_turn(
+                                state,
+                                "I stopped because the external tool's outcome is not verified. "
+                                "I did not dispatch further work. Independent reconciliation "
+                                "is required before continuing this session.",
+                                tool_results, budget_reports,
+                                termination_reason="tool_effect_outcome_unknown",
+                            )
                         continue
                     tool = self.tools.get(tool_call.tool_name)
                     effective_kind = tool.effective_kind(tool_call.arguments)
@@ -11309,9 +11319,18 @@ class AgentRuntime:
         spec: DelegatedToolSpec,
         arguments: dict[str, Any],
     ) -> ToolExecutionResult | None:
+        self._require_recorded_tool_recovery_safe(state.session_id)
         _validate_schema_value(arguments, spec.parameters, path=f"external tool {spec.name}")
+        provider_id = spec.metadata.get("external_provider_id")
+        if not isinstance(provider_id, str) or not provider_id.strip():
+            raise ValueError("Runtime external tool requires an exact provider identity")
+        # Reject a changed or removed catalog binding before recording
+        # dispatch intent. This does not grant any additional permission.
+        current = [item for item in self.runtime_external_tools.specs()
+                   if item.name == spec.name]
+        if len(current) != 1 or current[0] != spec or not self.runtime_external_tools.has_tool(spec.name):
+            raise ValueError("Runtime external tool catalog binding changed")
         call_id = new_id("tool_call")
-        provider_id = str(spec.metadata.get("external_provider_id", "external"))
         guard = self.history.guard(state, f"external_tool:{spec.name}")
         guard.record(
             "tool_called",
@@ -11338,9 +11357,27 @@ class AgentRuntime:
                 },
             },
         )
+        guard.record(
+            "tool_dispatch_intent",
+            {"call_id": call_id, "tool_name": spec.name, "tool_kind": "external",
+             "executor": "external_runtime", "external_provider_id": provider_id},
+        )
         try:
             call_result = self.runtime_external_tools.call(spec.name, arguments)
-            provider_id = call_result.provider_id or provider_id
+            if not isinstance(call_result, RuntimeExternalToolCallResult):
+                raise RuntimeExternalToolError("External adapter returned an invalid result type")
+            if call_result.provider_id != provider_id or call_result.tool_name != spec.name:
+                raise RuntimeExternalToolError(
+                    "External adapter result identity differs from dispatched tool",
+                    evidence={"returned_provider_id": call_result.provider_id,
+                              "returned_tool_name": call_result.tool_name},
+                )
+            if (type(call_result.is_error) is not bool
+                    or not isinstance(call_result.structured_content, dict)
+                    or not isinstance(call_result.content, list)
+                    or any(not isinstance(item, dict) for item in call_result.content)
+                    or not isinstance(call_result.raw_result, dict)):
+                raise RuntimeExternalToolError("External adapter result has invalid fields")
             output = {
                 "structured_content": call_result.structured_content,
                 "content": call_result.content,
@@ -11393,6 +11430,8 @@ class AgentRuntime:
                 "executor": "external_runtime",
                 "external_provider_id": provider_id,
                 "evidence": evidence,
+                "tool_effect_outcome_uncertain": True,
+                "tool_effect_outcome_reason": "external_adapter_outcome_unverified",
             }
             event = guard.record("tool_error", error_payload)
             guard.require_any("tool_called", "tool_error")

@@ -684,3 +684,21 @@ does not reclassify earlier generic errors, all stateful/read-tool
 exceptions, caller-managed execution, delegated/provider results, or
 successful background-process receipts. No automatic effect reconciliation
 or external outcome proof follows.
+
+### Runtime-managed external adapter recovery
+
+A runtime-managed external adapter now requires an exact current catalog
+binding and provider identity, and records an external dispatch intent
+before calling the adapter. Any returned execution error, malformed
+adapter response or exception after that boundary is conservatively
+unverified, not evidence of no external effect. The original expected
+tool/provider identity stays on the receipt; a mismatched response is
+not relabeled as successful. The current action stops before more tools
+or model requests. Canonical recovery requires the exact original
+tool, provider, executor, call ID and ordered result; an external error
+or incomplete intent remains fenced even if a derived index omits it.
+A correct positive adapter receipt permits normal continuation but is
+not independent proof of a physical provider effect. No provider
+transport, authorization, retries or client-delegated execution protocol
+is changed. The rule does not retrospectively reclassify legacy calls
+or provide automatic external reconciliation.
