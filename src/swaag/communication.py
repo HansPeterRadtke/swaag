@@ -2834,7 +2834,9 @@ class CommunicationService:
                     # Every delegated request reaches the unchanged authoritative
                     # action controller, with its full tools, user authority and
                     # evidence checks. The optional fast model cannot execute tools.
-                if result.termination_reason != "tool_deadline_outcome_unknown":
+                if result.termination_reason not in {
+                    "tool_deadline_outcome_unknown", "tool_effect_outcome_unknown",
+                }:
                     self.orchestration.advance_active_plans()
                 for runtime, request in preemptions:
                     self._complete_runtime_preemption(

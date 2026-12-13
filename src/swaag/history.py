@@ -100,13 +100,14 @@ _RECOVERY_EVENT_TYPES = frozenset({
     "model_call_replay_invalidated", "orchestrator_interaction_unavailable",
     "turn_started", "turn_finished", "turn_cancelled", "control_message_processed",
     "tool_called", "tool_dispatch_intent", "tool_result", "tool_error",
+    "tool_effect_verification_failed",
 })
 _RECOVERY_KEYS = (
     "call_id", "attempt", "dispatch_attempt", "preemption_id", "request_sha256",
     "operation", "model_http_request_sent", "provider_effect_uncertain",
     "automatic_retry_suppressed", "receipt_no_replay", "terminal_control_ids",
     "control_id", "termination_reason", "booked_failure_no_replay",
-    "tool_effect_outcome_uncertain", "tool_name", "tool_kind",
+    "tool_effect_outcome_uncertain", "tool_name", "tool_kind", "error_type",
 )
 
 
@@ -1848,6 +1849,7 @@ class HistoryStore:
         reconciliation or inference from legacy generic TimeoutError records.
         """
         return any(row.ref.event_type == "tool_error"
+                   and row.payload().get("error_type") == "ToolDeadlineExceeded"
                    and row.payload().get("tool_effect_outcome_uncertain") is True
                    for row in self._canonical_recovery_rows(session_id))
 
@@ -1858,13 +1860,16 @@ class HistoryStore:
         A legacy tool_called event can precede permission or input validation
         and must not be reinterpreted as proof of execution. A matching
         ordinary terminal error is an observed error receipt, not proof of
-        no side effect. Explicit uncertain deadline evidence stays blocked.
+        no side effect. Explicit uncertain deadline or effect verification
+        evidence stays blocked. A negative verifier linked to an earlier
+        exact threaded intent is not cleared by a later ordinary error.
         """
         rows = self._canonical_recovery_rows(session_id)
         intents: dict[str, tuple[int, str]] = {}
         for row in rows:
             kind, payload = row.ref.event_type, row.payload()
-            if kind == "tool_error" and payload.get("tool_effect_outcome_uncertain") is True:
+            if (kind in {"tool_error", "tool_effect_verification_failed"}
+                    and payload.get("tool_effect_outcome_uncertain") is True):
                 return True
             if kind != "tool_dispatch_intent":
                 continue
@@ -1881,7 +1886,8 @@ class HistoryStore:
         resolved: set[str] = set()
         for row in rows:
             kind = row.ref.event_type
-            if kind not in {"tool_called", "tool_result", "tool_error"}:
+            if kind not in {"tool_called", "tool_result", "tool_error",
+                            "tool_effect_verification_failed"}:
                 continue
             payload = row.payload()
             call_id = payload.get("call_id")
@@ -1889,6 +1895,10 @@ class HistoryStore:
                 continue
             sequence, name = intents[call_id]
             if payload.get("tool_name") != name:
+                return True
+            if kind == "tool_effect_verification_failed":
+                # A recorded negative verifier for this original intent is
+                # unresolved even if old code also wrote a terminal error.
                 return True
             if kind == "tool_called":
                 if call_id in called or row.ref.sequence >= sequence:

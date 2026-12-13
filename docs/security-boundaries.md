@@ -655,3 +655,17 @@ tool_called events alone are not retrospectively treated as execution.
 This covers this journal-managed local threaded path, not provider/delegated
 tools, caller-managed execution, arbitrary direct registry use, complete
 storage loss, physical thread stop or automatic effect reconciliation.
+
+An explicit negative side-effect verifier (including a verifier exception
+or a non-boolean success value) is not an ordinary recoverable tool error.
+The runtime retains the exact verification evidence and an uncertain-effect
+flag on both the verifier event and error receipt. It stops before the next
+tool/model dispatch, and the orchestrator does not advance active plans on
+that terminal outcome. The canonical recovery check also refuses a prior
+negative verifier associated with an exact threaded dispatch intent, even
+if older code subsequently recorded an ordinary error or a success-shaped
+receipt. A later receipt alone cannot establish independent reconciliation.
+Legacy pre-intent generic errors are not reclassified. A positive boolean
+verification preserves normal execution. This does not certify external
+effects, automatically reconcile uncertain operations, or classify all
+tool-raised exceptions.

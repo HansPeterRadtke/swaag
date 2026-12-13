@@ -1745,14 +1745,20 @@ class AgentRuntime:
                                      "tool_name": tool_call.tool_name,
                                      "success": False, "outcome_uncertain": True},
                                 )
-                                return self._finish_turn(
-                                    state,
+                                deadline = last_error.get("error_type") == "ToolDeadlineExceeded"
+                                explanation = (
                                     "I stopped because a tool exceeded its deadline. Its effect "
-                                    "is not verified and it may still be running. I did not "
-                                    "dispatch further work. Independent reconciliation is required "
-                                    "before continuing this session.",
+                                    "is not verified and it may still be running. "
+                                    if deadline else
+                                    "I stopped because a tool's effect could not be verified. "
+                                )
+                                return self._finish_turn(
+                                    state, explanation +
+                                    "I did not dispatch further work. Independent reconciliation "
+                                    "is required before continuing this session.",
                                     tool_results, budget_reports,
-                                    termination_reason="tool_deadline_outcome_unknown",
+                                    termination_reason=("tool_deadline_outcome_unknown" if deadline
+                                                        else "tool_effect_outcome_unknown"),
                                 )
                     if result is None and tool_call.tool_name != "load_tools":
                         # A genuine tool_error is already durable and visible
@@ -11609,6 +11615,8 @@ class AgentRuntime:
                 )
         if effect_verification is not None:
             effect_passed, raw_evidence = effect_verification
+            # A truthy non-boolean is not a successful verifier outcome.
+            effect_passed = effect_passed is True
             evidence = to_jsonable(raw_evidence)
             if not isinstance(evidence, dict):
                 evidence = {"value": evidence}
@@ -11623,6 +11631,7 @@ class AgentRuntime:
                     "call_id": call_id,
                     "tool_name": tool.name,
                     "evidence": evidence,
+                    **({} if effect_passed else {"tool_effect_outcome_uncertain": True}),
                 },
             )
             if not effect_passed:
@@ -11635,6 +11644,8 @@ class AgentRuntime:
                         + stable_json_dumps(evidence, indent=None)
                     ),
                     "error_type": "ToolEffectVerificationError",
+                    "evidence": evidence,
+                    "tool_effect_outcome_uncertain": True,
                 }
                 tool_error_event = guard.record("tool_error", error_payload)
                 guard.require_any(
