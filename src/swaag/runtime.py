@@ -1745,7 +1745,11 @@ class AgentRuntime:
                                      "tool_name": tool_call.tool_name,
                                      "success": False, "outcome_uncertain": True},
                                 )
-                                deadline = last_error.get("error_type") == "ToolDeadlineExceeded"
+                                deadline = (
+                                    last_error.get("error_type") == "ToolDeadlineExceeded"
+                                    and last_error.get("tool_effect_outcome_reason") !=
+                                        "exception_after_side_effect_dispatch_intent"
+                                )
                                 explanation = (
                                     "I stopped because a tool exceeded its deadline. Its effect "
                                     "is not verified and it may still be running. "
@@ -11480,6 +11484,8 @@ class AgentRuntime:
         call_id: str,
     ) -> tuple[ToolExecutionResult | None, dict[str, Any] | None]:
         guard = self.history.guard(state, f"tool:{decision.tool_name}")
+        dispatch_intent_kind = None
+        controller_deadline = None
         guard.record(
             "tool_called",
             {
@@ -11520,13 +11526,23 @@ class AgentRuntime:
             for event in tool.pre_execute_events(invocation.validated_input, context):
                 guard.record(event.event_type, event.payload, metadata=event.metadata)
             def record_dispatch_intent(kind):
+                nonlocal dispatch_intent_kind
                 guard.record("tool_dispatch_intent", {
                     "call_id": call_id, "tool_name": tool.name, "tool_kind": kind,
                 })
+                # Only a successfully returned write-ahead append permits
+                # submission. After this point, a generic exception does not
+                # establish that a declared side effect did not happen.
+                dispatch_intent_kind = kind
+
+            def observe_controller_deadline(error):
+                nonlocal controller_deadline
+                controller_deadline = error
 
             result = self.tools.execute_prepared(
                 tool, context, invocation,
                 before_effectful_threaded_submit=record_dispatch_intent,
+                on_controller_deadline=observe_controller_deadline,
             )
         except (ModelCallStateChanged, RunCancellationRequested):
             raise
@@ -11551,9 +11567,15 @@ class AgentRuntime:
                 "error_type": reported_error_type,
                 "evidence": failure_evidence,
             }
-            if isinstance(exc, ToolDeadlineExceeded):
+            if exc is controller_deadline:
                 error_payload["evidence"] = to_jsonable(exc.evidence)
                 error_payload["tool_effect_outcome_uncertain"] = exc.effect_outcome_uncertain
+            elif dispatch_intent_kind == "side_effect":
+                # Preserve the original exception type and evidence. Neither
+                # a returned exception nor failed result-schema validation
+                # independently proves that the attempted effect was absent.
+                error_payload["tool_effect_outcome_uncertain"] = True
+                error_payload["tool_effect_outcome_reason"] = "exception_after_side_effect_dispatch_intent"
             tool_error_event = guard.record("tool_error", error_payload)
             guard.require_any("tool_called", "tool_error")
             self._record_message(

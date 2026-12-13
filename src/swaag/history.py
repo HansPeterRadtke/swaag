@@ -108,6 +108,7 @@ _RECOVERY_KEYS = (
     "automatic_retry_suppressed", "receipt_no_replay", "terminal_control_ids",
     "control_id", "termination_reason", "booked_failure_no_replay",
     "tool_effect_outcome_uncertain", "tool_name", "tool_kind", "error_type",
+    "tool_effect_outcome_reason",
 )
 
 
@@ -1850,6 +1851,7 @@ class HistoryStore:
         """
         return any(row.ref.event_type == "tool_error"
                    and row.payload().get("error_type") == "ToolDeadlineExceeded"
+                   and row.payload().get("tool_effect_outcome_reason") != "exception_after_side_effect_dispatch_intent"
                    and row.payload().get("tool_effect_outcome_uncertain") is True
                    for row in self._canonical_recovery_rows(session_id))
 
@@ -1861,8 +1863,10 @@ class HistoryStore:
         and must not be reinterpreted as proof of execution. A matching
         ordinary terminal error is an observed error receipt, not proof of
         no side effect. Explicit uncertain deadline or effect verification
-        evidence stays blocked. A negative verifier linked to an earlier
-        exact threaded intent is not cleared by a later ordinary error.
+        evidence stays blocked. Newly recorded uncertain exceptions after
+        a declared side-effect dispatch intent are also fenced. A negative
+        verifier linked to an earlier exact threaded intent is not cleared
+        by a later ordinary error.
         """
         rows = self._canonical_recovery_rows(session_id)
         intents: dict[str, tuple[int, str]] = {}

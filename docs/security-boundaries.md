@@ -669,3 +669,18 @@ Legacy pre-intent generic errors are not reclassified. A positive boolean
 verification preserves normal execution. This does not certify external
 effects, automatically reconcile uncertain operations, or classify all
 tool-raised exceptions.
+
+For journal-managed threaded tools declared as side_effect, an exception
+after the committed dispatch intent (including invalid returned result
+types or output-schema failures) is now explicitly uncertain. The runtime
+retains the original exception type and evidence, stops subsequent
+dispatch, and fences same-session recovery. A controller-generated
+deadline is identified by the actual wait/cancel path, not merely by the
+exception class a callable may raise. A controller-confirmed cancellation
+before start and failures before the dispatch intent remain recoverable.
+This conservative rule can also stop after a side-effect callable fails
+before making a change, if no independent no-effect receipt exists. It
+does not reclassify earlier generic errors, all stateful/read-tool
+exceptions, caller-managed execution, delegated/provider results, or
+successful background-process receipts. No automatic effect reconciliation
+or external outcome proof follows.

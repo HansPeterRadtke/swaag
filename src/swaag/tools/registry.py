@@ -317,6 +317,7 @@ class ToolRegistry:
     def execute_prepared(
         self, tool: Tool, context: ToolContext, invocation: ToolInvocation, *,
         before_effectful_threaded_submit: Callable[[ToolKind], None] | None = None,
+        on_controller_deadline: Callable[[ToolDeadlineExceeded], None] | None = None,
     ) -> ToolExecutionResult:
         if context.history_inspection_only:
             if (type(tool) not in _HISTORY_INSPECTION_TYPES
@@ -353,8 +354,13 @@ class ToolRegistry:
             if future not in done:
                 canceled = future.cancel()
                 should_wait = False
-                raise ToolDeadlineExceeded(tool.name, timeout_seconds=timeout_seconds,
-                                           tool_kind=kind, canceled_before_start=canceled)
+                deadline = ToolDeadlineExceeded(tool.name, timeout_seconds=timeout_seconds,
+                                                tool_kind=kind, canceled_before_start=canceled)
+                # Record provenance at the controller, not from an arbitrary
+                # exception of the same type raised by the callable.
+                if on_controller_deadline is not None:
+                    on_controller_deadline(deadline)
+                raise deadline
             result = future.result()
         finally:
             executor.shutdown(wait=should_wait, cancel_futures=not should_wait)
