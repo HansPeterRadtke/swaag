@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+import json
 import math
 from pathlib import Path
 import re
@@ -29,6 +30,8 @@ _HASH = re.compile(r"[0-9a-f]{64}")
 _MAX_ROWS = _MAX_EVENTS * 8
 _MAX_VECTOR_BYTES = 2 * 1024 * 1024
 _MAX_DIMENSIONS = 65536
+_MAX_COPY_JSON_CHARS = 16 * 1024 * 1024
+_MAX_COPY_JSON_DECODINGS = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,18 +93,48 @@ def _vector_signature(value):
 
 
 def require_no_retired_vector_copy(value, signatures):
-    """Refuse known exact numeric arrays; this is not semantic similarity."""
+    """Refuse exact known vectors, including whole strict JSON text copies.
+
+    Ordinary prose and non-JSON text are not interpreted as encoded vectors.
+    The existing literal-source checks remain separate. A bounded amount of
+    nested JSON decoding is supported, including object keys; unsupported
+    duplicate/nonfinite JSON or excessive decoding fails closed. This is
+    exact numeric identity, not general encoding or semantic closure.
+    """
     if not signatures:
         return
-    if isinstance(value,list):
-        signature=_vector_signature(value)
-        if signature is not None and signature in signatures:
-            raise CompositeDeletionError("retained data contains an exact retired embedding vector")
-        for item in value:
-            require_no_retired_vector_copy(item,signatures)
-    elif isinstance(value,dict):
-        for item in value.values():
-            require_no_retired_vector_copy(item,signatures)
+    remaining_chars = _MAX_COPY_JSON_CHARS
+    pending = [(value, 0)]
+    while pending:
+        item, decodings = pending.pop()
+        if isinstance(item, list):
+            signature = _vector_signature(item)
+            if signature is not None and signature in signatures:
+                raise CompositeDeletionError("retained data contains an exact retired embedding vector")
+            pending.extend((child, decodings) for child in item)
+        elif isinstance(item, dict):
+            for key, child in item.items():
+                pending.append((key, decodings))
+                pending.append((child, decodings))
+        elif isinstance(item, str):
+            # Parse only a whole candidate JSON container/string, never a
+            # vector-looking substring of prose or an arbitrary encoding.
+            text = item.strip()
+            if len(text) < 2 or (text[0], text[-1]) not in {
+                ("[", "]"), ("{", "}"), ('"', '"'),
+            }:
+                continue
+            remaining_chars -= len(text)
+            if remaining_chars < 0 or decodings >= _MAX_COPY_JSON_DECODINGS:
+                raise CompositeDeletionError("retained JSON vector-copy review exceeds its decoding bound")
+            try:
+                decoded = _strict_receipt_json(text)
+            except json.JSONDecodeError:
+                # Not a complete JSON document; retain as ordinary text.
+                continue
+            except (ValueError, RecursionError, OverflowError):
+                raise CompositeDeletionError("retained JSON vector-copy review is unsupported") from None
+            pending.append((decoded, decodings + 1))
 
 
 def require_reviewed_embedding_source(

@@ -608,3 +608,15 @@ full semantic copy closure, arbitrary concurrent-writer fence,
 backup erasure, fresh deletion authority or physical erasure is
 established. Only the history child supports existing read-only
 history inspection; neither child nor outer bundle can execute.
+
+Known retired embedding-vector copies are also checked in complete strict
+JSON containers or strings embedded in retained text fields (including
+JSON object keys), with exact finite numeric identity rather than textual
+number formatting. This closes the whole-JSON serialization path in
+canonical events, retained receipts and integrated execution payloads.
+Nested decoding is bounded to eight layers and sixteen million characters
+per retained value; duplicate-key/nonfinite or over-bound structured
+decoding fails closed. Unparseable ordinary text is not interpreted as
+structured JSON. Literal checks remain separate. Arbitrary substrings of
+prose, unknown encodings, approximate numeric vectors and semantic copies
+are not certified absent. No live deletion or restoration authority follows.
