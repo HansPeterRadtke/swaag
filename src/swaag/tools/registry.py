@@ -24,7 +24,7 @@ from swaag.tools.shared_state import SHARED_STATE_TOOLS
 from swaag.tools.terminal import TERMINAL_TOOLS
 from swaag.tools.control import CONTROL_TOOLS
 from swaag.tools.orchestration import ORCHESTRATION_TOOLS
-from swaag.types import SessionState, ToolExecutionResult, ToolInvocation
+from swaag.types import SessionState, ToolExecutionResult, ToolInvocation, ToolKind
 
 
 _HISTORY_INSPECTION_TYPES = (HistorySearchTool, HistoryWindowTool, HistoryAnalyzeTool)
@@ -314,7 +314,10 @@ class ToolRegistry:
         invocation = ToolInvocation(tool_name=name, raw_input=raw_input, validated_input=validated)
         return tool, context, invocation
 
-    def execute_prepared(self, tool: Tool, context: ToolContext, invocation: ToolInvocation) -> ToolExecutionResult:
+    def execute_prepared(
+        self, tool: Tool, context: ToolContext, invocation: ToolInvocation, *,
+        before_effectful_threaded_submit: Callable[[ToolKind], None] | None = None,
+    ) -> ToolExecutionResult:
         if context.history_inspection_only:
             if (type(tool) not in _HISTORY_INSPECTION_TYPES
                     or context.environment is not None or context.semantic_call is not None):
@@ -341,6 +344,10 @@ class ToolRegistry:
         executor = ThreadPoolExecutor(max_workers=1)
         should_wait = True
         try:
+            # The runtime's journal callback must finish before the callable
+            # can start. A failed append cannot authorize submission.
+            if kind in {"stateful", "side_effect"} and before_effectful_threaded_submit is not None:
+                before_effectful_threaded_submit(kind)
             future = executor.submit(tool.execute, invocation.validated_input, context)
             done, _ = wait((future,), timeout=timeout_seconds)
             if future not in done:

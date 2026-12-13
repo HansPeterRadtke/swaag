@@ -639,3 +639,19 @@ whether an actual external effect occurred, repair legacy generic timeout
 records, cover a process death before the deadline receipt is durable, or
 certify every provider-specific failure. Independent effect reconciliation
 is required; the ordinary resume path cannot supply that authority.
+
+For new journal-managed local threaded stateful/side-effect tool invocations,
+the runtime commits an exact call-ID/name/kind dispatch intent before the
+executor submits the callable, after configuration validation and permission
+preparation. Recovery uses the verified canonical journal (not the SQL index)
+to require one matching earlier tool_called and exactly one later matching
+tool_result or tool_error. Missing, duplicate, reordered or mismatched
+receipts keep execution fenced, including ordinary worker, pending-control
+and same-session tool entrypoints. A committed intent followed by a crash
+before actual submission remains conservatively blocked. A matching ordinary
+error is evidence of a returned error, not proof of no external effect;
+the separate explicit uncertain deadline flag remains non-replayable. Legacy
+tool_called events alone are not retrospectively treated as execution.
+This covers this journal-managed local threaded path, not provider/delegated
+tools, caller-managed execution, arbitrary direct registry use, complete
+storage loss, physical thread stop or automatic effect reconciliation.

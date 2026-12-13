@@ -117,6 +117,7 @@ FOREGROUND_OBSERVATION_TYPES = frozenset({
     "session_created", "environment_initialized", "tool_capabilities_loaded",
     "runtime_system_snapshot", "worker_question_inventory", "agent_action_selected", "agent_status",
     "tool_called", "tool_result", "tool_error", "tool_execution_context",
+    "tool_dispatch_intent",
     "agent_tool_call_completed", "agent_action_terminal", "control_message_processed",
 })
 

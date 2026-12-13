@@ -926,9 +926,9 @@ class WorkerManager:
         This is independent of an expiring broker lease or worker status.
         """
         history = self.runtime.history
-        if history.has_unresolved_tool_deadline(session_id):
+        if history.has_unresolved_tool_effect(session_id):
             raise _WorkerToolReplayBlocked(
-                "Worker has an uncertain original tool effect after its deadline; "
+                "Worker has an uncertain original tool effect after dispatch or its deadline; "
                 "no automatic retry or resume without independent reconciliation"
             )
         if (recorded_model_replay_failure(history, session_id) is not None
@@ -1687,7 +1687,7 @@ class WorkerManager:
             pending = self.runtime.history.list_pending_control_messages(
                 working.session_id
             )
-            if not pending or self.runtime.history.has_unresolved_tool_deadline(working.session_id):
+            if not pending or self.runtime.history.has_unresolved_tool_effect(working.session_id):
                 return None
             self._sync_history_events(working)
             return self.store.transition(

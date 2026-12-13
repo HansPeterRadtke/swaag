@@ -99,14 +99,14 @@ _RECOVERY_EVENT_TYPES = frozenset({
     "retry", "model_call_preempted", "model_call_replayed",
     "model_call_replay_invalidated", "orchestrator_interaction_unavailable",
     "turn_started", "turn_finished", "turn_cancelled", "control_message_processed",
-    "tool_error",
+    "tool_called", "tool_dispatch_intent", "tool_result", "tool_error",
 })
 _RECOVERY_KEYS = (
     "call_id", "attempt", "dispatch_attempt", "preemption_id", "request_sha256",
     "operation", "model_http_request_sent", "provider_effect_uncertain",
     "automatic_retry_suppressed", "receipt_no_replay", "terminal_control_ids",
     "control_id", "termination_reason", "booked_failure_no_replay",
-    "tool_effect_outcome_uncertain",
+    "tool_effect_outcome_uncertain", "tool_name", "tool_kind",
 )
 
 
@@ -1850,6 +1850,55 @@ class HistoryStore:
         return any(row.ref.event_type == "tool_error"
                    and row.payload().get("tool_effect_outcome_uncertain") is True
                    for row in self._canonical_recovery_rows(session_id))
+
+    def has_unresolved_tool_effect(self, session_id: str) -> bool:
+        """Fence new effectful dispatch intents without an exact later receipt.
+
+        Only the new threaded-dispatch intent is a write-ahead boundary.
+        A legacy tool_called event can precede permission or input validation
+        and must not be reinterpreted as proof of execution. A matching
+        ordinary terminal error is an observed error receipt, not proof of
+        no side effect. Explicit uncertain deadline evidence stays blocked.
+        """
+        rows = self._canonical_recovery_rows(session_id)
+        intents: dict[str, tuple[int, str]] = {}
+        for row in rows:
+            kind, payload = row.ref.event_type, row.payload()
+            if kind == "tool_error" and payload.get("tool_effect_outcome_uncertain") is True:
+                return True
+            if kind != "tool_dispatch_intent":
+                continue
+            call_id, name = payload.get("call_id"), payload.get("tool_name")
+            if (not isinstance(call_id, str) or not call_id
+                    or not isinstance(name, str) or not name
+                    or payload.get("tool_kind") not in {"stateful", "side_effect"}
+                    or call_id in intents):
+                return True
+            intents[call_id] = (row.ref.sequence, name)
+        if not intents:
+            return False
+        called: set[str] = set()
+        resolved: set[str] = set()
+        for row in rows:
+            kind = row.ref.event_type
+            if kind not in {"tool_called", "tool_result", "tool_error"}:
+                continue
+            payload = row.payload()
+            call_id = payload.get("call_id")
+            if not isinstance(call_id, str) or call_id not in intents:
+                continue
+            sequence, name = intents[call_id]
+            if payload.get("tool_name") != name:
+                return True
+            if kind == "tool_called":
+                if call_id in called or row.ref.sequence >= sequence:
+                    return True
+                called.add(call_id)
+            else:
+                if call_id not in called or call_id in resolved or row.ref.sequence <= sequence:
+                    return True
+                resolved.add(call_id)
+        return called != intents.keys() or resolved != intents.keys()
 
     def has_unresolved_model_request(self, session_id: str) -> bool:
         """An original dispatch must have an exact, durable resolution.

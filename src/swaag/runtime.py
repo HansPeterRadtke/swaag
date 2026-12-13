@@ -639,9 +639,9 @@ class AgentRuntime:
         )
 
     def _require_recorded_tool_recovery_safe(self, session_id: str) -> None:
-        if self.history.has_unresolved_tool_deadline(session_id):
+        if self.history.has_unresolved_tool_effect(session_id):
             raise ValueError(
-                "Session has an uncertain original tool effect after its deadline; "
+                "Session has an uncertain original tool effect after dispatch or its deadline; "
                 "no automatic replay or continuation without independent reconciliation"
             )
 
@@ -1706,6 +1706,10 @@ class AgentRuntime:
                                 ),
                             )
                     except ModelCallStateChanged:
+                        # An interrupted threaded effectful invocation may
+                        # have no terminal receipt. Do not start a fresh model
+                        # action merely because a new control is pending.
+                        self._require_recorded_tool_recovery_safe(state.session_id)
                         self._refresh_state_from_history(state)
                         pending_during_action = (
                             self.history.list_pending_control_messages(
@@ -11509,7 +11513,15 @@ class AgentRuntime:
             )
             for event in tool.pre_execute_events(invocation.validated_input, context):
                 guard.record(event.event_type, event.payload, metadata=event.metadata)
-            result = self.tools.execute_prepared(tool, context, invocation)
+            def record_dispatch_intent(kind):
+                guard.record("tool_dispatch_intent", {
+                    "call_id": call_id, "tool_name": tool.name, "tool_kind": kind,
+                })
+
+            result = self.tools.execute_prepared(
+                tool, context, invocation,
+                before_effectful_threaded_submit=record_dispatch_intent,
+            )
         except (ModelCallStateChanged, RunCancellationRequested):
             raise
         except Exception as exc:
