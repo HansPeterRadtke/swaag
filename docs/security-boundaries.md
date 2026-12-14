@@ -749,3 +749,27 @@ Missing or unverified archived control-acceptance evidence is surfaced as
 history corruption during cancellation and retirement, not a successful
 absence check or an unhandled archive-storage exception. The original
 pending receipt remains authoritative until the source can be verified.
+
+### Reviewed current-generation backup-set recovery
+
+An independent trusted integrated deletion fence and explicit bounded
+inventory of up to sixteen named direct child copies can now be checked as
+one closed, private backup directory. A missing, extra, linked, mixed, stale
+or changing copy refuses the entire reviewed set; a valid single copy does
+not justify ignoring the other declared copies. The verifier does not infer
+inventory completeness outside that directory or capture authority from an
+older backup. All declared copies must match the same current exact
+integrated fence, with the original logical and byte-integrity checks.
+
+The new offline restore helper accepts one explicit reviewed copy and an
+absent direct destination outside the set. It verifies all copies before
+writing, streams only the exact supported files, synchronizes the trusted
+quarantine markers before making child payloads visible, and rechecks the
+restored artifact and the source inventory. It neither overwrites an
+existing destination nor falls back to another copy. Interrupted staging
+is retained and refused as incomplete. The recovered artifact remains
+quarantined and is suitable only for the already supported inspection
+boundaries, not live activation or execution. This is a bounded cooperating
+closed-snapshot recovery contract, not global backup discovery, deletion
+authorization, physical erasure, arbitrary concurrent-writer isolation,
+or proof of selective-deletion copy closure across the host fleet.
