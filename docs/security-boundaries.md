@@ -730,3 +730,22 @@ artifact directory is not proof of complete historical backup coverage.
 It does not authorize restoring an executable or deletion candidate root,
 classify arbitrary external writers, or certify every attachment or
 historical backup.
+
+Active session retirement refuses known code checkpoint history, nonempty
+or indirect checkpoint storage (including interrupted snapshots), and
+unrecognized direct session children or unsupported control-projection
+entries. The journal and workspace checkpoint bytes are independent: an
+archive of one is not an archive of the other. The inventory is checked
+before writing the replacement archive and again before removal. A session
+with a checkpoint remains available for ordinary authorized workspace
+recovery; read-only history copying remains possible. Checkpoint creation
+and restoration hold the same session execution fence as turns until their
+canonical receipt is written, preventing a cooperating archive from
+removing a snapshot in progress. This is a conservative refusal, not
+checkpoint relocation or proof of complete backup, arbitrary filesystem
+writer exclusion, or executable history restore.
+
+Missing or unverified archived control-acceptance evidence is surfaced as
+history corruption during cancellation and retirement, not a successful
+absence check or an unhandled archive-storage exception. The original
+pending receipt remains authoritative until the source can be verified.

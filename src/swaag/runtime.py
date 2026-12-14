@@ -7,7 +7,7 @@ import re
 import sys
 import threading
 import time
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12219,6 +12219,20 @@ class AgentRuntime:
         with session_control_lock(self.history, state.session_id):
             self.history._require_writable_history(state.session_id)
 
+    @contextmanager
+    def _checkpoint_execution(self, state: SessionState):
+        # Check active history before opening the legacy execution inode.
+        # Acquire without waiting while control is held, so an existing
+        # execution owner waiting for control cannot deadlock. Keep execution
+        # ownership through the workspace operation and canonical receipt.
+        with ExitStack() as stack:
+            with session_control_lock(self.history, state.session_id):
+                self._require_checkpoint_history(state)
+                if not stack.enter_context(session_execution_lock(
+                        self.history, state.session_id, blocking=False)):
+                    raise RuntimeError("Cannot modify checkpoint of owned session")
+            yield
+
     def create_code_checkpoint(
         self,
         state: SessionState,
@@ -12226,7 +12240,14 @@ class AgentRuntime:
         label: str = "",
         workspace_root: str | None = None,
     ) -> dict[str, Any]:
-        self._require_checkpoint_history(state)
+        with self._checkpoint_execution(state):
+            return self._create_code_checkpoint_locked(
+                state, label=label, workspace_root=workspace_root,
+            )
+
+    def _create_code_checkpoint_locked(
+        self, state: SessionState, *, label: str, workspace_root: str | None,
+    ) -> dict[str, Any]:
         environment = AgentEnvironment(self.config, state)
         root = (
             Path(workspace_root).expanduser().resolve()
@@ -12267,7 +12288,14 @@ class AgentRuntime:
         checkpoint_ref: str = "latest",
         workspace_root: str | None = None,
     ) -> dict[str, Any]:
-        self._require_checkpoint_history(state)
+        with self._checkpoint_execution(state):
+            return self._restore_code_checkpoint_locked(
+                state, checkpoint_ref=checkpoint_ref, workspace_root=workspace_root,
+            )
+
+    def _restore_code_checkpoint_locked(
+        self, state: SessionState, *, checkpoint_ref: str, workspace_root: str | None,
+    ) -> dict[str, Any]:
         if not state.code_checkpoints:
             raise RuntimeError("No code checkpoints are available")
         if checkpoint_ref in {"latest", ""}:

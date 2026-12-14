@@ -10,6 +10,7 @@ import tempfile
 import os
 import re
 import sqlite3
+import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from itertools import zip_longest
@@ -1572,7 +1573,10 @@ class HistoryStore:
         """Check exact original receipt evidence, including typed question controls."""
         path = self.history_path(session_id)
         if not path.exists():
-            archived = HistoryArchiveStore(self.root).resolve(session_id)
+            try:
+                archived = HistoryArchiveStore(self.root).resolve(session_id)
+            except ArchiveStorageError as exc:
+                raise HistoryCorruptionError("original control acceptance source is missing or unverified") from exc
             if archived is None or archived.session_id != session_id:
                 # A queue can exist before its original journal is created.
                 # Previously indexed data is evidence of a missing source,
@@ -1593,8 +1597,8 @@ class HistoryStore:
             ):
                 if event.payload.get("control_id") == control_id:
                     yield event
-        except FileNotFoundError:
-            raise HistoryCorruptionError("original control acceptance source is missing") from None
+        except (FileNotFoundError, ArchiveStorageError) as exc:
+            raise HistoryCorruptionError("original control acceptance source is missing or unverified") from exc
 
     @exclusive_control_mutation
     def cancel_pending_control_message(self, session_id: str, control_id: str) -> bool:
@@ -2756,6 +2760,54 @@ class HistoryStore:
             # Missing active source is only an idempotent verified readback.
             return self._archive_session_locked(session_id, remove_active=remove_active)
 
+    def _require_archive_removal_inventory(self, session_id: str, events: list[HistoryEvent]) -> None:
+        """Refuse retirement of independent or unrecognized session content.
+
+        A journal record is not a copy of a workspace checkpoint. An
+        interrupted checkpoint may have bytes even without a journal record.
+        Ordinary archive does not relocate or restore these independent files.
+        Both cooperating locks are held by the caller.
+        """
+        if any(event.event_type in {"code_checkpoint_created", "code_checkpoint_restored"}
+               for event in events):
+            raise HistoryInvariantError("Cannot remove active session with code checkpoint history")
+        direct_files = {
+            "complete_history.jsonl", "current_state.json", "notes.json",
+            "reader_state.json", "history_index.json", CHECKPOINT_FILE_NAME,
+            "execution.lock", "controls.lock",
+        }
+        direct_dirs = {CONTROL_INBOX_DIR_NAME, CONTROL_PROCESSED_DIR_NAME, "artifacts"}
+        with os.scandir(self._session_dir(session_id)) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                if entry.name == "code_checkpoints":
+                    if not stat.S_ISDIR(info.st_mode):
+                        raise HistoryInvariantError("Cannot remove unsupported code checkpoint storage")
+                    with os.scandir(entry.path) as checkpoints:
+                        if next(checkpoints, None) is not None:
+                            raise HistoryInvariantError("Cannot remove active session with code checkpoint files")
+                elif entry.name in direct_files:
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise HistoryInvariantError("Cannot remove unsupported session file")
+                    if entry.name in {"execution.lock", "controls.lock"} and info.st_size:
+                        raise HistoryInvariantError("Cannot remove unsupported nonempty session lock")
+                elif entry.name in direct_dirs:
+                    if not stat.S_ISDIR(info.st_mode):
+                        raise HistoryInvariantError("Cannot remove unsupported session directory")
+                    # Artifact pairs have their own exact archive verification.
+                    # Control projections are flat receipt copies, not a
+                    # general-purpose independent storage tree.
+                    if entry.name != "artifacts":
+                        with os.scandir(entry.path) as receipts:
+                            for receipt in receipts:
+                                r = receipt.stat(follow_symlinks=False)
+                                if (not stat.S_ISREG(r.st_mode) or r.st_nlink != 1
+                                        or not receipt.name.endswith(".json")
+                                        or not is_storage_identifier(receipt.name[:-5])):
+                                    raise HistoryInvariantError("Cannot remove unsupported control projection")
+                else:
+                    raise HistoryInvariantError("Cannot remove unsupported session file or directory")
+
     def _archive_session_locked(self, session_id: str, *, remove_active: bool) -> dict[str, Any]:
         if self.read_active_run(session_id) is not None:
             raise RuntimeError(f"Cannot archive active session: {session_id}")
@@ -2808,6 +2860,8 @@ class HistoryStore:
                 or self._sqlite_complete_through(session_id) > len(events)
                 or self._jsonl_file_stamp(path) != stamp):
             raise HistoryCorruptionError("Canonical source changed or is incomplete before archiving")
+        if remove_active:
+            self._require_archive_removal_inventory(session_id, events)
         entry = archive.archive_events(
             session_id,
             str(entry_info.get("session_name") or session_id),
@@ -2829,6 +2883,7 @@ class HistoryStore:
             if (self._jsonl_file_stamp(path) != stamp
                     or self.read_active_run(session_id) is not None):
                 raise HistoryCorruptionError("Canonical source changed before active archive removal")
+            self._require_archive_removal_inventory(session_id, events)
             with self._sqlite_connect() as connection:
                 connection.execute("DELETE FROM events_fts WHERE session_id=?", (session_id,))
                 connection.execute("DELETE FROM events WHERE session_id=?", (session_id,))
