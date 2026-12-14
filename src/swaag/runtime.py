@@ -1585,6 +1585,7 @@ class AgentRuntime:
             accepted_actions += 1
 
             if selected_action.tool_calls:
+                self._raise_if_run_cancelled(state)
                 early_tool_acknowledged = (
                     bool(user_control_id)
                     and self.config.communication.early_tool_acknowledgement
@@ -1618,6 +1619,9 @@ class AgentRuntime:
                 interrupted_by_control = False
                 failed_tool_evidence: list[tuple[str, dict[str, Any]]] = []
                 for tool_call_index, tool_call in enumerate(selected_action.tool_calls, start=1):
+                    # A previously accepted batch does not authorize another
+                    # dispatch after cancellation.
+                    self._raise_if_run_cancelled(state)
                     pending_during_action = self.history.list_pending_control_messages(
                         state.session_id
                     )
@@ -1684,6 +1688,9 @@ class AgentRuntime:
                                 tool_results, budget_reports,
                                 termination_reason="tool_effect_outcome_unknown",
                             )
+                        # Successful external receipt is already durable.
+                        # Unknown effects keep their separate stop fence above.
+                        self._raise_if_run_cancelled(state)
                         continue
                     tool = self.tools.get(tool_call.tool_name)
                     effective_kind = tool.effective_kind(tool_call.arguments)
@@ -1828,6 +1835,10 @@ class AgentRuntime:
                             "success": result is not None,
                         },
                     )
+                    # Preserve the actual result even if the running tool
+                    # finished after cancellation. Do not select another tool
+                    # or report batch progress once cancellation is observed.
+                    self._raise_if_run_cancelled(state)
                     pending_during_action = self.history.list_pending_control_messages(
                         state.session_id
                     )

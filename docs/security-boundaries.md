@@ -833,3 +833,13 @@ fence's provenance; a separate location alone is not trust. Neither command
 loads agent configuration, initializes ordinary history/runtime/logging,
 sends model requests, changes the candidate, or enables restore execution.
 A refusal emits no journal output. A supplied `--config` is refused.
+
+Combined tool-action batches recheck worker-run cancellation before entering
+the batch, before each remaining call and after the durable completed
+receipt of a local or successful runtime-external call. A completed
+effect or observation is not erased because cancellation arrived during
+execution. An uncertain external or local effect retains its independent
+no-replay stop and reconciliation requirement. This is a cooperative
+dispatch boundary, not a guarantee of terminating an already-running
+tool, atomic exclusion against a cancellation arriving between check
+and dispatch, or remote provider cancellation.
