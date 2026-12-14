@@ -784,3 +784,40 @@ only a refusal signal: read-only candidate inspection still requires the
 child's own valid marker and verified content. An ordinary sibling outside
 quarantine remains usable. This is a cooperating path check, not atomic
 filesystem isolation against arbitrary concurrent path changes.
+
+### Bounded streaming canonical deletion review
+
+A separate offline streaming path accepts an independently digest-bound,
+private closed canonical source journal up to 256 MiB, with up to 20,000
+records, 8 MiB per exact encoded record, and at most 256 explicitly selected
+messages / 8 MiB aggregate selected text. It preserves the existing exact
+disposition, visible-message selection, stale source identity and known
+selected-text checks. The first source pass retains only bounded identities,
+dispositions and selected text. A second verified source pass streams
+sanitized canonical records, with a separate bounded output readback before
+the final manifest is published. Both passes check source identity, complete
+raw digest, canonical encoding, exact sequence and hash chain. It does not
+read all source or result payloads into a list, silently truncate an event,
+or relax an independent review when a source is too large.
+
+A new exclusive staging root receives an incomplete quarantine marker before
+any journal payload is written. Interrupted or rejected staging is retained;
+no valid manifest is published before the candidate journal is verified.
+Admission uses an independently retained canonical generation, exact byte
+extent and SHA-256, with a closed two-entry root and one journal, direct
+single-link files, no extra derivatives or staging files, and rechecked
+file identities. Existing smaller readers and integrated composite/backup
+formats retain their original bounds; this helper does not make a larger
+candidate inspectable or executable through those paths. No current-source
+quiescence, cross-store or semantic copy closure, later deletion generation,
+live activation, physical erasure or arbitrary concurrent-writer isolation
+is established by this canonical-only qualification.
+
+The streaming inspection helper can return at most 256 records and 8 MiB
+of exact encoded window content per request, starting at an explicit
+sequence. It scans and verifies the entire trusted journal before returning
+that window, so an intact prefix cannot hide a corrupt suffix. Requests
+exceeding the return budget fail rather than truncating a record or
+silently returning an incomplete window. This is a linear-time bounded
+read path for closed candidates, not an indexed search, legacy CLI
+integration or authority to resume a deleted-history session.
