@@ -773,3 +773,14 @@ boundaries, not live activation or execution. This is a bounded cooperating
 closed-snapshot recovery contract, not global backup discovery, deletion
 authorization, physical erasure, arbitrary concurrent-writer isolation,
 or proof of selective-deletion copy closure across the host fleet.
+
+Quarantine now also refuses ordinary mutable-store access when a marker is
+observed on the supplied or resolved ancestor path. A child folder created
+during an interrupted integrated backup restore cannot acquire ordinary
+storage merely because its own marker has not yet been written. This covers
+existing and not-yet-created descendants, direct aliases and inaccessible
+ancestor markers, with the existing sticky per-store refusal. Inheritance is
+only a refusal signal: read-only candidate inspection still requires the
+child's own valid marker and verified content. An ordinary sibling outside
+quarantine remains usable. This is a cooperating path check, not atomic
+filesystem isolation against arbitrary concurrent path changes.

@@ -9,16 +9,35 @@ from swaag.events import DELETION_CANDIDATE_MANIFEST
 
 
 def deletion_candidate_observed(root: Path) -> bool:
-    """Only verified absence of the marker permits ordinary storage access."""
-    marker = Path(root).expanduser() / DELETION_CANDIDATE_MANIFEST
+    """An observed marker on either ancestry is a refusal, not read authority.
+
+    Integrated staging publishes the outer marker before its child roots.
+    An interrupted child without its own marker must not be initialized as
+    ordinary mutable storage. Check both the supplied and resolved ancestry,
+    including existing ancestors of an absent root. This is a cooperating
+    caller check, not an atomic path traversal or external writer fence.
+    """
     try:
-        # lstat also observes a dangling symlink; inaccessible is not absent.
-        marker.lstat()
-    except FileNotFoundError:
-        return False
-    except OSError:
+        supplied = Path(root).expanduser().absolute()
+        resolved = supplied.resolve(strict=False)
+    except (OSError, RuntimeError):
         return True
-    return True
+    checked = set()
+    for path in (supplied, resolved):
+        for directory in (path, *path.parents):
+            if directory in checked:
+                continue
+            checked.add(directory)
+            marker = directory / DELETION_CANDIDATE_MANIFEST
+            try:
+                # A dangling marker or inaccessible location is not absence.
+                marker.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            return True
+    return False
 
 
 class DeletionCandidateGuard:
