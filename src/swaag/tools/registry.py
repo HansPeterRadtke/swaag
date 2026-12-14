@@ -316,6 +316,7 @@ class ToolRegistry:
 
     def execute_prepared(
         self, tool: Tool, context: ToolContext, invocation: ToolInvocation, *,
+        before_dispatch: Callable[[], None] | None = None,
         before_effectful_threaded_submit: Callable[[ToolKind], None] | None = None,
         on_controller_deadline: Callable[[ToolDeadlineExceeded], None] | None = None,
     ) -> ToolExecutionResult:
@@ -329,6 +330,8 @@ class ToolRegistry:
         if timeout is None:
             # Runtime-backed semantic tools own individually bounded model calls and
             # must remain on the runtime thread for cancellation and durable events.
+            if before_dispatch is not None:
+                before_dispatch()
             result = tool.execute(invocation.validated_input, context)
             if not isinstance(result, ToolExecutionResult):
                 raise TypeError(f"Tool {tool.name} returned invalid result type: {type(result).__name__}")
@@ -347,6 +350,8 @@ class ToolRegistry:
         try:
             # The runtime's journal callback must finish before the callable
             # can start. A failed append cannot authorize submission.
+            if before_dispatch is not None:
+                before_dispatch()
             if kind in {"stateful", "side_effect"} and before_effectful_threaded_submit is not None:
                 before_effectful_threaded_submit(kind)
             future = executor.submit(tool.execute, invocation.validated_input, context)

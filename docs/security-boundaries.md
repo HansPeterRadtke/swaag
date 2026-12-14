@@ -843,3 +843,15 @@ no-replay stop and reconciliation requirement. This is a cooperative
 dispatch boundary, not a guarantee of terminating an already-running
 tool, atomic exclusion against a cancellation arriving between check
 and dispatch, or remote provider cancellation.
+
+A selected local or runtime-external tool is rechecked for cancellation at
+its final controller dispatch boundary, after preparation but before an
+inline invocation, threaded submission or external dispatch intent. A
+selected-but-unstarted call receives a durable `ToolDispatchCancelled`
+error with explicit no-dispatch evidence and matching call identity. No
+successful result or effect is claimed. New delegated client requests
+also recheck cancellation before recording new work. Existing dispatched
+or pending effects remain governed by their original receipt and recovery
+rules. These are cooperative pre-dispatch checks, not atomic exclusion
+against a cancellation arriving after the final check, termination of an
+already-running operation, or proof of remote provider quiescence.

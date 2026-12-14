@@ -77,7 +77,7 @@ from swaag.grammar import (
     yes_no_contract,
 )
 from swaag.history import recorded_model_replay_failure
-from swaag.history import HistoryInvariantError, HistoryStore
+from swaag.history import HistoryGuard, HistoryInvariantError, HistoryStore
 from swaag.history_quarantine import DeletionCandidateGuard
 from swaag.structured_output import decode_caller_terminal_json
 from swaag.heartbeat import heartbeat_payload, systemd_notify
@@ -10954,6 +10954,41 @@ class AgentRuntime:
         if self._run_cancellation_requested(state):
             raise RunCancellationRequested("worker run cancellation requested")
 
+    def _require_tool_dispatch_not_cancelled(
+        self, state: SessionState, guard: HistoryGuard, *,
+        call_id: str, tool_name: str, arguments: dict[str, Any],
+        lineage: dict[str, Any] | None = None,
+    ) -> None:
+        """Close a selected call that has not crossed its dispatch boundary."""
+        if not self._run_cancellation_requested(state):
+            return
+        payload = {
+            "call_id": call_id, "tool_name": tool_name, "tool_input": arguments,
+            "error": "Cancellation accepted before tool dispatch",
+            "error_type": "ToolDispatchCancelled",
+            "evidence": {"dispatch_started": False},
+            **(lineage or {}),
+        }
+        event = guard.record("tool_error", payload)
+        guard.require_all("tool_called", "tool_error")
+        guard.ensure_progress()
+        self._record_message(
+            state,
+            Message(
+                role="tool", name=tool_name,
+                content="tool_error: " + stable_json_dumps(payload, indent=2),
+                created_at=utc_now_iso(),
+                metadata={
+                    **payload,
+                    "source_event_sequence": event.sequence,
+                    "source_event_hash": event.hash,
+                    "source_event_type": event.event_type,
+                    "source_event_session_id": event.session_id,
+                },
+            ),
+        )
+        raise RunCancellationRequested("worker run cancellation requested before tool dispatch")
+
     @staticmethod
     def _delegated_catalog_history_payload(
         catalog: DelegatedToolCatalog,
@@ -11105,6 +11140,7 @@ class AgentRuntime:
     ) -> None:
         pending = self.delegated_tools.pending_call(state.session_id)
         if pending is None:
+            self._raise_if_run_cancelled(state)
             call = self.delegated_tools.request_call(
                 state.session_id,
                 catalog_revision=catalog.revision,
@@ -11368,6 +11404,10 @@ class AgentRuntime:
                 },
             },
         )
+        self._require_tool_dispatch_not_cancelled(
+            state, guard, call_id=call_id, tool_name=spec.name, arguments=arguments,
+            lineage={"executor": "external_runtime", "external_provider_id": provider_id},
+        )
         guard.record(
             "tool_dispatch_intent",
             {"call_id": call_id, "tool_name": spec.name, "tool_kind": "external",
@@ -11591,6 +11631,10 @@ class AgentRuntime:
 
             result = self.tools.execute_prepared(
                 tool, context, invocation,
+                before_dispatch=lambda: self._require_tool_dispatch_not_cancelled(
+                    state, guard, call_id=call_id, tool_name=decision.tool_name,
+                    arguments=decision.tool_input,
+                ),
                 before_effectful_threaded_submit=record_dispatch_intent,
                 on_controller_deadline=observe_controller_deadline,
             )
