@@ -821,3 +821,15 @@ exceeding the return budget fail rather than truncating a record or
 silently returning an incomplete window. This is a linear-time bounded
 read path for closed candidates, not an indexed search, legacy CLI
 integration or authority to resume a deleted-history session.
+
+The explicit offline CLI `swaag history-stream verify --candidate ROOT
+--fence FILE` checks the entire streaming artifact. `swaag history-stream
+window --candidate ROOT --fence FILE --start-sequence N --limit N
+--max-bytes N` returns a verified bounded JSON window only after complete
+admission. Both require a separate explicitly supplied direct, private,
+single-link fence file and reject duplicate keys, oversized files and
+candidate-local authority. The operator must independently establish the
+fence's provenance; a separate location alone is not trust. Neither command
+loads agent configuration, initializes ordinary history/runtime/logging,
+sends model requests, changes the candidate, or enables restore execution.
+A refusal emits no journal output. A supplied `--config` is refused.

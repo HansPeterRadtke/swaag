@@ -76,6 +76,41 @@ class StreamingCanonicalDeletionFence:
                    payload["byte_count"], payload["sha256"])
 
 
+def load_external_streaming_deletion_fence(
+    path: Path, *, candidate_root: Path,
+) -> StreamingCanonicalDeletionFence:
+    """Load an operator-supplied fence outside the candidate, without writes.
+
+    A separate location is a mechanical boundary, not proof of provenance.
+    The caller must independently retain and trust the actual fence bytes.
+    """
+    path = Path(path).expanduser().absolute()
+    root = Path(candidate_root).expanduser().absolute()
+    try:
+        if (root.resolve() != root or path.resolve() != path
+                or path.is_relative_to(root)
+                or deletion_candidate_observed(path.parent)):
+            raise DeletionCandidateError("trusted fence must be separate from quarantined storage")
+
+        def unique_object(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("duplicate fence key")
+                obj[key] = value
+            return obj
+
+        with _closed_stream(path, _MAX_MANIFEST_BYTES) as (stream, stamp):
+            raw = stream.read(_MAX_MANIFEST_BYTES + 1)
+            if len(raw) != stamp[4]:
+                raise DeletionCandidateError("trusted fence extent changed")
+            return StreamingCanonicalDeletionFence.from_payload(
+                json.loads(raw, object_pairs_hook=unique_object))
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, RuntimeError) as exc:
+        # Keep the error content-free; malformed private input is not a log.
+        raise DeletionCandidateError("external streaming deletion fence is unverified") from None
+
+
 def _identity(s, maximum):
     if (not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid()
             or s.st_mode & 0o077 or s.st_nlink != 1

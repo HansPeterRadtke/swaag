@@ -67,6 +67,20 @@ def _build_parser() -> argparse.ArgumentParser:
     history_parser.add_argument("--topic", default="", help="Topic hint for detail mode.")
     history_parser.add_argument("--max-results", type=int, default=8, help="Max results in detail mode.")
 
+    stream_parser = subparsers.add_parser(
+        "history-stream", help="Verify or inspect an offline canonical deletion candidate without starting an agent.")
+    stream_sub = stream_parser.add_subparsers(dest="stream_command", required=True)
+    for action in ("verify", "window"):
+        mode = stream_sub.add_parser(action)
+        mode.add_argument("--candidate", required=True, type=Path,
+                          help="Explicit closed, quarantined candidate directory.")
+        mode.add_argument("--fence", required=True, type=Path,
+                          help="Independently retained trusted fence file, outside the candidate.")
+        if action == "window":
+            mode.add_argument("--start-sequence", type=int, default=1)
+            mode.add_argument("--limit", type=int, default=20)
+            mode.add_argument("--max-bytes", type=int, default=8 * 1024 * 1024)
+
     notes_parser = subparsers.add_parser("notes", help="Print notes from reconstructed session state.")
     notes_parser.add_argument("session", nargs="?", help="Session name or id. Defaults to latest.")
 
@@ -546,9 +560,46 @@ def _run_communication(runtime: AgentRuntime, args) -> int:
     raise ValueError(f"Unknown communication command: {args.communication_command}")
 
 
+def _run_stream_history_cli(args) -> int:
+    from swaag.history_deletion_streaming import (
+        load_external_streaming_deletion_fence,
+        read_streaming_canonical_deletion_window,
+        require_streaming_canonical_deletion_candidate,
+    )
+
+    # No ordinary config, environment-selected sessions, logging, runtime,
+    # telemetry, or model initialization belongs to this explicit offline path.
+    if args.config:
+        print("ERROR: history-stream does not use agent configuration", file=sys.stderr)
+        return 1
+    try:
+        candidate = args.candidate.expanduser().absolute()
+        fence = load_external_streaming_deletion_fence(
+            args.fence, candidate_root=candidate)
+        if args.stream_command == "verify":
+            require_streaming_canonical_deletion_candidate(candidate, fence)
+            result = {"verified": True, "scope": "canonical_offline_inspection_only",
+                      "fence": fence.to_payload()}
+        else:
+            events = read_streaming_canonical_deletion_window(
+                candidate, fence, start_sequence=args.start_sequence,
+                limit=args.limit, max_bytes=args.max_bytes)
+            result = {"verified": True, "scope": "canonical_offline_inspection_only",
+                      "fence": fence.to_payload(), "events": [asdict(event) for event in events]}
+        # Serialize only after entire admission succeeds. Never emit a valid
+        # prefix from an unverified journal or a partially assembled window.
+        print(stable_json_dumps(result))
+        return 0
+    except Exception:
+        print("ERROR: offline streaming history inspection refused", file=sys.stderr)
+        return 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    if args.command == "history-stream":
+        return _run_stream_history_cli(args)
     config = load_config(args.config)
     if deletion_candidate_observed(config.sessions.root):
         try:
