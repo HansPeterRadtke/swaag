@@ -10923,8 +10923,9 @@ class AgentRuntime:
                         reason="model_unavailable_retry",
                     )
                     self._raise_if_run_cancelled(state)
-                    self._sleep(
-                        self._model_unavailable_backoff_seconds(transient_attempts - 1)
+                    self._sleep_with_run_cancellation(
+                        self._model_unavailable_backoff_seconds(transient_attempts - 1),
+                        state,
                     )
                     self._raise_if_run_cancelled(state)
                     continue
@@ -12156,11 +12157,25 @@ class AgentRuntime:
                     raise ModelClientError("model_unavailable") from exc
                 if state is not None:
                     self._raise_if_run_cancelled(state)
-                self._sleep(
-                    self._model_unavailable_backoff_seconds(transient_attempts - 1)
+                self._sleep_with_run_cancellation(
+                    self._model_unavailable_backoff_seconds(transient_attempts - 1),
+                    state,
                 )
                 if state is not None:
                     self._raise_if_run_cancelled(state)
+
+    def _sleep_with_run_cancellation(
+        self, seconds: float, state: SessionState | None
+    ) -> None:
+        """Sleep in short bounded slices so cancellation is not delayed by backoff."""
+        deadline = time.monotonic() + max(0.0, float(seconds))
+        while True:
+            if state is not None:
+                self._raise_if_run_cancelled(state)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            self._sleep(min(0.1, remaining))
 
     def _model_unavailable_backoff_seconds(self, attempt: int) -> float:
         return float(min(60, 2 ** min(max(attempt, 0), 6)))

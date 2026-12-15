@@ -6,7 +6,7 @@ import pytest
 from typing import Any, Callable
 
 from swaag.model import CompletionRequestPolicy
-from swaag.runtime import AgentRuntime
+from swaag.runtime import AgentRuntime, RunCancellationRequested
 from swaag.types import Message
 from swaag.utils import stable_json_dumps
 from swaag.grammar import agent_action_contract
@@ -3044,3 +3044,21 @@ def test_runtime_model_admission_has_hard_fail_safe_deadline(make_config):
     finally:
         runtime.inference.acquire = original
     assert seen["timeout_seconds"] == 7.0
+
+
+def test_model_unavailable_backoff_checks_cancellation_in_short_slices(make_config):
+    runtime = AgentRuntime(
+        make_config(model__context_limit=32_000),
+        model_client=FakeModelClient([]),
+    )
+    state = runtime.create_or_load_session()
+    sleeps = []
+    cancelled = {"value": False}
+    runtime._sleep = lambda seconds: (sleeps.append(seconds), cancelled.__setitem__("value", True))
+    def check(_state):
+        if cancelled["value"]:
+            raise RunCancellationRequested("cancelled during retry backoff")
+    runtime._raise_if_run_cancelled = check
+    with pytest.raises(RunCancellationRequested, match="during retry backoff"):
+        runtime._sleep_with_run_cancellation(30, state)
+    assert sleeps == [pytest.approx(0.1)]
