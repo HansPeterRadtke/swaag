@@ -2913,3 +2913,43 @@ def test_combined_agent_mode_can_retry_exact_same_read_after_external_file_appea
     assert len(calls)==2 and all(x.payload['tool_input']==same for x in calls)
     assert len([x for x in events if x.event_type=='tool_error'])==1
     assert len([x for x in events if x.event_type=='tool_result'])==1
+
+
+
+def test_explicit_required_tool_cannot_be_skipped(make_config):
+    config = make_config(model__context_limit=32_000)
+    model = FakeModelClient([
+        _action(message="81"),
+        _action(tool_calls=[("calculator", {"expression": "37 + 44"})], continue_loop=True),
+        _action(message="81"),
+    ])
+    runtime = AgentRuntime(config, model_client=model)
+    result = runtime.run_turn("Use the calculator tool to compute 37 + 44. Reply only with the number.")
+    assert result.assistant_text == "81"
+    events = runtime.history.read_history(result.session_id)
+    gates = [
+        e for e in events
+        if e.event_type == "completion_rejected"
+        and e.payload.get("mechanical_explicit_tool_gate")
+    ]
+    assert len(gates) == 1
+    assert gates[0].payload["required_tool_name"] == "calculator"
+    assert any(
+        e.event_type == "tool_result" and e.payload["tool_name"] == "calculator"
+        for e in events
+    )
+
+
+def test_negated_tool_phrase_is_not_treated_as_explicit_requirement(make_config):
+    runtime = AgentRuntime(
+        make_config(model__context_limit=32_000),
+        model_client=FakeModelClient([_action(message="81")]),
+    )
+    result = runtime.run_turn("Do not use the calculator tool. What is 37 + 44?")
+    assert result.assistant_text == "81"
+    events = runtime.history.read_history(result.session_id)
+    assert not any(
+        e.event_type == "completion_rejected"
+        and e.payload.get("mechanical_explicit_tool_gate")
+        for e in events
+    )

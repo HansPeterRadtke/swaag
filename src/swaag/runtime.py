@@ -1961,6 +1961,36 @@ class AgentRuntime:
                     "question_ids": [question["question_id"] for question in unresolved_blocking],
                 })
                 continue
+            required_tool_match = re.match(
+                r"^\s*(?:please\s+)?(?:must\s+)?use\s+(?:the\s+)?"
+                r"([a-zA-Z][a-zA-Z0-9_.-]*)\s+tool\b",
+                original_request,
+                flags=re.IGNORECASE,
+            )
+            if required_tool_match is not None:
+                required_tool_name = required_tool_match.group(1).lower()
+                observed_tool_names = {
+                    result.tool_name.lower() for result in tool_results if result.completed
+                }
+                if required_tool_name not in observed_tool_names:
+                    recovery_feedback = (
+                        f"The original user request explicitly requires the {required_tool_name} tool, "
+                        "but no successful result from that tool exists in this turn. A correct answer "
+                        "without the requested tool is still incomplete. Load that capability first if "
+                        "its schema is not currently exposed, then execute it and observe the receipt "
+                        "before finishing. Do not substitute mental calculation or another tool."
+                    )
+                    self.history.record_event(state, "completion_rejected", {
+                        "action_index": action_index,
+                        "reason": recovery_feedback,
+                        "remaining_work": [
+                            f"Execute the explicitly required {required_tool_name} tool and observe its result."
+                        ],
+                        "mechanical_explicit_tool_gate": True,
+                        "required_tool_name": required_tool_name,
+                        "observed_tool_names": sorted(observed_tool_names),
+                    })
+                    continue
             if selected_terminal is not None and selected_terminal.output is None:
                 return self._finish_turn(state, selected_action.assistant_message,
                     tool_results, budget_reports, termination_reason="caller_terminal_incomplete")
