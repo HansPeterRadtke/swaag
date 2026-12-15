@@ -72,7 +72,10 @@ def test_same_hard_admission_and_exact_overflow_behavior(make_config,limit,full_
                 text+=p.text
                 if text!=a.prompt_text:prefixes.append(text)
         assert not set(prefixes)&set(new.calls)
-        assert len(set(new.calls))<len(set(old.calls))
+        # The default fitting path now uses the same exact-full-prompt fast
+        # path as diagnostic mode, so neither side should issue prefix counts.
+        assert not set(prefixes)&set(old.calls)
+        assert set(new.calls)==set(old.calls)
     else:
         assert result.component_accounting=="prefix_difference"
         assert result.report==original.report
