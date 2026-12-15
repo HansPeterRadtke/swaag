@@ -345,7 +345,9 @@ def test_a2a_send_blocks_by_default_until_worker_interrupt_or_terminal(
     )
     service.workers.shutdown()
 
-    assert observed["timeout_seconds"] is None
+    assert observed["timeout_seconds"] == float(
+        service.runtime.config.model.fail_safe_timeout_seconds
+    )
     assert response["task"]["status"]["state"] == "TASK_STATE_COMPLETED"
     assert response["task"]["artifacts"][0]["parts"] == [
         {"text": "blocking exact result"}

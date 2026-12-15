@@ -4289,7 +4289,14 @@ class CommunicationService:
                 source=f"a2a:{message.message_id}",
             )
         if wait_for_completion and not message.return_immediately:
-            record = self.workers.wait(worker_id, timeout_seconds=None)
+            # The task is durable and may continue after the request returns,
+            # but a synchronous protocol request must never block forever when
+            # a worker wedges. Use the existing fail-safe wall-clock budget;
+            # clients can inspect/resume the same task after a timeout.
+            record = self.workers.wait(
+                worker_id,
+                timeout_seconds=float(self.runtime.config.model.fail_safe_timeout_seconds),
+            )
         record_protocol_correlation(
             protocol="a2a",
             request_id=message.message_id,
