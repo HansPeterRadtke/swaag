@@ -3014,3 +3014,14 @@ def test_explicit_required_base_tool_skips_redundant_discovery_model_call(make_c
     assert client.requests[0]["contract"] == "agent_tool_call"
     assert "calculator" in str(client.requests[0]["json_schema"])
     assert [r["contract"] for r in client.requests].count("agent_capability_selection") == 1
+
+
+@pytest.mark.parametrize("user_text", ["", " ", "\n\t  "])
+def test_new_turn_rejects_empty_or_whitespace_input_before_model_or_run_state(make_config, user_text):
+    model = FakeModelClient([_action(message="must not run")])
+    runtime = AgentRuntime(make_config(model__context_limit=32_000), model_client=model)
+    state = runtime.create_or_load_session()
+    with pytest.raises(ValueError, match="user_text must not be empty"):
+        runtime.run_turn_in_session(state, user_text)
+    assert model.requests == []
+    assert runtime.history.read_active_run(state.session_id) is None

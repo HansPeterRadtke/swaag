@@ -686,6 +686,10 @@ class AgentRuntime:
         user_control_id: str | None = None,
         caller_terminal_schema: dict[str, Any] | None = None,
     ) -> TurnResult:
+        if not isinstance(user_text, str):
+            raise TypeError("user_text must be a string")
+        if not user_text.strip():
+            raise ValueError("user_text must not be empty")
         # Callers may hold a session object across durable out-of-band writes such
         # as attachment ingestion. Refresh from append-only history before opening
         # a new run so stale in-memory sequence counters cannot reject the next
