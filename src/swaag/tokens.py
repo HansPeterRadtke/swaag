@@ -163,7 +163,11 @@ def build_fitting_budget_from_exact_prompt(
             tokens = next(allocated)
             exact = len(context_parts) == 1
         else:
-            measured = counter.count_text(part.text)
+            # Constraint schemas are transmitted out-of-band and never consume
+            # model context. Their token count is telemetry only. Avoid a
+            # provider tokenizer round trip on the fitting fast path; disclose
+            # the diagnostic estimate rather than pretending it is exact.
+            measured = ConservativeEstimator().count_text(part.text)
             tokens, exact = measured.tokens, measured.exact
             non_context_tokens += tokens
         breakdown.append(BudgetComponentReport(
