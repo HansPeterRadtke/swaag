@@ -2994,3 +2994,23 @@ def test_negated_required_tool_phrase_anywhere_is_not_gated(make_config, user_te
         and e.payload.get("mechanical_explicit_tool_gate")
         for e in events
     )
+
+
+def test_explicit_required_base_tool_skips_redundant_discovery_model_call(make_config):
+    config = make_config(
+        model__max_semantic_responsibilities_per_call=1,
+        tools__staged_discovery=True,
+        model__context_limit=32_000,
+    )
+    client = FakeModelClient([
+        json.dumps({"tool_calls": [{"tool_name": "calculator", "arguments": {"expression": "63 + 28"}}]}),
+        json.dumps({"tool_calls": []}),
+        json.dumps({"capability": "none"}),
+        json.dumps({"assistant_message": "91", "silent_completion": False}),
+    ])
+    runtime = AgentRuntime(config, model_client=client)
+    result = runtime.run_turn("Calculate 63 + 28. You must use the calculator tool. Reply only with the number.")
+    assert result.assistant_text == "91"
+    assert client.requests[0]["contract"] == "agent_tool_call"
+    assert "calculator" in str(client.requests[0]["json_schema"])
+    assert [r["contract"] for r in client.requests].count("agent_capability_selection") == 1

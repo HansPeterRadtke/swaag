@@ -1068,6 +1068,15 @@ class AgentRuntime:
             if self.config.tools.staged_discovery
             else set(base_capability_names)
         )
+        explicit_required_tool_name = self._explicit_required_tool_name(original_request)
+        if (
+            self.config.tools.staged_discovery
+            and explicit_required_tool_name in base_capability_names
+        ):
+            # The user has already selected this capability by name. Loading its
+            # schema is read-only discovery, not execution or added authority, so
+            # do not spend a model call rediscovering the same explicit choice.
+            loaded_tool_names.add(explicit_required_tool_name)
         if (
             self.config.tools.staged_discovery
             and "orchestration" in runtime_capabilities
@@ -1961,20 +1970,8 @@ class AgentRuntime:
                     "question_ids": [question["question_id"] for question in unresolved_blocking],
                 })
                 continue
-            required_tool_match = None
-            for candidate in re.finditer(
-                r"\b(?:please\s+)?(?:must\s+)?use\s+(?:the\s+)?"
-                r"([a-zA-Z][a-zA-Z0-9_.-]*)\s+tool\b",
-                original_request,
-                flags=re.IGNORECASE,
-            ):
-                prefix = original_request[max(0, candidate.start() - 24):candidate.start()].lower()
-                if re.search(r"(?:\bnot|\bnever|\bdon't|\bdo\s+not)\s*$", prefix):
-                    continue
-                required_tool_match = candidate
-                break
-            if required_tool_match is not None:
-                required_tool_name = required_tool_match.group(1).lower()
+            required_tool_name = self._explicit_required_tool_name(original_request)
+            if required_tool_name is not None:
                 observed_tool_names = {
                     result.tool_name.lower() for result in tool_results if result.completed
                 }
@@ -2337,6 +2334,20 @@ class AgentRuntime:
                 },
             )
             self.history.mark_control_message_processed(state.session_id, control_id)
+
+    @staticmethod
+    def _explicit_required_tool_name(original_request: str) -> str | None:
+        for candidate in re.finditer(
+            r"\b(?:please\s+)?(?:must\s+)?use\s+(?:the\s+)?"
+            r"([a-zA-Z][a-zA-Z0-9_.-]*)\s+tool\b",
+            original_request,
+            flags=re.IGNORECASE,
+        ):
+            prefix = original_request[max(0, candidate.start() - 24):candidate.start()].lower()
+            if re.search(r"(?:\bnot|\bnever|\bdon't|\bdo\s+not)\s*$", prefix):
+                continue
+            return candidate.group(1).lower()
+        return None
 
     def _single_responsibility_mode(self) -> bool:
         return int(self.config.model.max_semantic_responsibilities_per_call) <= 1
