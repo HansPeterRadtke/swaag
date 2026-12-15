@@ -399,3 +399,73 @@ def test_compiler_exact_remote_input_total_has_honest_nonnegative_component_esti
     assert compilation.report.safety_margin_tokens == 64
     assert sum(x.tokens for x in rows) == 920
     assert all(x.tokens >= 0 and not x.exact for x in rows)
+
+def test_exact_full_prompt_fast_path_avoids_prefix_tokenizer_calls(make_config):
+    from swaag.types import ContractSpec, PromptAssembly, PromptComponent
+    from swaag.tokens import CountResult
+
+    class FullOnlyCounter:
+        def __init__(self, full):
+            self.full = full
+            self.calls = []
+        def count_text(self, text):
+            self.calls.append(text)
+            if text == self.full:
+                return CountResult(12, True, "provider_full_prompt")
+            if text == "{}":
+                return CountResult(1, True, "provider_scalar")
+            raise AssertionError(f"unexpected prefix tokenization: {text!r}")
+
+    config = make_config(model__context_limit=4096)
+    compiler = ContextCompiler(config)
+    components = [
+        PromptComponent(name="system", category="system_prompt", text="system "),
+        PromptComponent(name="user", category="current_user", text="request"),
+    ]
+    full = "".join(x.text for x in components)
+    counter = FullOnlyCounter(full)
+    compilation = compiler.compile(
+        PromptAssembly(kind="action", prompt_text=full, components=components, prompt_mode="standard"),
+        ContractSpec(name="test", mode="json_schema", json_schema={}),
+        counter,
+        minimum_output_tokens=64,
+        desired_output_tokens=128,
+        context_limit=4096,
+    )
+    assert compilation.report.input_tokens == 12
+    assert compilation.report.exact is True
+    assert compilation.component_accounting == "proportional_fitting_diagnostic"
+    assert counter.calls.count(full) == 2
+    assert all(call in {full, "{}"} for call in counter.calls)
+
+
+def test_exact_full_prompt_overflow_retains_detailed_prefix_path(make_config):
+    from swaag.types import ContractSpec, PromptAssembly, PromptComponent
+    from swaag.tokens import CountResult
+
+    class CountingCounter:
+        def __init__(self):
+            self.calls = []
+        def count_text(self, text):
+            self.calls.append(text)
+            return CountResult(len(text), True, "exact")
+
+    config = make_config(model__context_limit=32)
+    compiler = ContextCompiler(config)
+    components = [
+        PromptComponent(name="a", category="history", text="a" * 20),
+        PromptComponent(name="b", category="current_user", text="b" * 20),
+    ]
+    full = "".join(x.text for x in components)
+    counter = CountingCounter()
+    compilation = compiler.compile(
+        PromptAssembly(kind="action", prompt_text=full, components=components, prompt_mode="standard"),
+        ContractSpec(name="test", mode="json_schema", json_schema={}),
+        counter,
+        minimum_output_tokens=1,
+        desired_output_tokens=1,
+        context_limit=32,
+    )
+    assert compilation.report.fits is False
+    assert "a" * 20 in counter.calls
+    assert full in counter.calls

@@ -135,13 +135,38 @@ class ContextCompiler:
 
         report = None
         component_accounting = "prefix_difference"
-        if diagnostic_fitting_breakdown:
+        # OpenAI-style chat providers can expose an exact count only for the
+        # complete serialized prompt while scalar fragments remain estimates.
+        # When that exact complete count is already cached by the renderer and
+        # the richest prompt safely fits, use it for admission and apportion
+        # component rows diagnostically. This avoids one remote tokenizer call
+        # for every growing prefix without weakening overflow handling: if the
+        # exact full prompt does not fit, fall through to the existing detailed
+        # prefix path used for semantic reduction.
+        full = counter.count_text(assembly.prompt_text)
+        if full.exact is True:
+            exact_input = validated_token_count(
+                full.tokens, has_content=bool(assembly.prompt_text.strip())
+            )
+            fixed_margin = int(self.config.context.safety_margin_tokens)
+            if exact_input + minimum_required_output + fixed_margin <= effective_context_limit:
+                available_output = effective_context_limit - exact_input - fixed_margin
+                reserved = min(desired_output, available_output)
+                report = build_fitting_budget_from_exact_prompt(
+                    counter,
+                    components,
+                    effective_context_limit,
+                    prompt_count=full,
+                    reserved_response_tokens=reserved,
+                    safety_margin_tokens=fixed_margin,
+                )
+                component_accounting = "proportional_fitting_diagnostic"
+        if diagnostic_fitting_breakdown and report is None:
             # The booked native renderer already measured this full prompt.
             # Only the complete count, output floor and fixed margin decide
             # admission. For a fitting candidate no semantic reduction uses
             # the individual component costs. Do not fetch every growing
             # prefix merely for diagnostics; label the allocation honestly.
-            full = counter.count_text(assembly.prompt_text)
             if full.exact is True:
                 input_tokens = validated_token_count(
                     full.tokens, has_content=bool(assembly.prompt_text.strip()))
