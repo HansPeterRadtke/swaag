@@ -10471,6 +10471,11 @@ class AgentRuntime:
                         )
                         is not None
                     ),
+                    # Queue admission is part of the same model operation and
+                    # must not wait forever if capacity accounting or an
+                    # admission guard wedges. The provider generation has its
+                    # own stricter deadlines after dispatch.
+                    timeout_seconds=float(self.config.model.fail_safe_timeout_seconds),
                 )
             except ModelCallPreempted:
                 telemetry_operation.record_preemption()

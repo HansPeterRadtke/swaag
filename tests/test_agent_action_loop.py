@@ -3025,3 +3025,22 @@ def test_new_turn_rejects_empty_or_whitespace_input_before_model_or_run_state(ma
         runtime.run_turn_in_session(state, user_text)
     assert model.requests == []
     assert runtime.history.read_active_run(state.session_id) is None
+
+
+def test_runtime_model_admission_has_hard_fail_safe_deadline(make_config):
+    runtime = AgentRuntime(
+        make_config(model__fail_safe_timeout_seconds=7, model__context_limit=32_000),
+        model_client=FakeModelClient([]),
+    )
+    seen = {}
+    original = runtime.inference.acquire
+    def capture(request_id, **kwargs):
+        seen["timeout_seconds"] = kwargs.get("timeout_seconds")
+        raise TimeoutError("synthetic queue timeout")
+    runtime.inference.acquire = capture
+    try:
+        with pytest.raises(TimeoutError, match="synthetic queue timeout"):
+            runtime.run_turn("hello")
+    finally:
+        runtime.inference.acquire = original
+    assert seen["timeout_seconds"] == 7.0
