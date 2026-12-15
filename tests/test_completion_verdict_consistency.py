@@ -135,7 +135,9 @@ def test_current_completion_prompt_explicitly_rejects_status_text_as_remaining_w
         status_json='{"importance":"normal"}',
     )
     text=assembly.prompt_text
-    assert 'remaining_work' in text and '["No remaining work"]' in text
+    assert 'remaining_work' in text and 'JSON empty array [] exactly' in text
+    assert '"No remaining work"' in text
+    assert 'completed-work descriptions' in text
     assert "correct arithmetic result from wrong inputs" in text
     assert "Verify claimed numeric counts" in text
     assert "Count actual declarations and add them." in text
