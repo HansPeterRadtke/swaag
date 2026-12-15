@@ -19,8 +19,10 @@ def fixture(tmp_path,monkeypatch):
     agent=root/'agent_data';agent.mkdir()
     config=root/'noaction-config.toml'
     config.write_text('''[model]
-base_url="http://10.8.0.7:14835"
-profile_name="qwen38-27b-q8-full-262k"
+base_url="http://10.8.0.7:14829/v1"
+profile_name="qwen38-q4-default"
+model_identity="qwen38-q4-default"
+core_q4_required=true
 cache_enabled=false
 max_retries=0
 chat_template_kwargs={enable_thinking=false}
@@ -97,7 +99,7 @@ def test_wrong_model_or_tool_policy_refused(tmp_path,monkeypatch,section,bad_val
     original=config.read_text()
     expression={'enabled':'[]','staged_discovery':'false','allow_stateful_tools':'false',
                 'allow_side_effect_tools':'false','fast_initial_reply':'true',
-                'cache_enabled':'false','max_retries':'0','base_url':'"http://10.8.0.7:14835"'}[key]
+                'cache_enabled':'false','max_retries':'0','base_url':'"http://10.8.0.7:14829/v1"'}[key]
     old=key+'='+expression
     assert old in original
     config.write_text(original.replace(old,key+'='+bad_value,1))
@@ -233,3 +235,26 @@ def test_direct_fast_only_runner_uses_same_supervisor_cleanup_as_production():
     assert 'service.supervisor.finish_session(state.session_id)' in source
     assert "report['supervisor_observer_released']" in source
     assert source.index('service.supervisor.finish_session(state.session_id)') < source.index('service.close()',source.index('service.supervisor.finish_session(state.session_id)'))
+
+
+def test_q4_identity_or_broker_requirement_mismatch_is_refused(tmp_path,monkeypatch):
+    source,config,_,sessions=fixture(tmp_path,monkeypatch)
+    for old,new in (('model_identity="qwen38-q4-default"','model_identity="wrong"'),
+                    ('core_q4_required=true','core_q4_required=false')):
+        original=config.read_text(); assert old in original
+        config.write_text(original.replace(old,new,1))
+        sha=hashlib.sha256(config.read_bytes()).hexdigest()
+        claim=json.loads((sessions/M.CLAIM_NAME).read_text()); claim['configuration_sha256']=sha
+        (sessions/M.CLAIM_NAME).write_text(json.dumps(claim))
+        with pytest.raises(ValueError,match='Unapproved'):
+            M.check_admitted_source(config,sha,'f'*40,source)
+        config.write_text(original)
+
+
+def test_fast_runner_enters_q4_transport_for_model_lifetime():
+    text=(HERE/'run_fast_noaction_voice_once.py').read_text()
+    assert "with redirect_stdout(model_console), CoreQ4Transport(" in text
+    assert "cfg.model.core_q4_required is not True" in text
+    assert "cfg.model.profile_name!=Q4_ALIAS" in text
+    assert "cfg.model.model_identity!=Q4_ALIAS" in text
+    assert "'broker_q4_required':True" in text

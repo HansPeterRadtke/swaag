@@ -17,12 +17,14 @@ import hashlib
 import io
 import json
 import os
+import secrets
 from pathlib import Path
 import subprocess
 import sys
 import time
 
 from swaag.config import load_config
+from swaag.core_q4 import ALIAS as Q4_ALIAS, BASE as Q4_BASE, CoreQ4Transport
 from swaag.runtime import AgentRuntime
 from swaag.communication import CommunicationService
 from verify_real_voice_phonon_reconnect import (
@@ -47,8 +49,9 @@ def check_admitted_source(config_path: Path, expected_config_sha256: str,
     if (cfg.tools.enabled != [] or cfg.tools.staged_discovery
         or cfg.tools.allow_stateful_tools or cfg.tools.allow_side_effect_tools
         or not cfg.communication.fast_initial_reply
-        or cfg.model.base_url!='http://10.8.0.7:14835'
-        or cfg.model.profile_name!='qwen38-27b-q8-full-262k'
+        or cfg.model.base_url.rstrip('/')!=Q4_BASE+'/v1'
+        or cfg.model.profile_name!=Q4_ALIAS or cfg.model.model_identity!=Q4_ALIAS
+        or cfg.model.core_q4_required is not True
         or cfg.model.cache_enabled or cfg.model.max_retries!=0
         or cfg.model.chat_template_kwargs.get('enable_thinking') is not False):
         raise ValueError('Unapproved model, action scope or fast-stage configuration')
@@ -113,11 +116,12 @@ def main(argv=None) -> int:
     model_console=io.StringIO()
     report={'status':'failed_or_incomplete','source_revision':args.source_revision,
             'source_transcript_sha256':args.transcript_sha256,
-            'model':'qwen38-27b-q8-full-262k','strict_zero_tools':True,
+            'model':Q4_ALIAS,'strict_zero_tools':True,'broker_q4_required':True,
             'claim_marker_sha256':hashlib.sha256(marker.read_bytes()).hexdigest(),
             'model_generation_not_replayed':True}
     try:
-        with redirect_stdout(model_console):
+        with redirect_stdout(model_console), CoreQ4Transport(
+                request_key='voice-fast-noaction-'+secrets.token_hex(12)):
             runtime=AgentRuntime(cfg)
             service=CommunicationService(runtime,orchestrator_runtime=runtime)
             state=None
