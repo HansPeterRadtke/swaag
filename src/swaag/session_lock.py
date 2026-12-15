@@ -182,6 +182,15 @@ def exclusive_control_mutation(method):
 def exclusive_session_turn(method):
     @wraps(method)
     def wrapped(self, state, *args, **kwargs):
-        with session_execution_lock(self.history, state.session_id):
+        # A concurrent direct request must never wait forever behind an active
+        # turn. Worker reservations remain reentrant in their adopted thread;
+        # unrelated callers fail immediately and can retry or enqueue explicitly.
+        with session_execution_lock(
+            self.history, state.session_id, blocking=False
+        ) as acquired:
+            if not acquired:
+                raise RuntimeError(
+                    "Session already has an active turn; concurrent direct request refused"
+                )
             return method(self, state, *args, **kwargs)
     return wrapped

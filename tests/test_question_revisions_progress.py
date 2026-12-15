@@ -193,3 +193,26 @@ def test_supervision_transport_bypasses_occupied_semantic_request_slots(make_con
         asyncio.run(verify())
     finally:
         service.close()
+
+
+
+def test_direct_turn_fails_fast_when_same_session_execution_is_owned(make_config):
+    runtime = AgentRuntime(make_config(), model_client=object())
+    state = runtime.create_or_load_session()
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        with session_execution_lock(runtime.history, state.session_id):
+            entered.set()
+            assert release.wait(5)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert entered.wait(2)
+        with pytest.raises(RuntimeError, match="active turn.*concurrent direct request refused"):
+            runtime.run_turn_in_session(state, "second request")
+        assert runtime.history.read_active_run(state.session_id) is None
+    finally:
+        release.set()
+        thread.join(5)
