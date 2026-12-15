@@ -233,7 +233,7 @@ def test_direct_answer_is_one_constrained_model_call_with_all_tools(make_config)
         [_action(message="I am the configured SWAAG model.")],
     )
 
-    result = runtime.run_turn(request)
+    result = runtime.run_turn(user_text)
 
     assert result.assistant_text == "I am the configured SWAAG model."
     assert [item["contract"] for item in client.requests] == ["agent_action"]
@@ -2946,6 +2946,47 @@ def test_negated_tool_phrase_is_not_treated_as_explicit_requirement(make_config)
         model_client=FakeModelClient([_action(message="81")]),
     )
     result = runtime.run_turn("Do not use the calculator tool. What is 37 + 44?")
+    assert result.assistant_text == "81"
+    events = runtime.history.read_history(result.session_id)
+    assert not any(
+        e.event_type == "completion_rejected"
+        and e.payload.get("mechanical_explicit_tool_gate")
+        for e in events
+    )
+
+@pytest.mark.parametrize("user_text", [
+    "Calculate 37 + 44. You must use the calculator tool. Reply only with the number.",
+    "For this task, please use the calculator tool to compute 37 + 44.",
+    "I need the result. Use the calculator tool to compute 37 + 44.",
+])
+def test_explicit_required_tool_gate_applies_beyond_sentence_start(make_config, user_text):
+    model = FakeModelClient([
+        _action(message="81"),
+        _action(tool_calls=[("calculator", {"expression": "37 + 44"})], continue_loop=True),
+        _action(message="81"),
+    ])
+    runtime = AgentRuntime(make_config(model__context_limit=32_000), model_client=model)
+    result = runtime.run_turn(user_text)
+    assert result.assistant_text == "81"
+    events = runtime.history.read_history(result.session_id)
+    assert any(
+        e.event_type == "completion_rejected"
+        and e.payload.get("mechanical_explicit_tool_gate")
+        for e in events
+    )
+
+
+@pytest.mark.parametrize("user_text", [
+    "Please do not use the calculator tool. What is 37 + 44?",
+    "Never use the calculator tool; answer 37 + 44 yourself.",
+    "You should not use the calculator tool for 37 + 44.",
+])
+def test_negated_required_tool_phrase_anywhere_is_not_gated(make_config, user_text):
+    runtime = AgentRuntime(
+        make_config(model__context_limit=32_000),
+        model_client=FakeModelClient([_action(message="81")]),
+    )
+    result = runtime.run_turn(user_text)
     assert result.assistant_text == "81"
     events = runtime.history.read_history(result.session_id)
     assert not any(

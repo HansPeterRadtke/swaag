@@ -1961,12 +1961,18 @@ class AgentRuntime:
                     "question_ids": [question["question_id"] for question in unresolved_blocking],
                 })
                 continue
-            required_tool_match = re.match(
-                r"^\s*(?:please\s+)?(?:must\s+)?use\s+(?:the\s+)?"
+            required_tool_match = None
+            for candidate in re.finditer(
+                r"\b(?:please\s+)?(?:must\s+)?use\s+(?:the\s+)?"
                 r"([a-zA-Z][a-zA-Z0-9_.-]*)\s+tool\b",
                 original_request,
                 flags=re.IGNORECASE,
-            )
+            ):
+                prefix = original_request[max(0, candidate.start() - 24):candidate.start()].lower()
+                if re.search(r"(?:\bnot|\bnever|\bdon't|\bdo\s+not)\s*$", prefix):
+                    continue
+                required_tool_match = candidate
+                break
             if required_tool_match is not None:
                 required_tool_name = required_tool_match.group(1).lower()
                 observed_tool_names = {
