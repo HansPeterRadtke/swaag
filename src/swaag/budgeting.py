@@ -13,7 +13,7 @@ from typing import Any
 from typing import Literal
 
 from swaag.config import AgentConfig
-from swaag.tokens import TokenCounter
+from swaag.tokens import ConservativeEstimator, TokenCounter
 from swaag.types import ContractSpec
 from swaag.utils import stable_json_dumps
 
@@ -127,7 +127,14 @@ def structured_output_token_floor(
 ) -> int:
     if contract.json_schema:
         sample_instance = _schema_minimum_instance(contract.json_schema)
-        instance_tokens = max(counter.count_text(stable_json_dumps(sample_instance)).tokens, 1)
+        # This is a conservative output reservation, not input-context
+        # admission. Avoid a provider tokenizer round trip for a synthetic
+        # minimum JSON instance; local estimation is deterministic and safely
+        # conservative for the configured multiplication/floor policy.
+        instance_tokens = max(
+            ConservativeEstimator().count_text(stable_json_dumps(sample_instance)).tokens,
+            1,
+        )
         factor = config.budget_policy.structured_output_json_factor_by_contract.get(
             contract.name,
             config.budget_policy.structured_output_json_factor_by_contract.get(

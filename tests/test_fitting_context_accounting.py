@@ -154,9 +154,10 @@ def test_actual_booked_compiler_keeps_fresh_accounting_and_avoids_prefix_request
         assert result.component_accounting=="proportional_fitting_diagnostic"
         assert result.report.exact and result.report.input_tokens==3 and result.report.fits
         scalar=sum(x==("POST","/tokenize") for x in t.booking.calls)
-        # One native full render and one minimum JSON sample. The out-of-band
-        # grammar is diagnostic-only on a fitting prompt and is estimated locally.
-        assert scalar==2,t.booking.calls
+        # Only the native full render needs provider tokenization. Both the
+        # synthetic output-floor sample and out-of-band grammar are conservative
+        # local diagnostics/reservations.
+        assert scalar==1,t.booking.calls
         assert all(not x.exact for x in result.report.breakdown if x.include_in_context)
         assert not any(path=="/v1/chat/completions" for _,path in t.booking.calls)
         t.booking.count=5
