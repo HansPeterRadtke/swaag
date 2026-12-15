@@ -655,7 +655,7 @@ class CoreQ4Transport:
         if self.booking is None:
             raise RuntimeError("Core Q4 booking not initialized")
         row = self.booking.row
-        return {"project": PROJECT, "resource": RESOURCE, "booking_id": self.booking.id,
+        return {"project": self.project, "resource": RESOURCE, "booking_id": self.booking.id,
                 "generation": row.get("generation"), "state": row.get("state"),
                 "release_state": self._release_state, **self._lifecycle_evidence()}
 
@@ -671,11 +671,11 @@ class CoreQ4Transport:
         bound = (
             isinstance(row, dict) and isinstance(ident, str)
             and re.fullmatch(r"bk_[a-f0-9]{32}", ident) is not None
-            and getattr(booking, "project", None) == PROJECT
+            and getattr(booking, "project", None) == self.project
             and getattr(booking, "resource", None) == RESOURCE
             and getattr(booking, "key", None) == self.request_key
             and self.request_key is not None
-            and row.get("id") == ident and row.get("project") == PROJECT
+            and row.get("id") == ident and row.get("project") == self.project
             and row.get("request_key") == self.request_key
             and row.get("claims") in ({}, self._expected_claims())
             and (self.managed_bundle is None
@@ -694,7 +694,7 @@ class CoreQ4Transport:
         terminal = bool(bound and state in _TERMINAL_BOOKING_STATES
                         and release == state)
         return {
-            "project": PROJECT, "resource": RESOURCE,
+            "project": self.project, "resource": RESOURCE,
             "request_key": self.request_key,
             "booking_id": ident if bound else None,
             "generation": generation, "state": state,
