@@ -107,6 +107,57 @@ def test_cli_tools_command(capsys) -> None:
 
 
 
+def test_cli_doctor_without_session_uses_isolated_diagnostic_session(monkeypatch, capsys, make_config) -> None:
+    config = make_config()
+    calls = []
+
+    class FakeRuntime:
+        def __init__(self, config):
+            self.config = config
+
+        def doctor(self, *, session_id=None):
+            calls.append(session_id)
+            return {
+                "session_id": "diagnostic-session",
+                "health": {"status": "ok"},
+                "tokenize_probe_tokens": 2,
+                "json_probe": "yes",
+                "schema_probe": {"answer": "yes"},
+            }
+
+    monkeypatch.setattr("swaag.cli.load_config", lambda _: config)
+    monkeypatch.setattr("swaag.cli.AgentRuntime", FakeRuntime)
+    assert main(["doctor", "--json"]) == 0
+    assert calls == [None]
+    assert '"session_id": "diagnostic-session"' in capsys.readouterr().out
+
+
+def test_cli_doctor_explicit_session_preserves_requested_target(monkeypatch, make_config) -> None:
+    config = make_config()
+    calls = []
+
+    class FakeRuntime:
+        def __init__(self, config):
+            self.config = config
+        def resolve_session_ref(self, ref, latest_if_none=False):
+            return "resolved-session"
+
+        def doctor(self, *, session_id=None):
+            calls.append(session_id)
+            return {
+                "session_id": session_id,
+                "health": {"status": "ok"},
+                "tokenize_probe_tokens": 2,
+                "json_probe": "yes",
+                "schema_probe": {"answer": "yes"},
+            }
+
+    monkeypatch.setattr("swaag.cli.load_config", lambda _: config)
+    monkeypatch.setattr("swaag.cli.AgentRuntime", FakeRuntime)
+    assert main(["doctor", "--session", "named-session", "--json"]) == 0
+    assert calls == ["resolved-session"]
+
+
 def test_cli_budget_demo(capsys, monkeypatch, make_config) -> None:
     # The CLI rendering check must not read or fill the host replay cache.
     config = make_config()

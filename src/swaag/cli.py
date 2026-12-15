@@ -273,7 +273,17 @@ def _run_chat(runtime: AgentRuntime, session_ref: str | None) -> int:
 
 
 def _run_doctor(runtime: AgentRuntime, emit_json: bool, session_ref: str | None) -> int:
-    session_id = _resolve_session_id(runtime, session_ref, latest_if_none=True)
+    # Diagnostics must not append provider requests to the latest user session.
+    # An interrupted doctor probe has an intentionally uncertain provider
+    # effect; isolating the default probe prevents that diagnostic evidence
+    # from making ordinary foreground work unrecoverable. An explicitly named
+    # session remains an explicit request to diagnose that session.
+    if session_ref is None:
+        session_id = None
+    else:
+        session_id = _resolve_session_id(runtime, session_ref, latest_if_none=False)
+        if session_id is None:
+            raise FileNotFoundError(f"Session not found: {session_ref!r}")
     report = runtime.doctor(session_id=session_id)
     if emit_json:
         print(stable_json_dumps(report, indent=2))
