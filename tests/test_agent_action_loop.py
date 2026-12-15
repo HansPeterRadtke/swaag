@@ -233,7 +233,7 @@ def test_direct_answer_is_one_constrained_model_call_with_all_tools(make_config)
         [_action(message="I am the configured SWAAG model.")],
     )
 
-    result = runtime.run_turn(user_text)
+    result = runtime.run_turn(request)
 
     assert result.assistant_text == "I am the configured SWAAG model."
     assert [item["contract"] for item in client.requests] == ["agent_action"]
