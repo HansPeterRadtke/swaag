@@ -555,13 +555,16 @@ class _MetadataTimingScope:
 
 class CoreQ4Transport:
     def __init__(self, *, factory=None, request_key=None, duration_seconds=1800,
-                 managed_bundle: ManagedBundleBinding | None = None):
+                 managed_bundle: ManagedBundleBinding | None = None, project=PROJECT):
         if managed_bundle is not None:
             if type(managed_bundle) is not ManagedBundleBinding:
                 raise ValueError("Invalid managed bundle binding")
             if request_key is not None and request_key != managed_bundle.request_key:
                 raise ValueError("Managed bundle request identity differs")
             request_key = managed_bundle.request_key
+        if not isinstance(project, str) or not project.startswith("owner-"):
+            raise ValueError("Invalid broker project identity")
+        self.project = project
         self.factory = factory
         self.managed_bundle = managed_bundle
         self.request_key = request_key
@@ -595,7 +598,7 @@ class CoreQ4Transport:
             factory = self.factory or _installed_factory()
             if self.managed_bundle is not None:
                 factory = _managed_bundle_factory(factory, self.managed_bundle)
-            self.booking = factory(PROJECT, "q4", request_key=self.request_key,
+            self.booking = factory(self.project, "q4", request_key=self.request_key,
                                    duration_seconds=self.duration_seconds,
                                    connection_factory=self._connection)
             try:
@@ -607,7 +610,7 @@ class CoreQ4Transport:
                 raise
             try:
                 row = self.booking.row
-                if (self.booking.resource != RESOURCE or self.booking.project != PROJECT
+                if (self.booking.resource != RESOURCE or self.booking.project != self.project
                         or row.get("state") != "active"
                         or row.get("claims") != self._expected_claims()):
                     raise RuntimeError("Core Q4 active booking identity unverified")

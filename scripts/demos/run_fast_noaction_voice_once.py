@@ -121,7 +121,8 @@ def main(argv=None) -> int:
             'model_generation_not_replayed':True}
     try:
         with redirect_stdout(model_console), CoreQ4Transport(
-                request_key='voice-fast-noaction-'+secrets.token_hex(12)):
+                request_key='voice-fast-noaction-'+secrets.token_hex(12),
+                project='owner-20261103-swaag-voice-agent-newchat'):
             runtime=AgentRuntime(cfg)
             service=CommunicationService(runtime,orchestrator_runtime=runtime)
             state=None

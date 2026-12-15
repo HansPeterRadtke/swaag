@@ -1223,3 +1223,19 @@ def test_core_q4_explicit_shorter_policy_remains_effective(tmp_path):
             assert transport.stream(cfg,BASE+"/v1/chat/completions",
                 {"model":ALIAS},timeout=expected).timeout==expected
         assert transport.booking.calls==[]
+
+
+def test_transport_can_bind_authorized_consumer_project():
+    seen={}
+    class Booking(FakeBooking):
+        def __init__(self, project, name, **kwargs):
+            seen['project']=project
+            super().__init__(PROJECT,name,**kwargs)
+            self.project=project
+    with CoreQ4Transport(factory=Booking, project='owner-20261103-swaag-voice-agent-newchat') as t:
+        assert t.booking.project == 'owner-20261103-swaag-voice-agent-newchat'
+    assert seen['project'] == 'owner-20261103-swaag-voice-agent-newchat'
+
+def test_transport_rejects_invalid_consumer_project():
+    with pytest.raises(ValueError, match='project identity'):
+        CoreQ4Transport(project='not-owner-project')
