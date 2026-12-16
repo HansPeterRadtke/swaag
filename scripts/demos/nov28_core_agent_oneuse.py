@@ -218,18 +218,33 @@ def check_preflight(repo: Path, folder: Path) -> dict:
 
 
 def broker_admitted(lease_id: str) -> dict:
-    if not isinstance(lease_id, str) or not lease_id.startswith("rb_"):
-        raise ValueError("A verified live broker reservation id is mandatory")
-    # Cross-host Raspi control-plane readbacks sometimes exceed nine seconds
-    # under concurrent workloads; this is a read-only verification deadline,
-    # NOT permission to reuse stale data or skip the live lease/expiry checks.
-    # If the thirty-second read still fails, no one-use marker/model send occurs.
-    # The broker control plane is authoritative only on Raspi. On a host
-    # without the installed local read wrapper, the operator must select the
-    # ALREADY AUTHORIZED Raspi SSH read explicitly, BEFORE the one-use run.
-    # Never fall back after an error, denial or timeout from the selected
-    # source: in every case the model request must remain unsent.
+    if not isinstance(lease_id, str) or not (lease_id.startswith("rb_") or lease_id.startswith("bk_")):
+        raise ValueError("A verified live broker reservation or booking id is mandatory")
     source = os.environ.get("SWAAG_CORE_BROKER_STATUS_SOURCE", "local")
+    if lease_id.startswith("bk_"):
+        # Current production booking identity. Query the project-scoped API;
+        # never infer authority from a global status dump.
+        if source != "raspi-project-api":
+            raise ValueError("Current booking ids require the Raspi project broker API")
+        packet=json.dumps({"op":"get","args":{"booking_id":lease_id}})
+        command=["ssh","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes",
+                 "-o","ConnectTimeout=6","raspi",
+                 "/bin/sh","-c",
+                 "printf '%s\n' "+subprocess.list2cmdline([packet])+
+                 " | python3 -B /data/infra/libexec/resource_broker_project_client.py --project "+BROKER_OWNER]
+        data=subprocess.check_output(command,timeout=30,text=True)
+        response=json.loads(data)
+        item=response.get("result") if response.get("ok") is True else None
+        if not isinstance(item,dict) or item.get("id")!=lease_id or item.get("project")!=BROKER_OWNER or item.get("state")!="active":
+            raise ValueError("Broker booking belongs to a different owner or is not active")
+        expires=item.get("end_at")
+        if type(expires) not in (int,float) or expires < time.time()+60:
+            raise ValueError("Broker booking has expired or lacks safe launch headroom")
+        if item.get("claims",{}).get("thor/resident-qwen-coder")!="shared":
+            raise ValueError("Broker booking does not authorize the required model")
+        return {"lease_id":lease_id,"owner":BROKER_OWNER,"state":"active","verified_at":now()}
+    # Legacy reservation support remains fail-closed for reproducibility of
+    # historical evidence.
     if source == "local":
         command = ["/data/bin/resource-broker", "status"]
     elif source == "raspi-ssh":
@@ -241,8 +256,6 @@ def broker_admitted(lease_id: str) -> dict:
     status = json.loads(data)
     records = status.get("machines", {}).get("thor", {}).get("requests", [])
     for item in records:
-        # The real Raspi resource broker uses `request_id` (not `id`).
-        # Do not accept alternate guessed identities or stale authorizations.
         if item.get("request_id") == lease_id:
             if item.get("owner") != BROKER_OWNER or item.get("state") != "active":
                 raise ValueError("Broker lease belongs to a different owner or is not active")
