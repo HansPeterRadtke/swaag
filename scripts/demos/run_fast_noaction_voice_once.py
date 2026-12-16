@@ -52,6 +52,7 @@ def check_admitted_source(config_path: Path, expected_config_sha256: str,
         or cfg.model.base_url.rstrip('/')!=Q4_BASE+'/v1'
         or cfg.model.profile_name!=Q4_ALIAS or cfg.model.model_identity!=Q4_ALIAS
         or cfg.model.core_q4_required is not True
+        or not 0 < float(cfg.model.llama_cpp_idle_slot_wait_seconds) <= 3.0
         or cfg.model.cache_enabled or cfg.model.max_retries!=0
         or cfg.model.chat_template_kwargs.get('enable_thinking') is not False):
         raise ValueError('Unapproved model, action scope or fast-stage configuration')
