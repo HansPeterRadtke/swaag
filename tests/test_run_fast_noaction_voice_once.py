@@ -24,7 +24,7 @@ profile_name="qwen38-q4-default"
 model_identity="qwen38-q4-default"
 thinking_mode="disabled"
 core_q4_required=true
-llama_cpp_idle_slot_wait_seconds=2.0
+llama_cpp_idle_slot_wait_seconds=0.0
 cache_enabled=false
 max_retries=0
 chat_template_kwargs={enable_thinking=false}
@@ -244,8 +244,7 @@ def test_q4_identity_or_broker_requirement_mismatch_is_refused(tmp_path,monkeypa
     for old,new in (('model_identity="qwen38-q4-default"','model_identity="wrong"'),
                     ('thinking_mode="disabled"','thinking_mode="server_default"'),
                     ('core_q4_required=true','core_q4_required=false'),
-                    ('llama_cpp_idle_slot_wait_seconds=2.0','llama_cpp_idle_slot_wait_seconds=0.0'),
-                    ('llama_cpp_idle_slot_wait_seconds=2.0','llama_cpp_idle_slot_wait_seconds=4.0')):
+                    ('llama_cpp_idle_slot_wait_seconds=0.0','llama_cpp_idle_slot_wait_seconds=2.0')):
         original=config.read_text(); assert old in original
         config.write_text(original.replace(old,new,1))
         sha=hashlib.sha256(config.read_bytes()).hexdigest()
