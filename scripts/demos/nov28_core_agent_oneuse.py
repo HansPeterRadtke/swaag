@@ -229,10 +229,9 @@ def broker_admitted(lease_id: str) -> dict:
         packet=json.dumps({"op":"get","args":{"booking_id":lease_id}})
         command=["ssh","-o","BatchMode=yes","-o","StrictHostKeyChecking=yes",
                  "-o","ConnectTimeout=6","raspi",
-                 "/bin/sh","-c",
-                 "printf '%s\n' "+subprocess.list2cmdline([packet])+
-                 " | python3 -B /data/infra/libexec/resource_broker_project_client.py --project "+BROKER_OWNER]
-        data=subprocess.check_output(command,timeout=30,text=True)
+                 "python3","-B","/data/infra/libexec/resource_broker_project_client.py",
+                 "--project",BROKER_OWNER]
+        data=subprocess.check_output(command,input=packet+"\n",timeout=30,text=True)
         response=json.loads(data)
         item=response.get("result") if response.get("ok") is True else None
         if not isinstance(item,dict) or item.get("id")!=lease_id or item.get("project")!=BROKER_OWNER or item.get("state")!="active":
