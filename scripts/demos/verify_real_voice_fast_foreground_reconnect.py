@@ -308,6 +308,20 @@ def main(argv=None):
     SOURCE_PROOF=args.reply_proof
     OUTPUT=args.evidence/'result.json'
     assert not OUTPUT.exists()
+    # The preserved November fixture reads the current host voice config, whose
+    # Phonon route may be intentionally disabled outside acceptance. Supply a
+    # private test-only copy bound to the verified loopback tunnel; never mutate
+    # the live host config merely to run acceptance.
+    voice_cfg=json.loads(source_fixture.CONFIG.read_text())
+    voice_cfg['tts'].update({
+        'service_url':'http://127.0.0.1:15305/synthesize',
+        'service_health_url':'http://127.0.0.1:15305/health',
+        'service_engine':'phonon_easton_voice',
+    })
+    private_voice_cfg=args.evidence/'voice-config.json'
+    private_voice_cfg.write_text(json.dumps(voice_cfg,sort_keys=True,indent=2)+'\n')
+    private_voice_cfg.chmod(0o600)
+    source_fixture.CONFIG=private_voice_cfg
     suite=unittest.defaultTestLoader.loadTestsFromTestCase(StreamedPhononNoAction)
     result=unittest.TextTestRunner(verbosity=2).run(suite)
     if not result.wasSuccessful() or result.testsRun!=1 or result.skipped:
