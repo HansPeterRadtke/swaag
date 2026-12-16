@@ -271,12 +271,17 @@ def main(argv=None):
     lines=observed.splitlines()
     if len(lines)!=2 or lines[0]!=args.expected_source_commit or lines[1].split()[0]!=args.expected_config_sha256:
         raise ValueError('Canonical SWAAG source/config mismatch: fail closed')
-    cmd=('cd '+source_path+' && PYTHONPATH=/data/src/github/swaag/.venv/lib/python3.11/site-packages:'
-         +source_path+'/src:'+source_path+' '
-         'LD_PRELOAD=/data/var/swaag/test-deps/sqlite-3510300/libsqlite3.so.0 '
-         '/data/venvs/riganything-py311/bin/python -m swaag --config '+config_path+' tools')
+    # Do not instantiate AgentRuntime merely to inspect the zero-tool policy:
+    # enrolled Q4 correctly refuses construction outside an active booking.
+    # The config path is regex-validated above, so this fixed Python snippet
+    # can independently inspect the exact TOML before the one-use claim.
+    cmd=("/data/venvs/riganything-py311/bin/python -c '"+
+         'import tomllib;d=tomllib.load(open("'+config_path+'","rb"));t=d.get("tools",{});'+
+         'assert t.get("enabled")==[] and t.get("staged_discovery") is False and '+
+         't.get("allow_stateful_tools") is False and t.get("allow_side_effect_tools") is False'+
+         "'")
     if checked_remote(cmd):
-        raise ValueError('Requested canonical SWAAG runtime has exposed system tools')
+        raise ValueError('Unexpected output from canonical zero-tool policy preflight')
     # A valid source SHA and tool-free config do not imply a fresh run. Claim
     # this exact private session root once, atomically, after all admission
     # checks and before any request or newly recognized speech reaches SWAAG.
