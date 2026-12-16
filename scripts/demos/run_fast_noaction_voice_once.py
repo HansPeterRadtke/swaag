@@ -54,7 +54,8 @@ def check_admitted_source(config_path: Path, expected_config_sha256: str,
         or cfg.model.core_q4_required is not True
         or not 0 < float(cfg.model.llama_cpp_idle_slot_wait_seconds) <= 3.0
         or cfg.model.cache_enabled or cfg.model.max_retries!=0
-        or cfg.model.chat_template_kwargs.get('enable_thinking') is not False):
+        or cfg.model.thinking_mode!='disabled'
+        or cfg.model.chat_template_kwargs.get('enable_thinking') not in (None,False)):
         raise ValueError('Unapproved model, action scope or fast-stage configuration')
     if (cfg.sessions.root != config_path.parent/'sessions'
         or cfg.agent_data.root!=config_path.parent/'agent_data'

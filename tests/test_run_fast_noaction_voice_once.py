@@ -22,6 +22,7 @@ def fixture(tmp_path,monkeypatch):
 base_url="http://10.8.0.7:14829/v1"
 profile_name="qwen38-q4-default"
 model_identity="qwen38-q4-default"
+thinking_mode="disabled"
 core_q4_required=true
 llama_cpp_idle_slot_wait_seconds=2.0
 cache_enabled=false
@@ -241,6 +242,7 @@ def test_direct_fast_only_runner_uses_same_supervisor_cleanup_as_production():
 def test_q4_identity_or_broker_requirement_mismatch_is_refused(tmp_path,monkeypatch):
     source,config,_,sessions=fixture(tmp_path,monkeypatch)
     for old,new in (('model_identity="qwen38-q4-default"','model_identity="wrong"'),
+                    ('thinking_mode="disabled"','thinking_mode="server_default"'),
                     ('core_q4_required=true','core_q4_required=false'),
                     ('llama_cpp_idle_slot_wait_seconds=2.0','llama_cpp_idle_slot_wait_seconds=0.0'),
                     ('llama_cpp_idle_slot_wait_seconds=2.0','llama_cpp_idle_slot_wait_seconds=4.0')):
