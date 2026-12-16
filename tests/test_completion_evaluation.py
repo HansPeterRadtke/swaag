@@ -605,7 +605,7 @@ def test_completion_evaluation_projects_all_prior_history_only_after_overflow(
 ) -> None:
     client = _HistoricalProjectionClient()
     runtime = AgentRuntime(
-        make_config(model__context_limit=900, context__max_compaction_rounds=3),
+        make_config(model__context_limit=1600, context__max_compaction_rounds=3),
         model_client=client,
     )
     state = runtime.create_or_load_session()
