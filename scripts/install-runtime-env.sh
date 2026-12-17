@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-UV_BIN="${UV_BIN:-/data/var/cache/uv/bin/uv}"
 RUNTIME_ROOT="${SWAAG_RUNTIME_ROOT:-/data/var/swaag}"
-PYTHON_VERSION="${SWAAG_PYTHON_VERSION:-3.13}"
-export UV_CACHE_DIR="${UV_CACHE_DIR:-/data/var/cache/uv/cache}"
+UV_BIN="${UV_BIN:-$(command -v uv || true)}"
+[[ -x "$UV_BIN" ]] || { echo "uv executable not found; set UV_BIN" >&2; exit 1; }
+PYTHON_VERSION="${SWAAG_PYTHON_VERSION:-/usr/bin/python3.12}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-$RUNTIME_ROOT/uv-cache}"
 export UV_PYTHON_INSTALL_DIR="$RUNTIME_ROOT/python"
 export UV_PROJECT_ENVIRONMENT="$RUNTIME_ROOT/venv"
 mkdir -p "$RUNTIME_ROOT" "$UV_CACHE_DIR"
-"$UV_BIN" python install --install-dir "$UV_PYTHON_INSTALL_DIR" "$PYTHON_VERSION"
+if [[ ! -x "$PYTHON_VERSION" ]]; then
+  "$UV_BIN" python install --install-dir "$UV_PYTHON_INSTALL_DIR" "$PYTHON_VERSION"
+fi
 cd "$ROOT"
 "$UV_BIN" sync --frozen --no-dev --no-editable --reinstall-package swaag --python "$PYTHON_VERSION"
 # A successful dependency sync is not a usable durable runtime. Before
