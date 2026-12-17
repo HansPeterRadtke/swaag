@@ -1624,7 +1624,9 @@ class CommunicationService:
                         .read_text(encoding="utf-8")
                     )
                     if (
-                        meta.get("session_name") == "SWAAG Orchestrator"
+                        meta.get("session_name") == cached.session_name
+                        and (cached.session_name == "SWAAG Orchestrator"
+                             or cached.session_name.startswith("SWAAG Orchestrator Recovery "))
                         and int(meta.get("event_count", -1)) == cached.event_count
                         and meta.get("last_event_hash") == cached.last_event_hash
                     ):

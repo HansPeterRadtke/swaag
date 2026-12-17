@@ -346,4 +346,12 @@ def test_orchestrator_load_rolls_over_uncertain_model_request_without_replay(tmp
     assert before == after
     assert runtime.history.has_unresolved_model_request(blocked.session_id)
     assert not runtime.history.has_unresolved_model_request(recovered.session_id)
+    # The recovered session is stable both within the process and after restart.
+    assert service._load_orchestrator_state().session_id == recovered.session_id
     service.close()
+    restarted = CommunicationService(runtime, orchestrator_runtime=runtime)
+    try:
+        assert restarted._load_orchestrator_state().session_id == recovered.session_id
+        assert runtime.history.history_path(blocked.session_id).read_bytes() == before
+    finally:
+        restarted.close()
