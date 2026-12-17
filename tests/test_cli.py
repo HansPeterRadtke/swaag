@@ -323,3 +323,27 @@ def test_cli_control_history_detail_and_checkpoint_round_trip(tmp_path: Path, ca
     restore_out = capsys.readouterr().out
     assert "Restored checkpoint" in restore_out
     assert sample.read_text(encoding="utf-8") == "hello"
+
+
+def test_orchestrator_load_rolls_over_uncertain_model_request_without_replay(tmp_path, make_config) -> None:
+    from swaag.communication import CommunicationService
+    from swaag.runtime import AgentRuntime
+
+    config = make_config()
+    runtime = AgentRuntime(config, model_client=object())
+    blocked = runtime.create_or_load_user_session("SWAAG Orchestrator")
+    runtime.history.record_event(blocked, "model_request_sent", {
+        "call_id": "uncertain-original", "kind": "agent_action", "attempt": 1,
+        "prompt_mode": "standard", "request": {"prompt": "original"},
+        "budget_report": {},
+    })
+    before = runtime.history.history_path(blocked.session_id).read_bytes()
+    service = CommunicationService(runtime, orchestrator_runtime=runtime)
+    recovered = service._load_orchestrator_state()
+    after = runtime.history.history_path(blocked.session_id).read_bytes()
+    assert recovered.session_id != blocked.session_id
+    assert recovered.session_name == f"SWAAG Orchestrator Recovery {blocked.session_id[-8:]}"
+    assert before == after
+    assert runtime.history.has_unresolved_model_request(blocked.session_id)
+    assert not runtime.history.has_unresolved_model_request(recovered.session_id)
+    service.close()

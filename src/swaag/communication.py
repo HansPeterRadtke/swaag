@@ -1632,6 +1632,15 @@ class CommunicationService:
                 except (OSError, ValueError, TypeError, KeyError):
                     pass
             state = runtime.create_or_load_user_session("SWAAG Orchestrator")
+            # An uncertain historical model dispatch must remain fenced, but it
+            # must not permanently brick all future user conversation. Start a
+            # distinct durable orchestrator journal; never replay or modify the
+            # uncertain original. If a prior recovery journal is itself fenced,
+            # derive another stable name from that exact session.
+            while (runtime.history.has_unresolved_model_request(state.session_id)
+                   and recorded_model_replay_failure(runtime.history, state.session_id) is None):
+                recovery_name = f"SWAAG Orchestrator Recovery {state.session_id[-8:]}"
+                state = runtime.create_or_load_user_session(recovery_name)
             self._orchestrator_cached_state = state
             return state
 
@@ -2540,7 +2549,7 @@ class CommunicationService:
                 # journal merely because a new service opened it.
                 state = self._load_orchestrator_state()
                 if state.session_id != str(receipt["session_id"]):
-                    raise RuntimeError("The receipt belongs to a different orchestrator session.")
+                    raise RuntimeError("The receipt belongs to an uncertain prior orchestrator session; automatic replay refused.")
                 self._reject_recorded_model_failure(
                     runtime.history, state.session_id, str(receipt["control_id"]))
                 pending = [item for item in runtime.history.list_pending_control_messages(state.session_id)
