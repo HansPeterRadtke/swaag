@@ -725,6 +725,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         # Semantic detail/native recovery inspection retains its runtime path.
 
+    # Renaming is durable session metadata and does not require inference.
+    if args.command == "rename":
+        history = HistoryStore(config.sessions.root)
+        try:
+            state = history.rename_session(args.session, args.new_name)
+        except (ValueError, FileNotFoundError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(f"Renamed to: {state.session_name}  (id={state.session_id})")
+        return 0
+
     # Control delivery is a durable local operation.  It must remain usable
     # while inference is unavailable, especially for cancellation/interruption.
     if args.command == "control":
