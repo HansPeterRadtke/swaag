@@ -13,7 +13,7 @@ from typing import Sequence
 from swaag.config import AgentConfig, load_config
 from swaag.history_quarantine import deletion_candidate_observed
 from swaag.history import HistoryStore
-from swaag.communication import CommunicationService
+from swaag.communication import CommunicationService, CommunicationStore
 from swaag.mcp import McpAdapter
 from swaag.operations_log import configure_operations_log
 from swaag.runtime import AgentRuntime, BudgetExceededError
@@ -725,6 +725,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             }, indent=2))
             return 0
         # Semantic detail/native recovery inspection retains its runtime path.
+
+    # Correlated request status is durable local state and must remain
+    # inspectable when inference is unavailable.
+    if args.command == "communication" and args.communication_command == "status":
+        store = CommunicationStore(config.sessions.root, max_pending_requests=config.communication.max_pending_requests)
+        request = store.get(args.correlation_id)
+        if request is None:
+            print(f"ERROR: Unknown correlation id: {args.correlation_id}", file=sys.stderr)
+            return 1
+        print(stable_json_dumps(asdict(request), indent=2))
+        return 0
 
     # Tool discovery is local configuration inspection, not a model call.
     if args.command == "tools":
