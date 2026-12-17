@@ -709,8 +709,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             state = history.rebuild_from_history(session_id, write_projections=False)
             print(stable_json_dumps(asdict(state), indent=2))
             return 0
-        # Detail/diff/native recovery inspection retain their existing runtime
-        # path because they use configured search/recovery behavior.
+        if mode == "diff":
+            replayed = asdict(history.rebuild_from_history(session_id, write_projections=False))
+            projection_path = history.current_state_path(session_id)
+            projection = None
+            if projection_path.exists():
+                projection = json.loads(projection_path.read_text(encoding="utf-8"))
+            print(stable_json_dumps({
+                "session_id": session_id,
+                "projection_exists": projection is not None,
+                "match": projection == replayed if projection is not None else False,
+                "replayed_event_count": replayed.get("event_count"),
+                "replayed_last_event_hash": replayed.get("last_event_hash"),
+            }, indent=2))
+            return 0
+        # Semantic detail/native recovery inspection retains its runtime path.
 
     # Control delivery is a durable local operation.  It must remain usable
     # while inference is unavailable, especially for cancellation/interruption.
