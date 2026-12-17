@@ -1631,7 +1631,10 @@ class CommunicationService:
                         return cached
                 except (OSError, ValueError, TypeError, KeyError):
                     pass
-            state = runtime.create_or_load_user_session("SWAAG Orchestrator")
+            existing = runtime.history.resolve_session_ref("SWAAG Orchestrator")
+            state = (runtime.history.rebuild_from_history(existing, write_projections=False)
+                     if existing is not None
+                     else runtime.create_or_load_user_session("SWAAG Orchestrator"))
             # An uncertain historical model dispatch must remain fenced, but it
             # must not permanently brick all future user conversation. Start a
             # distinct durable orchestrator journal; never replay or modify the
