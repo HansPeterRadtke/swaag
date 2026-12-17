@@ -6,6 +6,8 @@ import argparse
 import json
 import sys
 import subprocess
+
+import requests
 from dataclasses import asdict
 from pathlib import Path
 from typing import Sequence
@@ -821,7 +823,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         except ModelBackendSlotAdmissionError:
             pass
         else:
-            return _run_communication(runtime, args)
+            try:
+                return _run_communication(runtime, args)
+            except (requests.RequestException, ModelBackendSlotAdmissionError) as exc:
+                # A runtime can be constructible while its enrolled backend is
+                # unavailable (for example an HTTP authorization denial). A
+                # read-only status request must still degrade to the durable
+                # local snapshot instead of exposing an implementation traceback.
+                if runtime.history.has_unresolved_model_request(session_id):
+                    raise
+                print(
+                    f"Status model unavailable ({type(exc).__name__}); using durable local status.",
+                    file=sys.stderr,
+                )
         state = history.rebuild_from_history(session_id, write_projections=False)
         active_run = history.read_active_run(session_id)
         pending = history.list_pending_control_messages(session_id)
