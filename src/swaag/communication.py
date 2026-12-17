@@ -1642,8 +1642,9 @@ class CommunicationService:
             # distinct durable orchestrator journal; never replay or modify the
             # uncertain original. If a prior recovery journal is itself fenced,
             # derive another stable name from that exact session.
-            while (runtime.history.has_unresolved_model_request(state.session_id)
-                   and recorded_model_replay_failure(runtime.history, state.session_id) is None):
+            while ((runtime.history.has_unresolved_model_request(state.session_id)
+                    and recorded_model_replay_failure(runtime.history, state.session_id) is None)
+                   or runtime.history.has_unresolved_tool_effect(state.session_id)):
                 recovery_name = f"SWAAG Orchestrator Recovery {state.session_id[-8:]}"
                 state = runtime.create_or_load_user_session(recovery_name)
             self._orchestrator_cached_state = state

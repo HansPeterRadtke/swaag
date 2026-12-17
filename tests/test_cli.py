@@ -355,3 +355,25 @@ def test_orchestrator_load_rolls_over_uncertain_model_request_without_replay(tmp
         assert runtime.history.history_path(blocked.session_id).read_bytes() == before
     finally:
         restarted.close()
+
+
+def test_orchestrator_rolls_over_uncertain_effectful_tool_without_replaying(make_config) -> None:
+    from swaag.communication import CommunicationService
+    from swaag.runtime import AgentRuntime
+
+    runtime = AgentRuntime(make_config(), model_client=object())
+    blocked = runtime.create_or_load_user_session("SWAAG Orchestrator")
+    runtime.history.record_event(blocked, "tool_dispatch_intent", {
+        "call_id": "unknown-effect", "tool_name": "write_file",
+        "tool_kind": "side_effect",
+    })
+    original = runtime.history.history_path(blocked.session_id).read_bytes()
+    assert runtime.history.has_unresolved_tool_effect(blocked.session_id)
+    service = CommunicationService(runtime, orchestrator_runtime=runtime)
+    try:
+        recovered = service._load_orchestrator_state()
+        assert recovered.session_id != blocked.session_id
+        assert not runtime.history.has_unresolved_tool_effect(recovered.session_id)
+        assert runtime.history.history_path(blocked.session_id).read_bytes() == original
+    finally:
+        service.close()
