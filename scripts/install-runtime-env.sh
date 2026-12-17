@@ -18,6 +18,9 @@ cd "$ROOT"
 # announcing success, reject an unsupported SQLite/FTS5 interpreter or a
 # package whose installed bytes differ from the source being deployed.
 # This checks files on disk only; it does not restart or validate live services.
+runtime_lib="$RUNTIME_ROOT/runtime-lib"
+[[ -r "$runtime_lib/libsqlite3.so.0" ]] || { echo "private SWAAG SQLite runtime missing" >&2; exit 1; }
+export LD_LIBRARY_PATH="$runtime_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 python3 "$ROOT/scripts/verify-installed-package.py" --repo "$ROOT" --venv "$RUNTIME_ROOT/venv"
 "$RUNTIME_ROOT/venv/bin/python" -c 'import swaag, requests; print("swaag runtime environment ok")'
 "$RUNTIME_ROOT/venv/bin/swaag" --help >/dev/null
