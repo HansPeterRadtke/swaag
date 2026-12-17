@@ -678,6 +678,46 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
         args.prompt = prompt
 
+    # Control delivery is a durable local operation.  It must remain usable
+    # while inference is unavailable, especially for cancellation/interruption.
+    if args.command == "control":
+        history = HistoryStore(config.sessions.root)
+        session_id = history.resolve_session_ref(args.session, latest_if_none=True)
+        if session_id is None:
+            print("ERROR: No session available", file=sys.stderr)
+            return 1
+        try:
+            payload = history.enqueue_control_message(session_id, args.message, source=args.source)
+        except (ValueError, FileNotFoundError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        state = history.rebuild_from_history(session_id, write_projections=False)
+        active = history.read_active_run(session_id) is not None
+        print(f"Queued control message {payload['control_id']} for session {state.session_name} [{session_id}] active={active}")
+        return 0
+
+    # Status questions normally get a semantic answer from the model.  When the
+    # enrolled model is unavailable, a truthful mechanical fallback is still
+    # more useful than a backend-admission traceback.
+    if args.command == "communication" and args.communication_command == "ask-status":
+        history = HistoryStore(config.sessions.root, write_projections=False)
+        session_id = history.resolve_session_ref(args.session, latest_if_none=True)
+        if session_id is None:
+            print("ERROR: No target session available", file=sys.stderr)
+            return 1
+        state = history.rebuild_from_history(session_id, write_projections=False)
+        active_run = history.read_active_run(session_id)
+        pending = history.list_pending_control_messages(session_id)
+        phase = "idle" if active_run is None else str(active_run.get("phase", "active"))
+        detail = "" if active_run is None else str(active_run.get("detail", "")).strip()
+        answer = f"{state.session_name or session_id} is {phase}."
+        if detail:
+            answer += f" {detail}"
+        if pending:
+            answer += f" {len(pending)} control message{'s are' if len(pending) != 1 else ' is'} pending."
+        print(answer)
+        return 0
+
     operations_log = configure_operations_log(
         config, component=f"cli:{args.command}"
     )

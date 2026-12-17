@@ -39,6 +39,24 @@ def test_cli_blank_ask_without_deferred_work_never_constructs_model(tmp_path, mo
     assert captured.err.strip() == "No prompt provided and no deferred task queued"
 
 
+
+def test_cli_control_and_status_do_not_require_model_runtime(tmp_path, monkeypatch, capsys) -> None:
+    sessions_root = tmp_path / "local-control-sessions"
+    monkeypatch.setenv("SWAAG__SESSIONS__ROOT", str(sessions_root))
+    store = HistoryStore(sessions_root)
+    state = store.create(config_fingerprint="cfg", model_base_url="", session_name="owner-task", session_name_source="explicit")
+    monkeypatch.setattr("swaag.cli.AgentRuntime", lambda config: (_ for _ in ()).throw(AssertionError("model runtime constructed")))
+
+    assert main(["control", "cancel", "--session", "owner-task"]) == 0
+    control = capsys.readouterr()
+    assert "Queued control message" in control.out
+    assert len(store.list_pending_control_messages(state.session_id)) == 1
+
+    assert main(["communication", "ask-status", "what is happening?", "--session", "owner-task"]) == 0
+    status = capsys.readouterr()
+    assert status.out.strip() == "owner-task is idle. 1 control message is pending."
+
+
 def test_cli_ask_uses_in_process_persistent_orchestrator_by_default(capsys, monkeypatch) -> None:
     calls: list[str] = []
 
