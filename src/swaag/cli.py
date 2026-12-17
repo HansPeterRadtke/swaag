@@ -726,6 +726,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         # Semantic detail/native recovery inspection retains its runtime path.
 
+    # Polling an empty communication queue is a local read, not an inference
+    # request.  Do not require a model booking when there is nothing to run.
+    if args.command == "communication" and args.communication_command == "process":
+        store = CommunicationStore(config.sessions.root, max_pending_requests=config.communication.max_pending_requests)
+        if store.next_pending(args.session) is None:
+            print("null")
+            return 0
+
     # Correlated request status is durable local state and must remain
     # inspectable when inference is unavailable.
     if args.command == "communication" and args.communication_command == "status":
