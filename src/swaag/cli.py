@@ -682,7 +682,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     # while inference is unavailable, especially for cancellation/interruption.
     if args.command == "control":
         history = HistoryStore(config.sessions.root)
-        session_id = history.resolve_session_ref(args.session, latest_if_none=True)
+        session_id = history.resolve_session_ref(args.session, latest_if_none=False)
+        if session_id is None and args.session is None:
+            active = [entry for entry in history.list_session_entries() if entry.get("active")]
+            if active:
+                session_id = str(active[0]["session_id"])
+        if session_id is None:
+            session_id = history.resolve_session_ref(args.session, latest_if_none=True)
         if session_id is None:
             print("ERROR: No session available", file=sys.stderr)
             return 1

@@ -56,6 +56,15 @@ def test_cli_control_and_status_do_not_require_model_runtime(tmp_path, monkeypat
     status = capsys.readouterr()
     assert status.out.strip() == "owner-task is idle. 1 control message is pending."
 
+    # Default control target must prefer a running session over the latest
+    # idle session, as the original AgentRuntime.queue_control_message did.
+    active_state = store.create(config_fingerprint="cfg", model_base_url="", session_name="active-task", session_name_source="explicit")
+    store.set_active_run(active_state.session_id, run_id="run_active", user_text="working")
+    assert main(["control", "interrupt now"]) == 0
+    assert len(store.list_pending_control_messages(active_state.session_id)) == 1
+    assert len(store.list_pending_control_messages(state.session_id)) == 1
+    capsys.readouterr()
+
 
 def test_cli_ask_uses_in_process_persistent_orchestrator_by_default(capsys, monkeypatch) -> None:
     calls: list[str] = []
