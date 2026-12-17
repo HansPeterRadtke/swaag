@@ -678,6 +678,40 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 2
         args.prompt = prompt
 
+    # Read-only session inspection is part of reconnect/restart usability and
+    # must not depend on inference availability.
+    if args.command in {"sessions", "state", "notes", "readers", "history"}:
+        history = HistoryStore(config.sessions.root, write_projections=False)
+        if args.command == "sessions":
+            return _run_sessions(history, args.json)
+        if args.command in {"state", "notes", "readers"}:
+            session_ref = getattr(args, "session", None)
+            session_id = history.resolve_session_ref(session_ref, latest_if_none=True)
+            if session_id is None:
+                print("ERROR: No session found.", file=sys.stderr)
+                return 1
+            state = history.rebuild_from_history(session_id, write_projections=False)
+            if args.command == "state":
+                print(stable_json_dumps(asdict(state), indent=2))
+            elif args.command == "notes":
+                print(stable_json_dumps([asdict(note) for note in state.notes], indent=2))
+            else:
+                print(stable_json_dumps({key: asdict(value) for key, value in state.reader_states.items()}, indent=2))
+            return 0
+        mode, session_ref, extra = _parse_history_args(args.history_args)
+        session_id = history.resolve_session_ref(session_ref, latest_if_none=(session_ref in {"", "latest"}))
+        if session_id is None:
+            print(f"ERROR: Session not found: {session_ref!r}", file=sys.stderr)
+            return 1
+        if mode == "show":
+            return _print_history_events(history, session_id, args.tail, args.event_type)
+        if mode == "replay":
+            state = history.rebuild_from_history(session_id, write_projections=False)
+            print(stable_json_dumps(asdict(state), indent=2))
+            return 0
+        # Detail/diff/native recovery inspection retain their existing runtime
+        # path because they use configured search/recovery behavior.
+
     # Control delivery is a durable local operation.  It must remain usable
     # while inference is unavailable, especially for cancellation/interruption.
     if args.command == "control":
