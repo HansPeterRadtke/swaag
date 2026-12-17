@@ -28,6 +28,17 @@ def isolated_cli_test_storage(tmp_path, monkeypatch):
 
 
 
+
+def test_cli_blank_ask_without_deferred_work_never_constructs_model(tmp_path, monkeypatch, capsys) -> None:
+    sessions = tmp_path / "blank-sessions"
+    monkeypatch.setenv("SWAAG__SESSIONS__ROOT", str(sessions))
+    monkeypatch.setattr("swaag.cli.AgentRuntime", lambda config: (_ for _ in ()).throw(AssertionError("model runtime constructed")))
+    assert main(["ask", "   "]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip() == "No prompt provided and no deferred task queued"
+
+
 def test_cli_ask_uses_in_process_persistent_orchestrator_by_default(capsys, monkeypatch) -> None:
     calls: list[str] = []
 

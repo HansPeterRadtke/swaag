@@ -659,6 +659,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         # packaged '.' string. Persisted history can then detect scope changes.
         if isinstance(config.raw.get("tools"), dict):
             config.raw["tools"]["read_roots"] = [str(path) for path in config.tools.read_roots]
+    # A blank foreground ask with no queued work is a local input case.  Do
+    # not construct the model backend merely to tell the user there is nothing
+    # to run; Core Q4 correctly requires broker admission during construction.
+    # Existing deferred work is detected from durable history without consuming
+    # it, then the ordinary runtime path below performs the actual resume.
+    if args.command == "ask":
+        prompt = _read_optional_prompt_value(args.prompt)
+        if not prompt.strip():
+            history = HistoryStore(config.sessions.root, write_projections=False)
+            resolved = history.resolve_session_ref(args.session, latest_if_none=True)
+            if resolved is None:
+                print("No prompt provided and no deferred task queued", file=sys.stderr)
+                return 2
+            state = history.rebuild_from_history(resolved, write_projections=False)
+            if not state.deferred_tasks:
+                print("No prompt provided and no deferred task queued", file=sys.stderr)
+                return 2
+        args.prompt = prompt
+
     operations_log = configure_operations_log(
         config, component=f"cli:{args.command}"
     )
