@@ -726,6 +726,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         # Semantic detail/native recovery inspection retains its runtime path.
 
+    # Submission only persists a correlated request.  Model inference belongs
+    # to the later process step, so queueing must remain available offline.
+    if args.command == "communication" and args.communication_command == "submit":
+        history = HistoryStore(config.sessions.root, write_projections=False)
+        session_id = history.resolve_session_ref(args.session, latest_if_none=True)
+        if session_id is None:
+            print("ERROR: No target session available", file=sys.stderr)
+            return 1
+        store = CommunicationStore(config.sessions.root, max_pending_requests=config.communication.max_pending_requests)
+        try:
+            request = store.create(session_id, args.message, source=args.source)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        print(stable_json_dumps(asdict(request), indent=2))
+        return 0
+
     # Polling an empty communication queue is a local read, not an inference
     # request.  Do not require a model booking when there is nothing to run.
     if args.command == "communication" and args.communication_command == "process":
