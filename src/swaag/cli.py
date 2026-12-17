@@ -829,9 +829,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     operations_log = configure_operations_log(
         config, component=f"cli:{args.command}"
     )
-    runtime = AgentRuntime(config)
-
     try:
+        runtime = AgentRuntime(config)
         if args.command == "edit-dry-run":
             return _run_edit_dry_run(runtime, args)
         if args.command == "ask":
