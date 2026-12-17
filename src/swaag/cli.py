@@ -17,6 +17,7 @@ from swaag.communication import CommunicationService
 from swaag.mcp import McpAdapter
 from swaag.operations_log import configure_operations_log
 from swaag.runtime import AgentRuntime, BudgetExceededError
+from swaag.tools.registry import ToolRegistry
 from swaag.utils import stable_json_dumps
 
 
@@ -724,6 +725,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             }, indent=2))
             return 0
         # Semantic detail/native recovery inspection retains its runtime path.
+
+    # Tool discovery is local configuration inspection, not a model call.
+    if args.command == "tools":
+        for tool in ToolRegistry().enabled_tools(config):
+            print(f"- {tool.name} [{tool.kind}]: {tool.description}")
+            print(f"  schema={stable_json_dumps(tool.input_schema)}")
+        return 0
 
     # Renaming is durable session metadata and does not require inference.
     if args.command == "rename":
