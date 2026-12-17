@@ -45,7 +45,8 @@ def test_cli_control_and_status_do_not_require_model_runtime(tmp_path, monkeypat
     monkeypatch.setenv("SWAAG__SESSIONS__ROOT", str(sessions_root))
     store = HistoryStore(sessions_root)
     state = store.create(config_fingerprint="cfg", model_base_url="", session_name="owner-task", session_name_source="explicit")
-    monkeypatch.setattr("swaag.cli.AgentRuntime", lambda config: (_ for _ in ()).throw(AssertionError("model runtime constructed")))
+    from swaag.model import ModelBackendSlotAdmissionError
+    monkeypatch.setattr("swaag.cli.AgentRuntime", lambda config: (_ for _ in ()).throw(ModelBackendSlotAdmissionError("booking unavailable")))
 
     assert main(["control", "cancel", "--session", "owner-task"]) == 0
     control = capsys.readouterr()

@@ -17,6 +17,7 @@ from swaag.communication import CommunicationService, CommunicationStore
 from swaag.mcp import McpAdapter
 from swaag.operations_log import configure_operations_log
 from swaag.runtime import AgentRuntime, BudgetExceededError
+from swaag.model import ModelBackendSlotAdmissionError
 from swaag.tools.registry import ToolRegistry
 from swaag.utils import stable_json_dumps
 
@@ -813,6 +814,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if session_id is None:
             print("ERROR: No target session available", file=sys.stderr)
             return 1
+        # Preserve the question-aware answer whenever an admitted runtime is
+        # available. Only a genuine admission denial uses the local snapshot.
+        try:
+            runtime = AgentRuntime(config)
+        except ModelBackendSlotAdmissionError:
+            pass
+        else:
+            return _run_communication(runtime, args)
         state = history.rebuild_from_history(session_id, write_projections=False)
         active_run = history.read_active_run(session_id)
         pending = history.list_pending_control_messages(session_id)
