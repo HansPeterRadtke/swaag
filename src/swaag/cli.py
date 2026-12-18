@@ -4,6 +4,7 @@ import asyncio
 
 import argparse
 import json
+import os
 import sys
 import subprocess
 
@@ -821,6 +822,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         # durable store so an unavailable backend cannot add seconds of latency.
         active_run = history.read_active_run(session_id)
         pending = history.list_pending_control_messages(session_id)
+        if active_run is not None:
+            try:
+                active_pid = int(active_run.get("pid", 0))
+                pid_alive = active_pid > 0
+                if pid_alive:
+                    os.kill(active_pid, 0)
+            except (TypeError, ValueError, OSError):
+                pid_alive = False
+            if not pid_alive:
+                state = history.rebuild_from_history(session_id, write_projections=False)
+                answer = f"{state.session_name or session_id} is not running; its last execution marker is stale."
+                if pending:
+                    answer += f" {len(pending)} control message{'s are' if len(pending) != 1 else ' is'} pending."
+                print(answer)
+                return 0
         if active_run is None:
             state = history.rebuild_from_history(session_id, write_projections=False)
             answer = f"{state.session_name or session_id} is idle."

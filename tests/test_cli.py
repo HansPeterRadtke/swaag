@@ -84,6 +84,27 @@ def test_cli_idle_status_never_constructs_model_runtime(tmp_path, monkeypatch, c
     assert captured.err == ""
 
 
+def test_cli_status_dead_active_pid_returns_immediately_without_model(tmp_path, monkeypatch, capsys) -> None:
+    sessions_root = tmp_path / "stale-active-status"
+    monkeypatch.setenv("SWAAG__SESSIONS__ROOT", str(sessions_root))
+    store = HistoryStore(sessions_root)
+    state = store.create(config_fingerprint="cfg", model_base_url="", session_name="owner-task", session_name_source="explicit")
+    store.set_active_run(state.session_id, run_id="run-stale", user_text="working")
+    active_path = store.active_run_path(state.session_id)
+    active = json.loads(active_path.read_text())
+    active["pid"] = 999_999_999
+    active_path.write_text(json.dumps(active))
+    monkeypatch.setattr(
+        "swaag.cli.AgentRuntime",
+        lambda config: (_ for _ in ()).throw(AssertionError("model runtime constructed for stale status")),
+    )
+
+    assert main(["communication", "ask-status", "Are you still working?", "--session", "owner-task"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "owner-task is not running; its last execution marker is stale."
+    assert captured.err == ""
+
+
 def test_cli_status_runtime_backend_failure_falls_back_without_traceback(tmp_path, monkeypatch, capsys) -> None:
     sessions_root = tmp_path / "status-runtime-fallback"
     monkeypatch.setenv("SWAAG__SESSIONS__ROOT", str(sessions_root))
