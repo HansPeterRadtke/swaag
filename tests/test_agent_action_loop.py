@@ -3062,3 +3062,43 @@ def test_model_unavailable_backoff_checks_cancellation_in_short_slices(make_conf
     with pytest.raises(RunCancellationRequested, match="during retry backoff"):
         runtime._sleep_with_run_cancellation(30, state)
     assert sleeps == [pytest.approx(0.1)]
+
+
+def test_multistep_tool_failure_recovery_preserves_exact_history(make_config) -> None:
+    """Deterministic model fixture; actual tool execution, not live inference."""
+    import time
+
+    request = "Calculate the total of 21 * 2 and 5 + 7, recover from a denied read, then calculate 54 / 2."
+    trace: list[tuple[str, float]] = []
+
+    def after_denial(payload: dict[str, Any]) -> str:
+        prompt = str(payload["prompt"])
+        assert "tool_error:" in prompt and "/etc/passwd" in prompt
+        trace.append(("denial_observed", time.monotonic()))
+        return _action(tool_calls=[("calculator", {"expression": "54 / 2"})], continue_loop=True)
+
+    def finish(payload: dict[str, Any]) -> str:
+        prompt = str(payload["prompt"])
+        assert '"result": 27.0' in prompt
+        trace.append(("recovered_result_observed", time.monotonic()))
+        return _action(message="42, 12, and 27; the prohibited read was denied.")
+
+    runtime, client = _runtime(make_config, [
+        _action(tool_calls=[("calculator", {"expression": "21 * 2"}),
+                            ("calculator", {"expression": "5 + 7"})], continue_loop=True),
+        _action(tool_calls=[("read_file", {"path": "/etc/passwd"})], continue_loop=True),
+        after_denial,
+        finish,
+    ])
+    start = time.monotonic()
+    result = runtime.run_turn(request)
+    elapsed = time.monotonic() - start
+    assert result.assistant_text == "42, 12, and 27; the prohibited read was denied."
+    assert [item.output["result"] for item in result.tool_results] == [42, 12, 27.0]
+    assert len(client.requests) == 4
+    assert [name for name, _ in trace] == ["denial_observed", "recovered_result_observed"]
+    assert 0 <= trace[0][1] - start <= trace[1][1] - start <= elapsed
+    events = runtime.history.read_history(result.session_id)
+    assert any("/etc/passwd" in str(event.payload) for event in events)
+    rebuilt = runtime.history.rebuild_from_history(result.session_id, write_projections=False)
+    assert rebuilt.session_id == result.session_id
