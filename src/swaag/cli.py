@@ -831,8 +831,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             except (TypeError, ValueError, OSError):
                 pid_alive = False
             if not pid_alive:
-                state = history.rebuild_from_history(session_id, write_projections=False)
-                answer = f"{state.session_name or session_id} is not running; its last execution marker is stale."
+                session_name = str(history._session_entry(session_id).get("session_name") or session_id)
+                answer = f"{session_name} is not running; its last execution marker is stale."
                 if pending:
                     answer += f" {len(pending)} control message{'s are' if len(pending) != 1 else ' is'} pending."
                 print(answer)
