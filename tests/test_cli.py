@@ -114,6 +114,33 @@ def test_cli_status_dead_active_pid_returns_immediately_without_model(tmp_path, 
     ]
 
 
+def test_cli_status_unknown_pid_permission_is_not_claimed_stale(tmp_path, monkeypatch, capsys) -> None:
+    sessions_root = tmp_path / "unknown-pid-status"
+    monkeypatch.setenv("SWAAG__SESSIONS__ROOT", str(sessions_root))
+    store = HistoryStore(sessions_root)
+    state = store.create(config_fingerprint="cfg", model_base_url="", session_name="owner-task", session_name_source="explicit")
+    store.set_active_run(state.session_id, run_id="run-active", user_text="working")
+    marker = store.active_run_path(state.session_id)
+    active = json.loads(marker.read_text())
+    active["pid"] = 34567
+    marker.write_text(json.dumps(active))
+    original_marker = marker.read_bytes()
+    journal = store.history_path(state.session_id)
+    original_journal = journal.read_bytes()
+    def deny_pid_probe(pid, sig):
+        assert pid == 34567 and sig == 0
+        raise PermissionError("cannot inspect another process")
+    monkeypatch.setattr("swaag.cli.os.kill", deny_pid_probe)
+    from swaag.model import ModelBackendSlotAdmissionError
+    monkeypatch.setattr("swaag.cli.AgentRuntime", lambda config: (_ for _ in ()).throw(ModelBackendSlotAdmissionError("booking unavailable")))
+    assert main(["communication", "ask-status", "Are you still working?", "--session", "owner-task"]) == 0
+    answer = capsys.readouterr().out
+    assert "last execution marker is stale" not in answer
+    assert "owner-task is " in answer
+    assert marker.read_bytes() == original_marker
+    assert journal.read_bytes() == original_journal
+
+
 def test_cli_status_runtime_backend_failure_falls_back_without_traceback(tmp_path, monkeypatch, capsys) -> None:
     sessions_root = tmp_path / "status-runtime-fallback"
     monkeypatch.setenv("SWAAG__SESSIONS__ROOT", str(sessions_root))

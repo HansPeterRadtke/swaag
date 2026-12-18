@@ -825,14 +825,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         # instead of validating/indexing the complete append-only history first.
         pending = history._pending_control_snapshot(session_id)
         if active_run is not None:
+            # Only ESRCH proves that the recorded process is gone. Missing
+            # PID metadata, permission errors, and other OS failures cannot
+            # establish a stale run and must not be reported as such.
+            pid_confirmed_dead = False
             try:
                 active_pid = int(active_run.get("pid", 0))
-                pid_alive = active_pid > 0
-                if pid_alive:
+            except (TypeError, ValueError):
+                active_pid = 0
+            if active_pid > 0:
+                try:
                     os.kill(active_pid, 0)
-            except (TypeError, ValueError, OSError):
-                pid_alive = False
-            if not pid_alive:
+                except ProcessLookupError:
+                    pid_confirmed_dead = True
+                except OSError:
+                    pass
+            if pid_confirmed_dead:
                 session_name = str(history._session_entry(session_id).get("session_name") or session_id)
                 answer = f"{session_name} is not running; its last execution marker is stale."
                 if pending:
