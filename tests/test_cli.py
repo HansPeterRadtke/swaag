@@ -94,6 +94,10 @@ def test_cli_status_dead_active_pid_returns_immediately_without_model(tmp_path, 
     active = json.loads(active_path.read_text())
     active["pid"] = 999_999_999
     active_path.write_text(json.dumps(active))
+    store.enqueue_control_message(state.session_id, "preserve this pending instruction", source="test")
+    journal = store.history_path(state.session_id)
+    exact_journal_before = journal.read_bytes()
+    exact_active_before = active_path.read_bytes()
     monkeypatch.setattr(
         "swaag.cli.AgentRuntime",
         lambda config: (_ for _ in ()).throw(AssertionError("model runtime constructed for stale status")),
@@ -101,8 +105,13 @@ def test_cli_status_dead_active_pid_returns_immediately_without_model(tmp_path, 
 
     assert main(["communication", "ask-status", "Are you still working?", "--session", "owner-task"]) == 0
     captured = capsys.readouterr()
-    assert captured.out.strip() == "owner-task is not running; its last execution marker is stale."
+    assert captured.out.strip() == "owner-task is not running; its last execution marker is stale. 1 control message is pending."
     assert captured.err == ""
+    assert journal.read_bytes() == exact_journal_before
+    assert active_path.read_bytes() == exact_active_before
+    assert [item["message"] for item in store._pending_control_snapshot(state.session_id)] == [
+        "preserve this pending instruction"
+    ]
 
 
 def test_cli_status_runtime_backend_failure_falls_back_without_traceback(tmp_path, monkeypatch, capsys) -> None:
