@@ -3099,7 +3099,20 @@ def test_multistep_tool_failure_recovery_preserves_exact_history(make_config) ->
     assert [name for name, _ in trace] == ["denial_observed", "recovered_result_observed"]
     assert 0 <= trace[0][1] - start <= trace[1][1] - start <= elapsed
     events = runtime.history.read_history(result.session_id)
-    assert any("/etc/passwd" in str(event.payload) for event in events)
+    calls = [event for event in events if event.event_type == "tool_called"]
+    assert [event.payload["tool_name"] for event in calls] == [
+        "calculator", "calculator", "read_file", "calculator"
+    ]
+    failures = [event for event in events if event.event_type == "tool_error"]
+    assert len(failures) == 1
+    assert failures[0].payload["tool_name"] == "read_file"
+    assert "/etc/passwd" in str(failures[0].payload)
+    successes = [event for event in events if event.event_type == "tool_result"]
+    assert [event.payload["tool_name"] for event in successes] == [
+        "calculator", "calculator", "calculator"
+    ]
+    assert calls[2].sequence < failures[0].sequence < calls[3].sequence
+    assert failures[0].sequence < successes[-1].sequence
     journal = runtime.history._session_dir(result.session_id) / "complete_history.jsonl"
     exact_before = journal.read_bytes()
     rebuilt = runtime.history.rebuild_from_history(result.session_id, write_projections=False)
