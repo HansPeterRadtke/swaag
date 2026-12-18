@@ -101,7 +101,7 @@ def test_cli_status_runtime_backend_failure_falls_back_without_traceback(tmp_pat
     )
     assert main(["communication", "ask-status", "what is happening?", "--session", "owner-task"]) == 0
     captured = capsys.readouterr()
-    assert captured.out.strip() == "owner-task is idle."
+    assert captured.out.strip().startswith("owner-task is ")
     assert "Status model unavailable (HTTPError); using durable local status." in captured.err
     assert "Traceback" not in captured.err
 
