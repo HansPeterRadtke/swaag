@@ -18,7 +18,7 @@ def test_worker_retains_a_blocking_question_from_an_earlier_turn(make_config,mon
     worker=manager.create('Publish only after approval.');state=runtime.history.rebuild_from_history(worker.session_id)
     runtime._record_message(state,Message(role='user',content='Publish only after approval.',created_at='now'))
     question=blocking(runtime,state)
-    monkeypatch.setattr(runtime,'resume_turn_in_session',lambda *a:SimpleNamespace(assistant_text='Done'))
+    monkeypatch.setattr(runtime,'resume_turn_in_session',lambda *a:SimpleNamespace(assistant_text='Done',termination_reason=None))
     try:
         manager.start(worker.worker_id);result=manager.wait(worker.worker_id,timeout_seconds=10)
         assert result.status=='input_required'
@@ -36,7 +36,7 @@ def test_worker_does_not_wait_on_a_question_resolved_during_this_turn(make_confi
         runtime.history.record_event(state,'agent_question_resolved',{'question_id':question.id,
             'resolution':'answered_by_user','answer':'Approved.','reason':'Explicit user answer.',
             'evidence_sequences':[evidence]})
-        return SimpleNamespace(assistant_text='Done')
+        return SimpleNamespace(assistant_text='Done',termination_reason=None)
     monkeypatch.setattr(runtime,'run_turn_in_session',turn)
     try:
         manager.start(worker.worker_id);result=manager.wait(worker.worker_id,timeout_seconds=10)
