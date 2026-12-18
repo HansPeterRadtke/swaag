@@ -816,8 +816,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         if session_id is None:
             print("ERROR: No target session available", file=sys.stderr)
             return 1
-        # Preserve the question-aware answer whenever an admitted runtime is
-        # available. Only a genuine admission denial uses the local snapshot.
+        # An idle session has no live execution state for a semantic model to
+        # interpret. Answer that common owner status check directly from the
+        # durable store so an unavailable backend cannot add seconds of latency.
+        active_run = history.read_active_run(session_id)
+        pending = history.list_pending_control_messages(session_id)
+        if active_run is None:
+            state = history.rebuild_from_history(session_id, write_projections=False)
+            answer = f"{state.session_name or session_id} is idle."
+            if pending:
+                answer += f" {len(pending)} control message{'s are' if len(pending) != 1 else ' is'} pending."
+            print(answer)
+            return 0
+        # Preserve the question-aware answer for active work whenever an admitted
+        # runtime is available. Only a genuine admission/backend denial uses the
+        # local snapshot.
         try:
             runtime = AgentRuntime(config)
         except ModelBackendSlotAdmissionError:
