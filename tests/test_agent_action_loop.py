@@ -3100,5 +3100,9 @@ def test_multistep_tool_failure_recovery_preserves_exact_history(make_config) ->
     assert 0 <= trace[0][1] - start <= trace[1][1] - start <= elapsed
     events = runtime.history.read_history(result.session_id)
     assert any("/etc/passwd" in str(event.payload) for event in events)
+    journal = runtime.history._session_dir(result.session_id) / "complete_history.jsonl"
+    exact_before = journal.read_bytes()
     rebuilt = runtime.history.rebuild_from_history(result.session_id, write_projections=False)
     assert rebuilt.session_id == result.session_id
+    assert rebuilt.event_count == len(events)
+    assert journal.read_bytes() == exact_before
