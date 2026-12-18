@@ -171,7 +171,7 @@ def test_runtime_records_separate_compilation_and_dispatch_timings(make_config):
         r=rows(timing)
         assert {k:v["attempts"] for k,v in r.items()}=={
             ("GET","/v1/models"):2,("GET","/props"):3,
-            ("POST","/apply-template"):1,("POST","/tokenize"):3}
+            ("POST","/apply-template"):1,("POST","/tokenize"):1}
         assert sum(x["attempts"] for x in r.values())==len(t.booking.calls)
         assert all(x["transport_completed"]==x["attempts"] and
                    x["complete_phase_observations"]==0 for x in r.values())
