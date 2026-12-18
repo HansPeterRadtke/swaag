@@ -2780,7 +2780,14 @@ class CommunicationService:
         resumed_control_ids: tuple[str, ...] = (),
     ) -> dict[str, str]:
         text = str(receipt["message"])
+        # A receipt is bound to the journal that accepted it. Loading the
+        # current orchestrator may roll over an uncertain original into a new
+        # recovery session; never carry that old receipt across the boundary.
+        receipt_session = str(receipt["session_id"])
+        self.orchestrator_runtime._require_recorded_tool_recovery_safe(receipt_session)
         orchestrator_state = self._load_orchestrator_state()
+        if orchestrator_state.session_id != receipt_session:
+            raise ValueError("Orchestrator receipt belongs to a different session; no automatic replay")
         with session_execution_lock(
             self.orchestrator_runtime.history, orchestrator_state.session_id
         ):
