@@ -821,7 +821,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         # interpret. Answer that common owner status check directly from the
         # durable store so an unavailable backend cannot add seconds of latency.
         active_run = history.read_active_run(session_id)
-        pending = history.list_pending_control_messages(session_id)
+        # Status is read-only. Query the authoritative SQLite control state directly
+        # instead of validating/indexing the complete append-only history first.
+        pending = history._pending_control_snapshot(session_id)
         if active_run is not None:
             try:
                 active_pid = int(active_run.get("pid", 0))
