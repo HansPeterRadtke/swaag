@@ -36,9 +36,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if path == "/v1/chat/completions":
                 if not isinstance(body, dict): raise ValueError("JSON object required")
-                response = self.server.transport.post_generation(
-                    self.server.config, BASE + path, json=body,
+                if body.get("model") != "qwen38-q4-default":
+                    raise ValueError("Unrecognized booked model")
+                stream = self.server.transport.stream(
+                    self.server.config, BASE + path, body,
                     timeout=self.server.generation_timeout)
+                stream.open()
+                try:
+                    stream.raise_for_status()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    for line in stream.iter_lines():
+                        self.wfile.write(line)
+                        self.wfile.write(b"\n")
+                        self.wfile.flush()
+                finally:
+                    stream.close()
+                return
             else:
                 response = self.server.transport.request(
                     self.server.config, method, BASE + path, json=body,

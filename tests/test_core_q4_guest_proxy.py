@@ -8,10 +8,16 @@ class R:
     status_code=200; text='{"ok":true}'
     def raise_for_status(self): pass
     def close(self): pass
+class Stream:
+    status_code=200
+    def open(self): pass
+    def raise_for_status(self): pass
+    def iter_lines(self): yield b"data: {\"ok\":true}"
+    def close(self): pass
 class T:
     def __init__(self): self.calls=[]
     def request(self,c,method,url,**kw): self.calls.append((method,url,kw)); return R()
-    def post_generation(self,c,url,**kw): self.calls.append(('GEN',url,kw)); return R()
+    def stream(self,c,url,payload,**kw): self.calls.append(('GEN',url,payload,kw)); return Stream()
 def run_once(path, method='GET', body=None):
     s=m.http.server.ThreadingHTTPServer(('127.0.0.1',0),m.Handler); s.transport=T(); s.config=object(); s.metadata_timeout=3; s.generation_timeout=7
     t=threading.Thread(target=s.handle_request); t.start()
@@ -26,9 +32,9 @@ def test_metadata_has_no_credential_and_fixed_route():
     assert status==200 and data==b'{"ok":true}'
     assert calls==[('GET',m.BASE+'/v1/models',{'json':None,'timeout':3})]
 def test_generation_uses_booked_transport_not_guest_credential():
-    (status,_),calls=run_once('/v1/chat/completions','POST',{'model':'x','messages':[]})
+    (status,_),calls=run_once('/v1/chat/completions','POST',{'model':'qwen38-q4-default','messages':[]})
     assert status==200 and calls[0][0]=='GEN' and calls[0][1]==m.BASE+'/v1/chat/completions'
-    assert calls[0][2]['timeout']==7
+    assert calls[0][3]['timeout']==7
 def test_query_route_refused():
     import urllib.error
     try: run_once('/v1/models?x=1')
