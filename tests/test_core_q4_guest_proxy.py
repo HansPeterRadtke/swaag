@@ -1,0 +1,36 @@
+import importlib.util, json, threading
+from pathlib import Path
+from urllib.request import Request, urlopen
+
+P=Path(__file__).parents[1]/'scripts/core_q4_guest_proxy.py'
+spec=importlib.util.spec_from_file_location('guest_proxy',P); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+class R:
+    status_code=200; text='{"ok":true}'
+    def raise_for_status(self): pass
+    def close(self): pass
+class T:
+    def __init__(self): self.calls=[]
+    def request(self,c,method,url,**kw): self.calls.append((method,url,kw)); return R()
+    def post_generation(self,c,url,**kw): self.calls.append(('GEN',url,kw)); return R()
+def run_once(path, method='GET', body=None):
+    s=m.http.server.ThreadingHTTPServer(('127.0.0.1',0),m.Handler); s.transport=T(); s.config=object(); s.metadata_timeout=3; s.generation_timeout=7
+    t=threading.Thread(target=s.handle_request); t.start()
+    data=None if body is None else json.dumps(body).encode()
+    req=Request(f'http://127.0.0.1:{s.server_port}{path}',data=data,method=method,headers={'Content-Type':'application/json'})
+    try:
+        with urlopen(req,timeout=2) as r: result=(r.status,r.read())
+    finally: t.join(); s.server_close()
+    return result,s.transport.calls
+def test_metadata_has_no_credential_and_fixed_route():
+    (status,data),calls=run_once('/v1/models')
+    assert status==200 and data==b'{"ok":true}'
+    assert calls==[('GET',m.BASE+'/v1/models',{'json':None,'timeout':3})]
+def test_generation_uses_booked_transport_not_guest_credential():
+    (status,_),calls=run_once('/v1/chat/completions','POST',{'model':'x','messages':[]})
+    assert status==200 and calls[0][0]=='GEN' and calls[0][1]==m.BASE+'/v1/chat/completions'
+    assert calls[0][2]['timeout']==7
+def test_query_route_refused():
+    import urllib.error
+    try: run_once('/v1/models?x=1')
+    except urllib.error.HTTPError as e: assert e.code==403
+    else: raise AssertionError('query accepted')

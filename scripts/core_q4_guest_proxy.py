@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Bounded guest-facing proxy for the enrolled SWAAG-core Q4 transport.
+
+The proxy owns one normal CoreQ4Transport scope.  Guests receive no broker
+credential and can reach only the fixed Q4 metadata/generation routes.
+"""
+from __future__ import annotations
+import argparse, http.server, json
+from importlib import resources
+from urllib.parse import urlsplit
+from swaag.config import load_config
+from swaag.core_q4 import BASE, CoreQ4Transport
+
+_ALLOWED_GET = frozenset({"/v1/models", "/props", "/health", "/v1/health"})
+_ALLOWED_POST = frozenset({"/tokenize", "/apply-template", "/v1/chat/completions"})
+_MAX_BODY = 16 * 1024 * 1024
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "SWAAGCoreQ4GuestProxy/1"
+    def log_message(self, fmt, *args):
+        return
+    def do_GET(self): self._relay("GET")
+    def do_POST(self): self._relay("POST")
+    def _relay(self, method):
+        path = urlsplit(self.path).path
+        if self.path != path or path not in (_ALLOWED_GET if method == "GET" else _ALLOWED_POST):
+            self.send_error(403); return
+        n = int(self.headers.get("Content-Length", "0") or "0")
+        if n < 0 or n > _MAX_BODY:
+            self.send_error(413); return
+        raw = self.rfile.read(n) if n else b""
+        try:
+            body = json.loads(raw) if raw else None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.send_error(400); return
+        try:
+            if path == "/v1/chat/completions":
+                if not isinstance(body, dict): raise ValueError("JSON object required")
+                response = self.server.transport.post_generation(
+                    self.server.config, BASE + path, json=body,
+                    timeout=self.server.generation_timeout)
+            else:
+                response = self.server.transport.request(
+                    self.server.config, method, BASE + path, json=body,
+                    timeout=self.server.metadata_timeout)
+            response.raise_for_status()
+            data = response.text.encode("utf-8")
+        except Exception:
+            self.send_error(502); return
+        finally:
+            if 'response' in locals(): response.close()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers(); self.wfile.write(data)
+
+def serve(host, port, request_key, duration_seconds, metadata_timeout, generation_timeout):
+    with resources.as_file(resources.files("swaag").joinpath("assets/core-q4.toml")) as profile:
+        config = load_config([profile])
+    with CoreQ4Transport(request_key=request_key, duration_seconds=duration_seconds) as transport:
+        server = http.server.ThreadingHTTPServer((host, port), Handler)
+        server.transport, server.config = transport, config
+        server.metadata_timeout, server.generation_timeout = metadata_timeout, generation_timeout
+        try: server.serve_forever()
+        finally: server.server_close()
+
+def main(argv=None):
+    p=argparse.ArgumentParser()
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, required=True)
+    p.add_argument("--request-key", required=True)
+    p.add_argument("--duration-seconds", type=int, default=1800)
+    p.add_argument("--metadata-timeout", type=int, default=30)
+    p.add_argument("--generation-timeout", type=int, default=600)
+    a=p.parse_args(argv)
+    if not (1 <= a.port <= 65535): p.error("invalid port")
+    serve(a.host,a.port,a.request_key,a.duration_seconds,a.metadata_timeout,a.generation_timeout)
+if __name__ == "__main__": main()
