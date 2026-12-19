@@ -2096,6 +2096,32 @@ class AgentRuntime:
                     },
                 )
                 continue
+            # A control can arrive while completion evaluation is in flight.
+            # Never spend another verifier call on a candidate compiled before that
+            # control: reconcile the new authoritative instruction first.  This is
+            # especially important for an explicit stop/finish correction after
+            # externally verified work, where repeated completion reviews otherwise
+            # consume model calls without any possible tool or workspace progress.
+            if self.history.list_pending_control_messages(state.session_id):
+                recovery_feedback = (
+                    "A user control arrived during completion evaluation. The candidate "
+                    "result is provisional; reconcile the pending control before another "
+                    "completion decision."
+                )
+                self.history.record_event(
+                    state,
+                    "completion_rejected",
+                    {
+                        "action_index": action_index,
+                        "reason": recovery_feedback,
+                        "remaining_work": [
+                            "Process every pending user control before completion."
+                        ],
+                        "control_arrived_during_completion": True,
+                    },
+                )
+                continue
+
             if not completion["complete"]:
                 completion_rejections += 1
                 remaining = [str(item).strip() for item in completion.get("remaining_work", []) if str(item).strip()]

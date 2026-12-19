@@ -3119,3 +3119,53 @@ def test_multistep_tool_failure_recovery_preserves_exact_history(make_config) ->
     assert rebuilt.session_id == result.session_id
     assert rebuilt.event_count == len(events)
     assert journal.read_bytes() == exact_before
+
+
+def test_control_arriving_during_completion_is_reconciled_before_second_evaluation(make_config, monkeypatch) -> None:
+    """A stop/finish correction must preempt stale completion-review retry work."""
+    config = make_config(runtime__completion_evaluation_enabled=True,
+                         runtime__max_completion_rejections=3,
+                         model__context_limit=32000)
+    runtime, model = _runtime(make_config, [
+        _action(message="Candidate one."),
+        _action(message="Finished after independent verification."),
+    ])
+    runtime.config.runtime.completion_evaluation_enabled = True
+    runtime.config.runtime.max_completion_rejections = 3
+    state = runtime.create_or_load_session()
+    calls = []
+
+    def evaluate(current, **kwargs):
+        calls.append(kwargs["selected_action"].assistant_message)
+        if len(calls) == 1:
+            runtime.history.enqueue_control_message(
+                current.session_id,
+                "Independent verification passed. Finish now; do not make further tool calls.",
+                source="owner-worker",
+            )
+            runtime.history.record_event(current, "completion_evaluated", {
+                "complete": False,
+                "reason": "stale evaluator wanted another check",
+                "remaining_work": ["check again"],
+            })
+            return {"complete": False, "reason": "stale evaluator wanted another check",
+                    "remaining_work": ["check again"]}
+        runtime.history.record_event(current, "completion_evaluated", {
+            "complete": True, "reason": "verified", "remaining_work": [],
+        })
+        return {"complete": True, "reason": "verified", "remaining_work": []}
+
+    monkeypatch.setattr(runtime, "_evaluate_completion", evaluate)
+    result = runtime.run_turn_in_session(state, "Do the bounded task and finish when verified.")
+
+    assert result.assistant_text == "Finished after independent verification."
+    assert calls == ["Candidate one.", "Finished after independent verification."]
+    assert len(model.requests) == 2
+    events = runtime.history.read_history(state.session_id)
+    interrupted = [event for event in events if event.event_type == "completion_rejected"
+                   and event.payload.get("control_arrived_during_completion") is True]
+    assert len(interrupted) == 1
+    processed = [event for event in events if event.event_type == "control_message_processed"]
+    assert [event.payload["message"] for event in processed] == [
+        "Independent verification passed. Finish now; do not make further tool calls."
+    ]
