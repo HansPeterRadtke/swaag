@@ -1672,9 +1672,13 @@ class RunTestsTool(Tool):
             raise ToolValidationError("run_tests.command must be a non-empty list of strings")
         normalized_command = list(command)
         executable_name = Path(normalized_command[0]).name
-        if executable_name in {"python", "python3"}:
+        if normalized_command[0] in {"python", "python3"}:
+            # Bare interpreter names are tied to the installed SWAAG runtime,
+            # but an explicit path selects a deliberate project test environment.
+            # Rewriting /path/to/venv/bin/python to sys.executable makes an
+            # otherwise available pytest installation appear missing.
             normalized_command[0] = sys.executable
-        elif executable_name in {"pytest", "py.test"}:
+        elif normalized_command[0] in {"pytest", "py.test"}:
             normalized_command = [sys.executable, "-m", "pytest", *normalized_command[1:]]
         return {"command": normalized_command, "background": bool(raw_input.get("background", False))}
 

@@ -802,6 +802,19 @@ def test_run_tests_tool_normalizes_bare_pytest_to_current_python() -> None:
     assert validated["command"] == [sys.executable, "-m", "pytest", "test_sample.py", "-q"]
 
 
+def test_run_tests_preserves_explicit_project_python_and_pytest_paths() -> None:
+    tool = RunTestsTool()
+    python = "/project/.venv/bin/python"
+    pytest = "/project/.venv/bin/pytest"
+    assert tool.validate({"command": [python, "-m", "pytest", "-q"]})["command"] == [
+        python, "-m", "pytest", "-q",
+    ]
+    assert tool.validate({"command": [pytest, "-q"]})["command"] == [pytest, "-q"]
+    assert tool.validate({"command": ["python3", "-m", "pytest"]})["command"] == [
+        sys.executable, "-m", "pytest",
+    ]
+
+
 def test_read_text_rejects_explicit_path_with_stale_reader_id() -> None:
     with pytest.raises(ToolValidationError, match="exactly one"):
         ReadTextTool().validate({"path": "policy.md", "reader_id": "stale_reader", "chunk_chars": 100})
