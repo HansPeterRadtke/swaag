@@ -12,7 +12,8 @@ from swaag.config import load_config
 from swaag.core_q4 import BASE, CoreQ4Transport
 
 _ALLOWED_GET = frozenset({"/v1/models", "/props", "/health", "/v1/health"})
-_ALLOWED_POST = frozenset({"/tokenize", "/apply-template", "/v1/chat/completions"})
+_ALLOWED_POST = frozenset({"/tokenize", "/apply-template", "/v1/tokenize", "/v1/apply-template", "/v1/chat/completions"})
+_BACKEND_PATH = {"/v1/tokenize": "/tokenize", "/v1/apply-template": "/apply-template"}
 _MAX_BODY = 16 * 1024 * 1024
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -55,8 +56,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     stream.close()
                 return
             else:
+                backend_path = _BACKEND_PATH.get(path, path)
                 response = self.server.transport.request(
-                    self.server.config, method, BASE + path, json=body,
+                    self.server.config, method, BASE + backend_path, json=body,
                     timeout=self.server.metadata_timeout)
             response.raise_for_status()
             data = response.text.encode("utf-8")

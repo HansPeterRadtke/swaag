@@ -40,3 +40,7 @@ def test_query_route_refused():
     try: run_once('/v1/models?x=1')
     except urllib.error.HTTPError as e: assert e.code==403
     else: raise AssertionError('query accepted')
+def test_versioned_tokenize_maps_to_backend_route():
+    (status,_),calls=run_once('/v1/tokenize','POST',{'content':'hi'})
+    assert status==200
+    assert calls==[('POST',m.BASE+'/tokenize',{'json':{'content':'hi'},'timeout':3})]
