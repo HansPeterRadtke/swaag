@@ -9399,9 +9399,16 @@ class AgentRuntime:
                 if not semantic_summary_text:
                     raise ValueError("summary must not be empty")
                 source_text = self.prompts.render_messages(source_messages)
-                verbatim_spans = self._validated_verbatim_spans(
-                    payload.get("verbatim_spans", []), source_text=source_text
-                )
+                try:
+                    verbatim_spans = self._validated_verbatim_spans(
+                        payload.get("verbatim_spans", []), source_text=source_text
+                    )
+                except ValueError:
+                    # A semantic summary is model-derived.  Never accept invented
+                    # verbatim evidence, but do not let one invalid candidate abort
+                    # the turn either: leave authoritative history untouched and
+                    # try the next bounded compaction candidate.
+                    continue
                 summary_text = self._merge_summary_verbatim_spans(
                     semantic_summary_text, verbatim_spans
                 )

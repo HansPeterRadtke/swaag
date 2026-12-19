@@ -562,6 +562,49 @@ def test_history_compaction_skips_output_exhausted_candidate_without_mutating_hi
 
 
 
+def test_history_compaction_skips_summary_with_invented_verbatim_span_without_mutating_history(
+    make_config,
+) -> None:
+    calls = {"summary": 0}
+
+    def response(payload: dict[str, Any]) -> str:
+        if payload["contract"] == "history_compaction_selection":
+            return json.dumps(
+                {"criticality": "ordinary", "reason_code": "current_direction", "projection": ""}
+            )
+        if payload["contract"] == "history_verbatim_selection":
+            return json.dumps({"selected_line_ids": [], "reason": "none"})
+        assert payload["contract"] == "summary"
+        calls["summary"] += 1
+        return json.dumps(
+            {
+                "summary": "Model-derived summary.",
+                "preserve_recent_messages": 0,
+                "verbatim_spans": ["invented exact quote that is absent"],
+            }
+        )
+
+    client = FakeModelClient([response for _ in range(256)])
+    runtime = AgentRuntime(make_config(model__context_limit=32_000), model_client=client)
+    state = runtime.create_or_load_session()
+    for role, content in (
+        ("user", "alpha " * 500),
+        ("assistant", "beta " * 500),
+        ("user", "gamma " * 500),
+        ("assistant", "delta " * 500),
+    ):
+        runtime._record_message(state, Message(role=role, content=content, created_at="t"))
+    before = [(m.role, m.content) for m in state.messages]
+
+    assert runtime._compact_once(state) is False
+    assert calls["summary"] > 1
+    assert [(m.role, m.content) for m in state.messages] == before
+    assert not any(
+        event.event_type == "history_compressed"
+        for event in runtime.history.read_history(state.session_id)
+    )
+
+
 def test_summary_structured_output_reserve_accounts_for_exact_spans() -> None:
     assert AgentRuntime._summary_structured_output_reserve(
         target_summary_tokens=230, source_tokens=500
