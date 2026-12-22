@@ -44,3 +44,31 @@ def test_versioned_tokenize_maps_to_backend_route():
     (status,_),calls=run_once('/v1/tokenize','POST',{'content':'hi'})
     assert status==200
     assert calls==[('POST',m.BASE+'/tokenize',{'json':{'content':'hi'},'timeout':3})]
+
+
+def test_transient_model_read_retries_once_with_smaller_budget():
+    from unittest.mock import Mock, patch
+    server = Mock(metadata_timeout=8)
+    err = m.ModelQ4MetadataError(method="GET", path="/v1/models", reason_code="transport_connection_interrupted")
+    server.transport.request.side_effect = [err, R()]
+    with patch.object(m.time, "sleep"):
+        assert m.metadata(server, "GET", "/v1/models", None).status_code == 200
+    assert server.transport.request.call_count == 2
+    assert server.transport.request.call_args.kwargs["timeout"] < 8
+
+
+def test_no_retry_of_post_denial_or_exhausted_budget():
+    from unittest.mock import Mock
+    import pytest
+    for method, path, reason, budget in [
+        ("POST", "/tokenize", "transport_timeout", 30),
+        ("GET", "/v1/models", "service_http_refused", 30),
+        ("GET", "/v1/models", "active_booking_required", 30),
+        ("GET", "/v1/models", "transport_timeout", 1),
+    ]:
+        server = Mock(metadata_timeout=budget)
+        server.transport.request.side_effect = m.ModelQ4MetadataError(
+            method=method, path=path, reason_code=reason)
+        with pytest.raises(m.ModelQ4MetadataError):
+            m.metadata(server, method, path, None)
+        assert server.transport.request.call_count == 1

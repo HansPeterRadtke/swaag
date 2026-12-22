@@ -5,16 +5,40 @@ The proxy owns one normal CoreQ4Transport scope.  Guests receive no broker
 credential and can reach only the fixed Q4 metadata/generation routes.
 """
 from __future__ import annotations
-import argparse, http.server, json
+import argparse, http.server, json, time
 from importlib import resources
 from urllib.parse import urlsplit
 from swaag.config import load_config
+from swaag.model import ModelQ4MetadataError
 from swaag.core_q4 import BASE, CoreQ4Transport
 
 _ALLOWED_GET = frozenset({"/v1/models", "/props", "/health", "/v1/health"})
 _ALLOWED_POST = frozenset({"/tokenize", "/apply-template", "/v1/tokenize", "/v1/apply-template", "/v1/chat/completions"})
 _BACKEND_PATH = {"/v1/tokenize": "/tokenize", "/v1/apply-template": "/apply-template"}
 _MAX_BODY = 16 * 1024 * 1024
+
+def metadata(server, method, path, body):
+    """Retry one transient read through the same admission and deadline."""
+    deadline = time.monotonic() + server.metadata_timeout
+    try:
+        return server.transport.request(server.config, method, BASE + path,
+                                        json=body, timeout=server.metadata_timeout)
+    except ModelQ4MetadataError as exc:
+        transient = exc.reason_code in {
+            "transport_connection_interrupted", "transport_timeout",
+            "transport_connection_refused", "transport_unreachable",
+            "service_response_unverified", "control_unverified",
+        } or (exc.reason_code == "service_http_refused" and exc.http_status in (502, 503, 504))
+        if (method != "GET" or path not in _ALLOWED_GET or body is not None
+                or not transient or deadline - time.monotonic() < 2):
+            raise
+        time.sleep(0.5)
+        remaining = int(deadline - time.monotonic())
+        if remaining < 1:
+            raise
+        return server.transport.request(server.config, method, BASE + path,
+                                        json=None, timeout=remaining)
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "SWAAGCoreQ4GuestProxy/1"
@@ -57,9 +81,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             else:
                 backend_path = _BACKEND_PATH.get(path, path)
-                response = self.server.transport.request(
-                    self.server.config, method, BASE + backend_path, json=body,
-                    timeout=self.server.metadata_timeout)
+                response = metadata(self.server, method, backend_path, body)
             response.raise_for_status()
             data = response.text.encode("utf-8")
         except Exception:
