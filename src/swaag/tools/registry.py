@@ -332,6 +332,13 @@ class ToolRegistry:
             # must remain on the runtime thread for cancellation and durable events.
             if before_dispatch is not None:
                 before_dispatch()
+            # Caller-managed timeouts still execute real stateful effects.
+            # Persist the same write-ahead intent as the threaded path before
+            # entering the tool; otherwise a process death after the effect
+            # but before its result silently permits an unsafe replay.
+            kind = tool.effective_kind(invocation.validated_input)
+            if kind in {"stateful", "side_effect"} and before_effectful_threaded_submit is not None:
+                before_effectful_threaded_submit(kind)
             result = tool.execute(invocation.validated_input, context)
             if not isinstance(result, ToolExecutionResult):
                 raise TypeError(f"Tool {tool.name} returned invalid result type: {type(result).__name__}")

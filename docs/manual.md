@@ -83,6 +83,16 @@ is accurate. Keep test sessions and logs in an isolated private runtime root.
 
 External tools are configured separately. MCP and other external catalogs are schema-discovered and semantically selected, but missing optional Layer 3 systems do not make the core unhealthy. Shell can be a host-dependent fallback when permitted without turning invoked programs into SWAAG dependencies.
 
+Stateful and side-effect tools must write a durable dispatch intent before
+entering their callable, including tools that manage their own execution
+timeout instead of using the controller's thread pool. An interrupted tool
+with a committed intent but no matching terminal receipt is uncertain and
+cannot be replayed automatically, even if a partial output artifact exists.
+Inspect and independently reconcile the original effect; do not treat an
+artifact as a completed tool receipt. The regression
+`tests/test_effectful_tool_dispatch_recovery.py` covers the caller-managed
+interruption boundary and refusal to append twice.
+
 Queued voice operations retain an authoritative cancellation receipt. A
 concurrent voice worker may withdraw the same pending control before the
 request-side cancel call finishes; the API may acknowledge cancellation only

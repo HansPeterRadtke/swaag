@@ -182,7 +182,8 @@ def test_no_threaded_effect_intent_outside_admitted_boundary(make_config,tmp_pat
     runtime,_=runtime_for(make_config,tool,cfg=cfg)
     result=runtime.execute_tool_once(tool.name,{})
     events=runtime.history.read_history(result.session_id)
-    assert not any(e.type=="tool_dispatch_intent" for e in events)
+    intents = [e for e in events if e.type=="tool_dispatch_intent"]
+    assert len(intents) == (1 if mode == "caller_managed" else 0)
     assert not runtime.history.has_unresolved_tool_effect(result.session_id)
     if mode in ("invalid","denied"):
         assert result.error is not None and tool.calls==0
@@ -287,3 +288,24 @@ def test_orchestrator_does_not_dispatch_fast_reply_after_unpaired_effect(make_co
         assert not client.requests and journal(runtime,state.session_id).read_bytes()==before
         assert [x["control_id"] for x in runtime.history.list_pending_control_messages(state.session_id)]==["fixture_pending"]
     finally:service.close()
+
+
+@pytest.mark.parametrize("kind", ["stateful", "side_effect"])
+def test_caller_managed_tool_interruption_fences_real_effect(make_config, tmp_path, monkeypatch, kind):
+    """An unbounded/caller-managed tool must journal intent before its effect."""
+    path = tmp_path / "caller-managed-effect.txt"
+    tool = AppendFixture(path, kind=kind, timeout=None)
+    runtime, _ = runtime_for(make_config, tool)
+    sid = runtime.create_or_load_session().session_id
+    interrupt_result(runtime, sid, tool, monkeypatch)
+    assert path.read_bytes() == b"one actual private fixture effect\n"
+    events = runtime.history.read_history(sid)
+    assert [e.type for e in events if e.type == "tool_dispatch_intent"] == ["tool_dispatch_intent"]
+    assert runtime.history.has_unresolved_tool_effect(sid)
+    before = journal(runtime, sid).read_bytes()
+    fresh, _ = runtime_for(make_config, tool, cfg=runtime.config)
+    with pytest.raises(ValueError, match="uncertain original tool effect"):
+        fresh.execute_tool_once(tool.name, {}, session_id=sid)
+    assert tool.calls == 1
+    assert path.read_bytes() == b"one actual private fixture effect\n"
+    assert journal(fresh, sid).read_bytes() == before
