@@ -59,14 +59,16 @@ def verify(input_csv: Path, output_csv: Path, history_jsonl: Path) -> dict:
     selected_actions = [x for x in events if x["type"] == "agent_action_selected"]
     pending_actions = []
     last_response_sequence = 0
+    last_selected_response_sequence = 0
     dispatched = []
     for event in events:
         kind = event["type"]
         if kind == "model_response_received":
             last_response_sequence = event["sequence"]
         elif kind == "agent_action_selected":
-            if event["sequence"] <= last_response_sequence:
-                raise ValueError("action not preceded by a model response")
+            if last_response_sequence <= last_selected_response_sequence:
+                raise ValueError("action not preceded by a fresh model response")
+            last_selected_response_sequence = last_response_sequence
             if pending_actions:
                 raise ValueError("new action before previous tool dispatch completed")
             tool_calls = event["payload"].get("action", {}).get("tool_calls", [])

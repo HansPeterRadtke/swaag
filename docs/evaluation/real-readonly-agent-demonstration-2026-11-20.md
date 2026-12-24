@@ -246,3 +246,12 @@ successful correction. Never replay an uncertain action.
 The original live commands, two separate console logs,
 source files, actual result and independent verdict are
 retained in the private recorded evidence directory.
+
+December 24 verifier regression: `scripts/demos/verify_autonomous_csv_evidence.py`
+now requires a *fresh, preceding* `model_response_received` for each
+`agent_action_selected`. A prior version accepted a hash-valid but temporally
+forged trace with the first selected action placed immediately before its
+model response. The original 358-event real acceptance still verifies, while
+the reordered-action negative case is rejected. This strengthens evidence
+validation; it does not constitute a new model execution or alter the original
+artifact.
