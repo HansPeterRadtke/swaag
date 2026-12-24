@@ -89,7 +89,10 @@ timeout instead of using the controller's thread pool. An interrupted tool
 with a committed intent but no matching terminal receipt is uncertain and
 cannot be replayed automatically, even if a partial output artifact exists.
 Inspect and independently reconcile the original effect; do not treat an
-artifact as a completed tool receipt. The regression
+artifact as a completed tool receipt. Legacy caller-managed histories without
+a dispatch intent are also fenced when an output artifact follows a tool call
+with no matching terminal receipt; the artifact establishes execution, not
+successful completion or safe replay. The regression
 `tests/test_effectful_tool_dispatch_recovery.py` covers the caller-managed
 interruption boundary and refusal to append twice.
 

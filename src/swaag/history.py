@@ -101,7 +101,7 @@ _RECOVERY_EVENT_TYPES = frozenset({
     "model_call_replay_invalidated", "orchestrator_interaction_unavailable",
     "turn_started", "turn_finished", "turn_cancelled", "control_message_processed",
     "tool_called", "tool_dispatch_intent", "tool_result", "tool_error",
-    "tool_effect_verification_failed",
+    "tool_effect_verification_failed", "artifact_created",
 })
 _RECOVERY_KEYS = (
     "call_id", "attempt", "dispatch_attempt", "preemption_id", "request_sha256",
@@ -1897,6 +1897,23 @@ class HistoryStore:
                 return True
             intents[call_id] = (row.ref.sequence, name, tool_kind, provider)
         if not intents:
+            # Older caller-managed tools had no write-ahead intent. A
+            # tool_called record alone is not evidence of dispatch: permission
+            # and input validation may still reject it. However, an artifact
+            # produced after an unmatched call proves the tool crossed into
+            # execution. Fail closed rather than silently replaying that
+            # historical effect when its terminal receipt was lost.
+            dangling: set[str] = set()
+            for row in rows:
+                kind, payload = row.ref.event_type, row.payload()
+                if kind == "tool_called":
+                    call_id = payload.get("call_id")
+                    if isinstance(call_id, str) and call_id:
+                        dangling.add(call_id)
+                elif kind in {"tool_result", "tool_error"}:
+                    dangling.discard(payload.get("call_id"))
+                elif kind == "artifact_created" and dangling:
+                    return True
             return False
         called: set[str] = set()
         resolved: set[str] = set()

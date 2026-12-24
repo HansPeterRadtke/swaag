@@ -309,3 +309,39 @@ def test_caller_managed_tool_interruption_fences_real_effect(make_config, tmp_pa
     assert tool.calls == 1
     assert path.read_bytes() == b"one actual private fixture effect\n"
     assert journal(fresh, sid).read_bytes() == before
+
+
+def test_legacy_artifact_after_unfinished_call_fences_replay(make_config):
+    """Historical caller-managed tool output without a receipt is uncertain."""
+    from swaag.types import SessionState
+    runtime, _ = runtime_for(make_config, AppendFixture(None))
+    sid = runtime.create_or_load_session().session_id
+    state = runtime.history.load_session(sid)
+    runtime.history.record_event(state, "tool_called", {
+        "call_id": "legacy-artifact-call", "tool_name": "agent_workspace", "tool_input": {}
+    })
+    assert not runtime.history.has_unresolved_tool_effect(sid)
+    runtime.history.record_event(state, "artifact_created", {
+        "artifact_id": "legacy-output", "kind": "agent_workspace_stdout",
+        "path": "/private/legacy-output", "sha256": "0" * 64,
+    })
+    assert runtime.history.has_unresolved_tool_effect(sid)
+    with pytest.raises(ValueError, match="uncertain original tool effect"):
+        runtime.execute_tool_once("append_fixture", {}, session_id=sid)
+
+
+def test_legacy_artifact_after_resolved_call_does_not_fence(make_config):
+    runtime, _ = runtime_for(make_config, AppendFixture(None))
+    sid = runtime.create_or_load_session().session_id
+    state = runtime.history.load_session(sid)
+    runtime.history.record_event(state, "tool_called", {
+        "call_id": "legacy-completed", "tool_name": "agent_workspace", "tool_input": {}
+    })
+    runtime.history.record_event(state, "tool_result", {
+        "call_id": "legacy-completed", "tool_name": "agent_workspace", "output": "ok"
+    })
+    runtime.history.record_event(state, "artifact_created", {
+        "artifact_id": "legacy-output", "kind": "agent_workspace_stdout",
+        "path": "/private/legacy-output", "sha256": "0" * 64,
+    })
+    assert not runtime.history.has_unresolved_tool_effect(sid)
