@@ -71,6 +71,12 @@ def test_install_runtime_fails_closed_on_actual_preflight_exit(
     )
     uv.chmod(0o700)
     target = tmp_path / "owned-test-runtime"
+    runtime_lib = target / "runtime-lib"
+    runtime_lib.mkdir(parents=True)
+    # The production installer requires a private SQLite library before it runs
+    # the installed-package preflight. The fake interpreter reports the
+    # capability values, so a readable placeholder is sufficient here.
+    (runtime_lib / "libsqlite3.so.0").write_bytes(b"fixture-runtime-sqlite")
     env = os.environ.copy()
     env.update({
         "UV_BIN": str(uv),
