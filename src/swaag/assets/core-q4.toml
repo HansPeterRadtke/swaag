@@ -24,3 +24,8 @@ llama_cpp_idle_slot_wait_seconds = 0.0
 
 [context]
 allow_estimate_fallback = false
+
+[tools]
+# The enrolled owner-scoped Q4 core acceptance profile is authorized to perform
+# real computer tasks and create verified project artifacts. Generic defaults remain side-effect-disabled.
+allow_side_effect_tools = true

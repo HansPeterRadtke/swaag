@@ -117,6 +117,7 @@ def test_packaged_profile_requires_explicit_scope():
     p = Path(__file__).resolve().parents[1] / "src/swaag/assets/core-q4.toml"
     cfg = load_config([p], env={})
     assert cfg.model.core_q4_required and not cfg.context.allow_estimate_fallback
+    assert cfg.tools.allow_side_effect_tools is True
     with pytest.raises(ModelBackendSlotAdmissionError, match="requires the enrolled"):
         LlamaCppClient(cfg)
 
