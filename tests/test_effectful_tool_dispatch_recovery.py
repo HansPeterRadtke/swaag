@@ -316,14 +316,14 @@ def test_legacy_artifact_after_unfinished_call_fences_replay(make_config):
     from swaag.types import SessionState
     runtime, _ = runtime_for(make_config, AppendFixture(None))
     sid = runtime.create_or_load_session().session_id
-    state = runtime.history.load_session(sid)
+    state = runtime.create_or_load_session(sid)
     runtime.history.record_event(state, "tool_called", {
         "call_id": "legacy-artifact-call", "tool_name": "agent_workspace", "tool_input": {}
     })
     assert not runtime.history.has_unresolved_tool_effect(sid)
     runtime.history.record_event(state, "artifact_created", {
         "artifact_id": "legacy-output", "kind": "agent_workspace_stdout",
-        "path": "/private/legacy-output", "sha256": "0" * 64,
+        "path": "/private/legacy-output", "size_chars": 0, "sha256": "0" * 64,
     })
     assert runtime.history.has_unresolved_tool_effect(sid)
     with pytest.raises(ValueError, match="uncertain original tool effect"):
@@ -333,15 +333,16 @@ def test_legacy_artifact_after_unfinished_call_fences_replay(make_config):
 def test_legacy_artifact_after_resolved_call_does_not_fence(make_config):
     runtime, _ = runtime_for(make_config, AppendFixture(None))
     sid = runtime.create_or_load_session().session_id
-    state = runtime.history.load_session(sid)
+    state = runtime.create_or_load_session(sid)
     runtime.history.record_event(state, "tool_called", {
         "call_id": "legacy-completed", "tool_name": "agent_workspace", "tool_input": {}
     })
     runtime.history.record_event(state, "tool_result", {
-        "call_id": "legacy-completed", "tool_name": "agent_workspace", "output": "ok"
+        "call_id": "legacy-completed", "tool_name": "agent_workspace",
+        "raw_input": {}, "validated_input": {}, "output": "ok"
     })
     runtime.history.record_event(state, "artifact_created", {
         "artifact_id": "legacy-output", "kind": "agent_workspace_stdout",
-        "path": "/private/legacy-output", "sha256": "0" * 64,
+        "path": "/private/legacy-output", "size_chars": 0, "sha256": "0" * 64,
     })
     assert not runtime.history.has_unresolved_tool_effect(sid)
