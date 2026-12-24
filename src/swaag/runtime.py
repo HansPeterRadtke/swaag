@@ -1111,6 +1111,8 @@ class AgentRuntime:
         identical_tool_failures: dict[str, int] = {}
         completion_rejections = 0
         redundant_discovery_cycles = 0
+        last_successful_tool_signature: str | None = None
+        repeated_successful_tool_calls = 0
 
         while True:
             mechanical_attempt += 1
@@ -1648,6 +1650,32 @@ class AgentRuntime:
                             pending_payloads=pending_during_action,
                         )
                         break
+                    current_tool_signature = stable_json_dumps({
+                        "tool": tool_call.tool_name,
+                        "input": tool_call.arguments,
+                    }, indent=None)
+                    if current_tool_signature == last_successful_tool_signature:
+                        if repeated_successful_tool_calls >= 2:
+                            recovery_feedback = (
+                                f"The exact same successful {tool_call.tool_name!r} invocation has already "
+                                "been executed twice with unchanged arguments. Do not execute it again "
+                                "unless the relevant state has materially changed. Use the existing exact "
+                                "tool result and choose the next required capability, or finish from evidence."
+                            )
+                            self.history.record_event(
+                                state,
+                                "agent_action_rejected",
+                                {
+                                    "action_index": action_index,
+                                    "validation_attempt": 0,
+                                    "reason": "repeated_successful_tool_invocation",
+                                    "tool_name": tool_call.tool_name,
+                                    "attempt": repeated_successful_tool_calls + 1,
+                                },
+                            )
+                            break
+                    else:
+                        repeated_successful_tool_calls = 0
                     client_delegated_spec = client_delegated_by_name.get(tool_call.tool_name)
                     if client_delegated_spec is not None:
                         if delegated_catalog is None:
@@ -1820,6 +1848,11 @@ class AgentRuntime:
                         )
                     if result is not None:
                         tool_results.append(result)
+                        if current_tool_signature == last_successful_tool_signature:
+                            repeated_successful_tool_calls += 1
+                        else:
+                            last_successful_tool_signature = current_tool_signature
+                            repeated_successful_tool_calls = 1
                         if tool_call.tool_name == "load_tools":
                             newly_loaded = [
                                 str(name)

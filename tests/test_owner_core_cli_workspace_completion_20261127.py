@@ -466,3 +466,30 @@ def test_explicit_directory_cannot_be_replaced_by_stale_history(make_config, tmp
     assert calls == [str(requested)]
     assert 'Found the requested file.' in result.assistant_text
     assert len(model.requests) >= 2
+
+
+def test_repeated_successful_identical_tool_call_is_rejected_without_third_execution(make_config):
+    config = make_config(
+        model__context_limit=32000,
+        tools__staged_discovery=False,
+        runtime__max_turn_actions=8,
+    )
+    repeat = _action(tool_calls=[("calculator", {"expression": "1+1"})], continue_loop=True)
+    runtime, model = _model_runtime(
+        config,
+        [repeat, repeat, repeat, _action(message="The repeated calculation was blocked; continuing from the recorded result.")],
+    )
+    result = runtime.run_turn("Calculate 1+1 and continue working without looping.")
+    assert result.assistant_text.startswith("The repeated calculation was blocked")
+    assert len(model.requests) == 4
+    assert len(result.tool_results) == 2
+    assert [item.output["result"] for item in result.tool_results] == [2, 2]
+    events = runtime.history.read_history(result.session_id)
+    assert sum(e.event_type == "tool_called" for e in events) == 2
+    rejected = [
+        e.payload for e in events
+        if e.event_type == "agent_action_rejected"
+        and e.payload.get("reason") == "repeated_successful_tool_invocation"
+    ]
+    assert [item["attempt"] for item in rejected] == [3]
+    assert sum(e.event_type == "turn_finished" for e in events) == 1
