@@ -662,7 +662,10 @@ def test_booked_metadata_failure_diagnostics_are_safe_and_no_generation_follows(
             assert e.control_observation.transport_elapsed_seconds >= 0
         else:
             assert e.control_observation is None
-        assert t.booking.calls==[("GET","/props",None)]
+        expected_calls = ([("GET","/props",None)] * 3
+                          if reason == "control_unverified" else
+                          [("GET","/props",None)])
+        assert t.booking.calls==expected_calls
     assert t.booking.closed==1 and current_transport() is None
 
 

@@ -143,7 +143,10 @@ def test_failed_initial_metadata_has_final_receipt_without_task(
     assert r["booking_id"] == h.id and r["generation"] == 1
     assert r["release_state"] == release
     assert r["lease_terminal_observed"] is (release == "released")
-    assert h.closed == 1 and h.calls == [("GET", "/props", None)]
+    expected_calls = ([('GET', '/props', None)] * 3
+                      if kind == "control_timeout" else
+                      [('GET', '/props', None)])
+    assert h.closed == 1 and h.calls == expected_calls
 
 
 @pytest.mark.parametrize("admission,reason,terminal,release", [

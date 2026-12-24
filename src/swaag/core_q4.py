@@ -774,30 +774,49 @@ class CoreQ4Transport:
                 stamp = time.monotonic_ns()
                 attempt = _MetadataAttempt(stamp, lock_acquired - lock_started)
                 local.attempt = attempt
-            try:
-                with self.booking.response(path, body, method=method, timeout=seconds) as response:
+            metadata_control_retries = 2
+            retry_index = 0
+            while True:
+                attempt = None
+                if scopes:
+                    stamp = time.monotonic_ns()
+                    attempt = _MetadataAttempt(stamp, lock_acquired - lock_started)
+                    local.attempt = attempt
+                try:
+                    with self.booking.response(path, body, method=method, timeout=seconds) as response:
+                        if attempt is not None:
+                            attempt.response_ns = time.monotonic_ns()
+                        raw = response.read(MAX_METADATA_BYTES + 1)
+                        if len(raw) > MAX_METADATA_BYTES:
+                            raise ModelQ4MetadataError(method=method, path=path,
+                                                       reason_code="metadata_response_too_large")
+                        buffered = _Buffered(raw, response.status, method, path)
                     if attempt is not None:
-                        attempt.response_ns = time.monotonic_ns()
-                    raw = response.read(MAX_METADATA_BYTES + 1)
-                    if len(raw) > MAX_METADATA_BYTES:
-                        raise ModelQ4MetadataError(method=method, path=path,
-                                                   reason_code="metadata_response_too_large")
-                    buffered = _Buffered(raw, response.status, method, path)
-                if attempt is not None:
-                    attempt.completed = True
-                return buffered
-            except ModelQ4MetadataError:
-                raise
-            except Exception as exc:
-                raise _metadata_failure(
-                    exc, method, path, elapsed_seconds=round(time.monotonic() - started, 6),
-                ) from None
-            finally:
-                if attempt is not None:
-                    end = time.monotonic_ns()
-                    local.attempt = previous_attempt
-                    for scope in scopes:
-                        scope.record(method, path, attempt, end)
+                        attempt.completed = True
+                    return buffered
+                except ModelQ4MetadataError as exc:
+                    if (self.managed_bundle is None
+                            and exc.reason_code == "control_unverified"
+                            and retry_index < metadata_control_retries):
+                        retry_index += 1
+                        continue
+                    raise
+                except Exception as exc:
+                    failure = _metadata_failure(
+                        exc, method, path, elapsed_seconds=round(time.monotonic() - started, 6),
+                    )
+                    if (self.managed_bundle is None
+                            and failure.reason_code == "control_unverified"
+                            and retry_index < metadata_control_retries):
+                        retry_index += 1
+                        continue
+                    raise failure from None
+                finally:
+                    if attempt is not None:
+                        end = time.monotonic_ns()
+                        local.attempt = previous_attempt
+                        for scope in scopes:
+                            scope.record(method, path, attempt, end)
 
     @staticmethod
     def _encode(value):

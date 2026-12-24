@@ -108,6 +108,47 @@ def test_booked_render_brackets_tokenization_once_and_dispatch_reads_fresh(make_
             c.verify_booked_dispatch(p,h,report,request)
 
 
+def test_transient_metadata_control_failure_is_retried(make_config):
+    class FlakyMetadata(MetadataOnly):
+        failed=False
+        @contextlib.contextmanager
+        def response(self,path,body=None,*,method,timeout):
+            if path == "/apply-template" and not self.failed:
+                self.failed=True
+                self.calls.append((method,path))
+                raise RuntimeError("control_unverified")
+            with super().response(path,body,method=method,timeout=timeout) as response:
+                yield response
+    with CoreQ4Transport(factory=FlakyMetadata) as t:
+        c=LlamaCppClient(profile(make_config))
+        rendering=c.render_chat_prompt(MESSAGES)
+        assert rendering["input_token_count"] == "3"
+        assert t.booking.calls == [
+            ("GET", "/v1/models"), ("GET", "/props"),
+            ("POST", "/apply-template"), ("POST", "/apply-template"),
+            ("POST", "/tokenize"),
+        ]
+
+def test_persistent_metadata_control_failure_stays_terminal(make_config):
+    class AlwaysFlaky(MetadataOnly):
+        @contextlib.contextmanager
+        def response(self,path,body=None,*,method,timeout):
+            if path == "/apply-template":
+                self.calls.append((method,path))
+                raise RuntimeError("control_unverified")
+            with super().response(path,body,method=method,timeout=timeout) as response:
+                yield response
+    with CoreQ4Transport(factory=AlwaysFlaky) as t:
+        c=LlamaCppClient(profile(make_config))
+        with pytest.raises(ModelQ4MetadataError,match="control_unverified"):
+            c.render_chat_prompt(MESSAGES)
+        assert t.booking.calls == [
+            ("GET", "/v1/models"), ("GET", "/props"),
+            ("POST", "/apply-template"), ("POST", "/apply-template"),
+            ("POST", "/apply-template"),
+        ]
+
+
 def test_render_does_not_repeat_booked_metadata_between_turns(make_config):
     with CoreQ4Transport(factory=MetadataOnly) as t:
         c=LlamaCppClient(profile(make_config))
