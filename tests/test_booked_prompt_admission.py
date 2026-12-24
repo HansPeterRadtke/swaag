@@ -87,7 +87,6 @@ def test_booked_render_brackets_tokenization_once_and_dispatch_reads_fresh(make_
         assert t.booking.calls == [
             ("GET", "/v1/models"), ("GET", "/props"),
             ("POST", "/apply-template"), ("POST", "/tokenize"),
-            ("GET", "/props"), ("GET", "/v1/models"),
         ]
         p, h = rendering["prompt"], rendering["prompt_protocol_sha256"]
         assert rendering["input_token_count"] == "3"
@@ -96,61 +95,67 @@ def test_booked_render_brackets_tokenization_once_and_dispatch_reads_fresh(make_
                    fits=True,exact=True,breakdown=[])
         request = c.build_completion_request(p,max_tokens=32,contract=CONTRACT,messages=MESSAGES)
         c.verify_booked_prompt_accounting(p,h,report)
-        assert len(t.booking.calls)==6
+        assert len(t.booking.calls)==4
         c.verify_booked_dispatch(p,h,report,request)
-        assert t.booking.calls[6:]==[("GET","/v1/models"),("GET","/props")]
-        # A new rendering is never admitted on an old observation.
+        assert t.booking.calls[4:]==[("GET","/v1/models"),("GET","/props")]
+        # A subsequent rendering reuses the last dispatch-verified metadata
+        # snapshot and performs only native apply-template/tokenize work.
         t.booking.count=7
         fresh=c.render_chat_prompt(MESSAGES)
         assert fresh["input_token_count"]=="7"
-        assert t.booking.calls[8:]==t.booking.calls[:6]
+        assert t.booking.calls[6:]==[("POST","/apply-template"),("POST","/tokenize")]
         with pytest.raises(ModelQ4MetadataError,match="metadata_token_budget_changed"):
             c.verify_booked_dispatch(p,h,report,request)
-        assert len(t.booking.calls)==14
 
 
-@pytest.mark.parametrize("phase", range(6))
-def test_every_bookend_transport_failure_invalidates_prior_render(make_config, phase):
+def test_render_does_not_repeat_booked_metadata_between_turns(make_config):
+    with CoreQ4Transport(factory=MetadataOnly) as t:
+        c=LlamaCppClient(profile(make_config))
+        first=c.render_chat_prompt(MESSAGES)
+        report=BudgetReport(context_limit=16384,input_tokens=3,reserved_response_tokens=32,
+                           safety_margin_tokens=16,required_tokens=51,non_context_tokens=0,
+                           fits=True,exact=True,breakdown=[])
+        request=c.build_completion_request(first["prompt"],max_tokens=32,contract=CONTRACT,messages=MESSAGES)
+        c.verify_booked_dispatch(first["prompt"],first["prompt_protocol_sha256"],report,request)
+        before=len(t.booking.calls)
+        second=c.render_chat_prompt(MESSAGES)
+        assert second["prompt_protocol_sha256"]==first["prompt_protocol_sha256"]
+        assert t.booking.calls[before:]==[("POST","/apply-template"),("POST","/tokenize")]
+
+def test_failed_fresh_dispatch_clears_cached_booked_metadata(make_config):
     class FaultAtRequest(MetadataOnly):
-        fail_at=None
         @contextlib.contextmanager
         def response(self,path,body=None,*,method,timeout):
-            if self.fail_at==len(self.calls):
+            if len(self.calls) >= 4 and path in {"/v1/models", "/props"}:
                 self.calls.append((method,path))
                 raise RuntimeError("control_unverified")
             with super().response(path,body,method=method,timeout=timeout) as response:
                 yield response
     with CoreQ4Transport(factory=FaultAtRequest) as t:
         c=LlamaCppClient(profile(make_config))
-        original=c.render_chat_prompt(MESSAGES)
-        key=hashlib.sha256(original["prompt"].encode()).hexdigest()
-        assert key in c._remote_prompt_tokens and key in c._booked_prompt_observations
-        t.booking.fail_at=len(t.booking.calls)+phase
+        rendering=c.render_chat_prompt(MESSAGES)
+        report=BudgetReport(context_limit=16384,input_tokens=3,reserved_response_tokens=32,
+                           safety_margin_tokens=16,required_tokens=51,non_context_tokens=0,
+                           fits=True,exact=True,breakdown=[])
+        request=c.build_completion_request(rendering["prompt"],max_tokens=32,contract=CONTRACT,messages=MESSAGES)
         with pytest.raises(ModelQ4MetadataError,match="control_unverified"):
-            c.render_chat_prompt(MESSAGES)
-        assert key not in c._remote_prompt_tokens and key not in c._booked_prompt_observations
-        assert t.booking.calls[-1][1]!="/v1/chat/completions"
+            c.verify_booked_dispatch(rendering["prompt"],rendering["prompt_protocol_sha256"],report,request)
+        assert c._booked_protocol_snapshot is None
 
-
-def test_failed_rerender_cannot_leave_exact_prompt_count(make_config):
+def test_stale_model_identity_is_caught_at_fresh_dispatch(make_config):
     with CoreQ4Transport(factory=MetadataOnly) as t:
-        c = LlamaCppClient(profile(make_config))
-        result = c.render_chat_prompt(MESSAGES)
-        key = hashlib.sha256(result["prompt"].encode()).hexdigest()
-        assert c._remote_prompt_tokens[key] == 3
-        t.booking.models_schedule = ["before", "after"]
-        with pytest.raises(ModelQ4MetadataError):
-            c.render_chat_prompt(MESSAGES)
-        assert key not in c._remote_prompt_tokens
+        c=LlamaCppClient(profile(make_config))
+        result=c.render_chat_prompt(MESSAGES)
+        report=BudgetReport(context_limit=16384,input_tokens=3,reserved_response_tokens=32,
+                           safety_margin_tokens=16,required_tokens=51,non_context_tokens=0,
+                           fits=True,exact=True,breakdown=[])
+        request=c.build_completion_request(result["prompt"],max_tokens=32,contract=CONTRACT,messages=MESSAGES)
+        c.verify_booked_dispatch(result["prompt"],result["prompt_protocol_sha256"],report,request)
+        t.booking.models_schedule=["before", "after"]
+        with pytest.raises(ModelQ4MetadataError,match="metadata_prompt_protocol_changed"):
+            c.verify_booked_dispatch(result["prompt"],result["prompt_protocol_sha256"],report,request)
+        assert c._booked_protocol_snapshot is None
 
-
-def test_inner_native_identity_cannot_differ_from_outer_identity(make_config):
-    with CoreQ4Transport(factory=MetadataOnly) as t:
-        c = LlamaCppClient(profile(make_config))
-        t.booking.props_schedule = [(16384, "fixture-template"), (8192, "changed-template")]
-        with pytest.raises(ModelQ4MetadataError, match="metadata_chat_identity_changed"):
-            c.render_chat_prompt(MESSAGES)
-        assert not c._remote_prompt_tokens
 
 
 def test_compile_rejects_stale_supplied_capacity(make_config):

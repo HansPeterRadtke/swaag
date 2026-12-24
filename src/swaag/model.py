@@ -581,6 +581,9 @@ class LlamaCppClient:
     _remote_prompt_tokens: dict[str, int] = field(default_factory=dict, init=False)
     _booked_prompt_observations: dict[str, _BookedPromptObservation] = field(
         default_factory=dict, init=False, repr=False)
+    # Last booked metadata snapshot that passed a fresh dispatch-time control
+    # check. Subsequent turns may compile from it; dispatch revalidates fresh.
+    _booked_protocol_snapshot: dict[str, str] | None = field(default=None, init=False, repr=False)
     _booked_prompt_lock: Any = field(default_factory=threading.RLock, init=False, repr=False)
     _backend_monitor: BackendActivityMonitor | None = field(default=None, init=False)
     _backend_monitor_lock: Any = field(default_factory=threading.Lock, init=False)
@@ -974,6 +977,11 @@ class LlamaCppClient:
                  if self.booked_transport is not None else _tokenizer_response_count(
                      token_payload, count_field="n_tokens", token_fields=("tokens",),
                      has_content=True))
+        if self.booked_transport is not None:
+            # apply-template/tokenize are still real native observations. A
+            # metadata change is caught by the mandatory fresh dispatch check,
+            # so avoid another /props control RPC in this compilation turn.
+            return count, capacity, identity_before
         identity_after, capacity_after = props_identity()
         if identity_after != identity_before or capacity_after != capacity:
             raise invalid("GET", "/props", "metadata_chat_identity_changed",
@@ -1310,7 +1318,10 @@ class LlamaCppClient:
         if self.booked_transport is not None:
             self._remote_prompt_tokens.pop(prompt_key, None)
             self._booked_prompt_observations.pop(prompt_key, None)
-        before = self._prompt_protocol_identity()
+        if self.booked_transport is not None and self._booked_protocol_snapshot is not None:
+            before = dict(self._booked_protocol_snapshot)
+        else:
+            before = self._prompt_protocol_identity()
         token_count = ""
         tokenizer_context_limit = ""
         token_strategy = "conservative_estimator_required"
@@ -1347,11 +1358,10 @@ class LlamaCppClient:
             tokenizer_context_limit = str(discovered_limit or "")
             token_strategy = counted_via
         if self.booked_transport is not None:
-            # The native tokenizer just read /props after the token count.
-            # Complete the second snapshot with a fresh catalogue read rather
-            # than reading the same properties again. Dispatch still performs
-            # a separate full protocol read after admission.
-            after = self._chat_protocol_identity(self._remote_model(), booked_native=booked_after)
+            # Do not repeat fragile broker-protected metadata RPCs between
+            # turns. verify_booked_dispatch() performs the fresh control check
+            # immediately before any model request.
+            after = before
         else:
             after = self._prompt_protocol_identity()
         if before != after:
@@ -1487,11 +1497,19 @@ class LlamaCppClient:
             if sha256_text(stable_json_dumps(options, indent=None)) != observed.template_options_sha256:
                 raise ModelQ4MetadataError(method="GET", path="/props",
                                            reason_code="metadata_dispatch_template_options_changed")
+            # A fresh dispatch check must either replace the cached snapshot or
+            # clear it on failure; never keep an older authorization observation
+            # after an unverified control result.
+            self._booked_protocol_snapshot = None
             current = self._prompt_protocol_identity()
             if (sha256_text(stable_json_dumps(current, indent=None)) != protocol_sha256
                     or current.get("booked_context_limit") != str(report.context_limit)):
                 raise ModelQ4MetadataError(method="GET", path="/props",
                                            reason_code="metadata_prompt_protocol_changed")
+            # Only a fresh dispatch-time snapshot is eligible for reuse on the
+            # next turn. This keeps compilation cheap without weakening the
+            # last control check before model-side effects.
+            self._booked_protocol_snapshot = dict(current)
 
     def verify_prompt_protocol(self, prompt_protocol_sha256: str) -> None:
         current = sha256_text(
