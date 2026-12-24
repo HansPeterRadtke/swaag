@@ -5,7 +5,7 @@ The proxy owns one normal CoreQ4Transport scope.  Guests receive no broker
 credential and can reach only the fixed Q4 metadata/generation routes.
 """
 from __future__ import annotations
-import argparse, http.server, json, time
+import argparse, http.server, json, time, threading
 from importlib import resources
 from urllib.parse import urlsplit
 from swaag.config import load_config
@@ -16,6 +16,7 @@ _ALLOWED_GET = frozenset({"/v1/models", "/props", "/health", "/v1/health"})
 _ALLOWED_POST = frozenset({"/tokenize", "/apply-template", "/v1/tokenize", "/v1/apply-template", "/v1/chat/completions"})
 _BACKEND_PATH = {"/v1/tokenize": "/tokenize", "/v1/apply-template": "/apply-template"}
 _MAX_BODY = 16 * 1024 * 1024
+_METADATA_CACHE_TTL = 30.0
 
 def metadata(server, method, path, body):
     """Retry one transient read through the same admission and deadline."""
@@ -81,13 +82,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             else:
                 backend_path = _BACKEND_PATH.get(path, path)
-                response = metadata(self.server, method, backend_path, body)
-            response.raise_for_status()
-            data = response.text.encode("utf-8")
+                cached = (self.server.get_cached_metadata(backend_path)
+                          if method == "GET" and body is None and hasattr(self.server, "get_cached_metadata")
+                          else None)
+                if cached is not None:
+                    data = cached
+                else:
+                    response = metadata(self.server, method, backend_path, body)
+                    response.raise_for_status()
+                    data = response.text.encode("utf-8")
+                    if (method == "GET" and body is None
+                            and hasattr(self.server, "set_cached_metadata")):
+                        self.server.set_cached_metadata(backend_path, data)
+                    response.close()
+                    response = None
         except Exception:
             self.send_error(502); return
         finally:
-            if 'response' in locals(): response.close()
+            if 'response' in locals() and response is not None: response.close()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -100,6 +112,25 @@ def serve(host, port, request_key, duration_seconds, metadata_timeout, generatio
         server = http.server.ThreadingHTTPServer((host, port), Handler)
         server.transport, server.config = transport, config
         server.metadata_timeout, server.generation_timeout = metadata_timeout, generation_timeout
+        server.metadata_cache_ttl = _METADATA_CACHE_TTL
+        server.metadata_cache = {}
+        server.metadata_cache_lock = threading.Lock()
+        def get_cached_metadata(path):
+            now = time.monotonic()
+            with server.metadata_cache_lock:
+                item = server.metadata_cache.get(path)
+                if item is None:
+                    return None
+                at, data = item
+                if now - at > server.metadata_cache_ttl:
+                    server.metadata_cache.pop(path, None)
+                    return None
+                return data
+        def set_cached_metadata(path, data):
+            with server.metadata_cache_lock:
+                server.metadata_cache[path] = (time.monotonic(), data)
+        server.get_cached_metadata = get_cached_metadata
+        server.set_cached_metadata = set_cached_metadata
         try: server.serve_forever()
         finally: server.server_close()
 
