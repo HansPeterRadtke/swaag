@@ -119,11 +119,13 @@ def verify(input_csv: Path, output_csv: Path, history_jsonl: Path) -> dict:
             or reread[3]["output"].get("text") != actual
             or reread[0] <= write[2]):
         raise ValueError("agent did not reread output after writing")
-    if not any(x["type"] == "completion_evaluated"
-               and x["payload"].get("complete") is True
-               and reread[2] < x["sequence"] < events[-1]["sequence"]
-               for x in events):
-        raise ValueError("no successful completion evaluation after output reread")
+    # The terminal completion decision must be the last one. An earlier true
+    # verdict cannot authorize completion after a later false verdict.
+    completion_events = [x for x in events if x["type"] == "completion_evaluated"]
+    if (not completion_events
+            or completion_events[-1]["payload"].get("complete") is not True
+            or not reread[2] < completion_events[-1]["sequence"] < events[-1]["sequence"]):
+        raise ValueError("no final successful completion evaluation after output reread")
     return {"accepted": True, "rows": len(rows), "sum": total, "average": average,
             "artifact_sha256": hashlib.sha256(actual.encode("utf-8")).hexdigest(),
             "events": len(events), "tools": expected_tools}

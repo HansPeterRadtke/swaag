@@ -255,3 +255,12 @@ model response. The original 358-event real acceptance still verifies, while
 the reordered-action negative case is rejected. This strengthens evidence
 validation; it does not constitute a new model execution or alter the original
 artifact.
+
+December 24 final-verdict integrity regression: the strict fresh installed-runtime
+acceptance (`session_d5f4bdbd48d7`, 194 events) remains accepted by the
+verifier. A separately reconstructed hash-valid history with a later
+`completion_evaluated complete=false` following an earlier successful verdict
+was incorrectly accepted. The verifier now requires the final completion
+verdict to be successful and after the output reread; the adversarial trace is
+rejected, with a regression test. This is an evidence-integrity correction,
+not another model run.
