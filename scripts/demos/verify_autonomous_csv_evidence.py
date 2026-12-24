@@ -13,6 +13,9 @@ import io
 import json
 from pathlib import Path
 
+from swaag.events import verify_event_integrity
+from swaag.types import HistoryEvent
+
 
 def verify(input_csv: Path, output_csv: Path, history_jsonl: Path) -> dict:
     rows = list(csv.DictReader(io.StringIO(input_csv.read_text(encoding="utf-8"))))
@@ -28,9 +31,36 @@ def verify(input_csv: Path, output_csv: Path, history_jsonl: Path) -> dict:
     events = [json.loads(line) for line in history_jsonl.read_text(encoding="utf-8").splitlines() if line.strip()]
     if not events or events[-1]["type"] != "turn_finished":
         raise ValueError("no completed autonomous turn")
+    previous_hash = None
+    session_id = events[0]["session_id"]
+    for index, row in enumerate(events, 1):
+        if row.get("sequence") != index or row.get("session_id") != session_id:
+            raise ValueError("noncontiguous or mixed-session history")
+        try:
+            verify_event_integrity(HistoryEvent(**row), previous_hash)
+        except Exception as exc:
+            raise ValueError("invalid source event hash or schema") from exc
+        previous_hash = row["hash"]
+    requests = [x for x in events if x["type"] == "model_request_sent"]
+    responses = [x for x in events if x["type"] == "model_response_received"]
+    request_ids = [x["payload"].get("call_id") for x in requests]
+    response_ids = [x["payload"].get("call_id") for x in responses]
+    if (not request_ids or any(not cid for cid in request_ids)
+            or len(request_ids) != len(set(request_ids))
+            or len(response_ids) != len(set(response_ids))
+            or set(request_ids) != set(response_ids)):
+        raise ValueError("unpaired or duplicate model request")
     calls = [(x["sequence"], x["payload"]) for x in events if x["type"] == "tool_called"]
+    receipts = [x for x in events if x["type"] == "tool_result"]
+    result_ids = [x["payload"].get("call_id") for x in receipts]
+    call_ids = [p.get("call_id") for _, p in calls]
+    if (any(not cid for cid in call_ids)
+            or len(set(call_ids)) != len(call_ids)
+            or len(set(result_ids)) != len(result_ids)
+            or set(call_ids) != set(result_ids)):
+        raise ValueError("duplicate or unmatched tool receipts")
     results = {x["payload"].get("call_id"): (x["sequence"], x["payload"])
-               for x in events if x["type"] == "tool_result"}
+               for x in receipts}
     expected_tools = ["load_tools", "list_files", "read_file", "calculator", "calculator", "write_file", "read_file"]
     if [p["tool_name"] for _, p in calls] != expected_tools:
         raise ValueError("unexpected model-selected tool sequence")
