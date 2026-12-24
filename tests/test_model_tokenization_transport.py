@@ -87,7 +87,10 @@ def test_runtime_compilation_reuses_connection_without_changing_accounting(
     )
     assert result.report.input_tokens == len(assembly.prompt_text)
     assert result.report.exact and result.report.fits
-    assert len(rows) >= 4
+    # Fitting exact prompts require one full-prompt native tokenization;
+    # prefix attribution is now local diagnostic work, not extra HTTP calls.
+    assert len(rows) == 1
+    assert rows[0]["body"]["content"] == assembly.prompt_text
     assert len({row["port"] for row in rows}) == 1
     assert_closed([row["port"] for row in rows])
 
