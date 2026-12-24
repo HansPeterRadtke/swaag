@@ -53,6 +53,35 @@ def verify(input_csv: Path, output_csv: Path, history_jsonl: Path) -> dict:
     request_positions = {x["payload"]["call_id"]: x["sequence"] for x in requests}
     if any(x["sequence"] <= request_positions[x["payload"]["call_id"]] for x in responses):
         raise ValueError("model response precedes its request")
+    # A tool receipt alone does not establish that the model selected the tool.
+    # Match each dispatched call, including exact arguments, to the preceding
+    # model-selected action. Reject invented, omitted or reordered dispatches.
+    selected_actions = [x for x in events if x["type"] == "agent_action_selected"]
+    pending_actions = []
+    last_response_sequence = 0
+    dispatched = []
+    for event in events:
+        kind = event["type"]
+        if kind == "model_response_received":
+            last_response_sequence = event["sequence"]
+        elif kind == "agent_action_selected":
+            if event["sequence"] <= last_response_sequence:
+                raise ValueError("action not preceded by a model response")
+            if pending_actions:
+                raise ValueError("new action before previous tool dispatch completed")
+            tool_calls = event["payload"].get("action", {}).get("tool_calls", [])
+            if not isinstance(tool_calls, list):
+                raise ValueError("invalid model-selected tool calls")
+            pending_actions = [(x.get("tool_name"), x.get("arguments")) for x in tool_calls]
+        elif kind == "tool_called":
+            payload = event["payload"]
+            if not pending_actions or (payload.get("tool_name"), payload.get("tool_input")) != pending_actions.pop(0):
+                raise ValueError("tool dispatch not matched to model-selected action")
+            dispatched.append(event["sequence"])
+    if pending_actions:
+        raise ValueError("model-selected tool calls were not dispatched")
+    if not selected_actions or not dispatched:
+        raise ValueError("missing model-selected tool actions")
     calls = [(x["sequence"], x["payload"]) for x in events if x["type"] == "tool_called"]
     receipts = [x for x in events if x["type"] == "tool_result"]
     result_ids = [x["payload"].get("call_id") for x in receipts]
