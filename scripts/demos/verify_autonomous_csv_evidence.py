@@ -126,6 +126,12 @@ def verify(input_csv: Path, output_csv: Path, history_jsonl: Path) -> dict:
             or completion_events[-1]["payload"].get("complete") is not True
             or not reread[2] < completion_events[-1]["sequence"] < events[-1]["sequence"]):
         raise ValueError("no final successful completion evaluation after output reread")
+    # A completion verdict cannot certify later unverified model work.
+    # The terminal action/message may follow, but no new inference may start.
+    final_verdict_sequence = completion_events[-1]["sequence"]
+    if any(x["sequence"] > final_verdict_sequence
+           for x in requests + responses):
+        raise ValueError("model inference occurred after final completion verdict")
     return {"accepted": True, "rows": len(rows), "sum": total, "average": average,
             "artifact_sha256": hashlib.sha256(actual.encode("utf-8")).hexdigest(),
             "events": len(events), "tools": expected_tools}

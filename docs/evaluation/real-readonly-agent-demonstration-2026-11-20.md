@@ -264,3 +264,11 @@ was incorrectly accepted. The verifier now requires the final completion
 verdict to be successful and after the output reread; the adversarial trace is
 rejected, with a regression test. This is an evidence-integrity correction,
 not another model run.
+
+December 24 post-completion inference integrity regression: the strict
+180-event installed-runtime acceptance remains accepted. A separately
+reconstructed hash-valid history containing a new model request and response
+after the final successful `completion_evaluated` event was previously accepted,
+although that final verdict cannot certify subsequent model work. The verifier
+now rejects inference after the final completion verdict; a focused adversarial
+regression preserves this requirement. No new model execution was needed.
