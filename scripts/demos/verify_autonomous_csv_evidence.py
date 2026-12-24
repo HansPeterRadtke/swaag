@@ -50,6 +50,9 @@ def verify(input_csv: Path, output_csv: Path, history_jsonl: Path) -> dict:
             or len(response_ids) != len(set(response_ids))
             or set(request_ids) != set(response_ids)):
         raise ValueError("unpaired or duplicate model request")
+    request_positions = {x["payload"]["call_id"]: x["sequence"] for x in requests}
+    if any(x["sequence"] <= request_positions[x["payload"]["call_id"]] for x in responses):
+        raise ValueError("model response precedes its request")
     calls = [(x["sequence"], x["payload"]) for x in events if x["type"] == "tool_called"]
     receipts = [x for x in events if x["type"] == "tool_result"]
     result_ids = [x["payload"].get("call_id") for x in receipts]
