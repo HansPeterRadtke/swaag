@@ -304,3 +304,22 @@ def test_persistence_rejects_passing_test_before_verified_edit() -> None:
     calls[-1]["tool_input"] = {"command": ["python3", "verify.py"]}
     results[-1]["output"]["command"] = ["python3", "wrong.py"]
     assert verify(calls, results, effects)["passed"] is False
+
+
+def test_autonomy_checkpoint_rejects_duplicate_and_false_pass(tmp_path) -> None:
+    import pytest
+    from swaag.benchmark.autonomy_behavior import run_autonomy_behavior_benchmark
+
+    case_id = "self_contained_no_external_tools"
+    report_path = tmp_path / "autonomy_behavior_results.json"
+    row = {"case_id": case_id, "verification": {"passed": True},
+           "passed": True, "error": None, "execution_blocked": False}
+    checkpoint = {"benchmark": "autonomy_behavior_v1", "planned_cases": [case_id],
+                  "results": [row, row], "model_identity": "forged"}
+    report_path.write_text(json.dumps(checkpoint))
+    with pytest.raises(ValueError, match="duplicate case IDs"):
+        run_autonomy_behavior_benchmark(output_dir=tmp_path, case_ids=[case_id], model_identity="forged")
+    checkpoint["results"] = [{**row, "verification": {"passed": False}}]
+    report_path.write_text(json.dumps(checkpoint))
+    with pytest.raises(ValueError, match="invalid case verdict"):
+        run_autonomy_behavior_benchmark(output_dir=tmp_path, case_ids=[case_id], model_identity="forged")
