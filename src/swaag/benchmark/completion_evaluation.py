@@ -269,6 +269,10 @@ def run_completion_evaluation_benchmark(
         for row in results:
             if (not isinstance(row.get("verification"), dict)
                     or not isinstance(row["verification"].get("checks"), dict)
+                    or not row["verification"]["checks"]
+                    or row["verification"].get("passed") is not all(
+                        value is True for value in row["verification"]["checks"].values()
+                    )
                     or row.get("passed") is not (
                         row["verification"].get("passed") is True
                         and not row.get("error")

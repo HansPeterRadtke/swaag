@@ -281,3 +281,10 @@ request. Duplicate case IDs and inconsistent stored result verdicts are rejected
 rather than silently reused. Focused offline regressions cover a complete
 checkpoint reload and duplicate-case refusal; this is checkpoint robustness,
 not a new live semantic completion acceptance.
+
+December 25 checkpoint verdict consistency: a reconstructed completion-evaluation
+checkpoint with `passed=true` and `verification.passed=true`, but an actual
+`checks.expected_complete=false`, previously reloaded as four successful cases
+without any new model work. The loader now rejects a stored aggregate verdict
+unless it agrees with every stored verification check. The regression uses an
+isolated forged checkpoint and makes no provider request.
