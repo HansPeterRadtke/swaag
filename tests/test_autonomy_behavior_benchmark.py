@@ -323,3 +323,16 @@ def test_autonomy_checkpoint_rejects_duplicate_and_false_pass(tmp_path) -> None:
     report_path.write_text(json.dumps(checkpoint))
     with pytest.raises(ValueError, match="invalid case verdict"):
         run_autonomy_behavior_benchmark(output_dir=tmp_path, case_ids=[case_id], model_identity="forged")
+
+
+def test_autonomy_checkpoint_rejects_non_object_result_rows(tmp_path) -> None:
+    import pytest
+    from swaag.benchmark.autonomy_behavior import run_autonomy_behavior_benchmark
+
+    case_id = "self_contained_no_external_tools"
+    (tmp_path / "autonomy_behavior_results.json").write_text(json.dumps({
+        "benchmark": "autonomy_behavior_v1", "planned_cases": [case_id],
+        "results": ["malformed"], "model_identity": "forged",
+    }))
+    with pytest.raises(ValueError, match="result rows must be objects"):
+        run_autonomy_behavior_benchmark(output_dir=tmp_path, case_ids=[case_id], model_identity="forged")

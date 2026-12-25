@@ -517,6 +517,8 @@ def run_autonomy_behavior_benchmark(
         raw_results = checkpoint.get("results", [])
         if not isinstance(raw_results, list):
             raise ValueError("Autonomy-behavior checkpoint results are invalid")
+        if any(not isinstance(item, dict) for item in raw_results):
+            raise ValueError("Autonomy-behavior checkpoint result rows must be objects")
         results = [dict(item) for item in raw_results]
         if len(results) != len({item.get("case_id") for item in results}):
             raise ValueError("Autonomy-behavior checkpoint has duplicate case IDs")
