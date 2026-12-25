@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-import json
 import shutil
 import time
 from dataclasses import asdict, dataclass
@@ -343,7 +342,7 @@ def run_completion_evaluation_benchmark(
             if event.event_type == "model_response_received"
             and event.payload.get("kind") == "completion_evaluation"
         ]
-        history_path = runtime.history.history_file(state.session_id)
+        history_path = runtime.history.history_path(state.session_id)
         history_bytes = history_path.read_bytes()
         item = {
             "case_id": case.case_id,

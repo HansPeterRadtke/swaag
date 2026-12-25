@@ -151,3 +151,13 @@ def test_checkpoint_requires_hash_bound_history(tmp_path, make_config):
     (tmp_path/"completion_evaluation_results.json").write_text(json.dumps({"benchmark":"completion-evaluation","model_base_url":config.model.base_url,"results":rows}))
     with pytest.raises(ValueError,match="model-call count does not match history"):
         run_completion_evaluation_benchmark(output_dir=tmp_path,config=config)
+
+
+def test_completion_benchmark_uses_existing_durable_history_api(tmp_path, make_config):
+    from swaag.runtime import AgentRuntime
+    runtime = AgentRuntime(make_config(sessions__root=tmp_path / "sessions"), model_client=object())
+    state = runtime.create_or_load_session()
+    history_path = runtime.history.history_path(state.session_id)
+    assert history_path.name == "complete_history.jsonl"
+    assert history_path.parent.name == state.session_id
+    assert not hasattr(runtime.history, "history_file")
