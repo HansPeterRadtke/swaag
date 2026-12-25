@@ -77,7 +77,7 @@ def test_action_preparation_falls_back_to_full_fidelity_lean_before_reduction(ma
     from swaag.utils import utc_now_iso
 
     class _Client:
-        limit = 1500
+        limit = 1600
 
         @staticmethod
         def tokenize(text: str) -> int:
@@ -94,8 +94,10 @@ def test_action_preparation_falls_back_to_full_fidelity_lean_before_reduction(ma
         def send_completion(*args, **kwargs):
             raise AssertionError("lean admission fallback must not invoke generation")
 
+    # Keep the boundary between the current lean and standard prompt sizes:
+    # 1500 no longer fits the lean prompt after the role/context additions.
     config = make_config(
-        model__context_limit=1500,
+        model__context_limit=1600,
         tools__staged_discovery=False,
         runtime__completion_evaluation_enabled=False,
     )
