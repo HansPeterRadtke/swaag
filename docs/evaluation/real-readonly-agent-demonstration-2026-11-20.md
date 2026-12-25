@@ -295,3 +295,11 @@ was accepted on resume without any new model work. The loader now rejects
 checkpoint rows unless the completion model call count is a positive integer.
 This guards the stored summary; it is not a substitute for independent full
 history provenance verification.
+
+December 25 autonomy persistence verifier: a synthetic evidence set with a
+passing `run_tests` result *before* a later verified edit previously passed the
+`edit_test_then_complete` benchmark despite not proving the final edit was
+tested. The persistence check now requires an effect verification with
+`changed=true` followed by a matching dispatched `run_tests` call and a
+successful zero-exit tool result, in event-sequence order. This validates the
+benchmark evidence ordering, not a live final model completion verdict.

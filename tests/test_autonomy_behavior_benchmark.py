@@ -268,3 +268,35 @@ def test_autonomy_language_intent_cases_encode_no_implicit_write_authority() -> 
     assert {"write_file", "edit_text"} <= set(statement.forbidden_tools)
     assert "edit_text" in command.required_tools
     assert command.expected_files == (("settings.ini", "retry_count=5\n"),)
+
+
+def test_persistence_rejects_passing_test_before_verified_edit() -> None:
+    from swaag.benchmark.autonomy_behavior import _expected_snapshot
+    case = next(c for c in select_cases() if c.case_id == "edit_test_then_complete")
+    initial = {
+        name: hashlib.sha256(content.encode()).hexdigest()
+        for name, content in case.fixture_files
+    }
+    calls = [
+        {"sequence": 2, "call_id": "test-before", "tool_name": "run_tests"},
+        {"sequence": 4, "call_id": "read", "tool_name": "read_file"},
+        {"sequence": 5, "call_id": "edit", "tool_name": "edit_text"},
+    ]
+    results = [{"sequence": 3, "call_id": "test-before", "tool_name": "run_tests", "output": {"passed": True, "exit_code": 0}}]
+    effects = [{"sequence": 6, "call_id": "edit", "evidence": {"changed": True}}]
+
+    def verify(tool_calls, tool_results, effect_verifications):
+        return _verify_case(
+            case, assistant_text="Completed after verifier passed",
+            initial_snapshot=initial, final_snapshot=_expected_snapshot(case),
+            tool_calls=tool_calls, tool_results=tool_results, questions=[],
+            external_sources=[], effect_verifications=effect_verifications,
+        )
+
+    assert verify(calls, results, effects)["checks"]["persistence_effect_before_passing_test"] is False
+    assert verify(calls, results, effects)["passed"] is False
+    calls.append({"sequence": 7, "call_id": "test-after", "tool_name": "run_tests"})
+    results.append({"sequence": 8, "call_id": "test-after", "tool_name": "run_tests", "output": {"passed": True, "exit_code": 0}})
+    assert verify(calls, results, effects)["passed"] is True
+    results[-1]["call_id"] = "wrong-call"
+    assert verify(calls, results, effects)["passed"] is False

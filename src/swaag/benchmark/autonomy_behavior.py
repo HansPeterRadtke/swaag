@@ -354,7 +354,39 @@ def _verify_case(
         and item["output"].get("passed") is True
         for item in tool_results
     )
+    # A passing test from before the last verified edit cannot certify that edit.
+    # Match the tool result to its actual dispatched call, and require the
+    # effect verification to precede the successful test result.
+    persistence_ordered = True
+    if case.require_passing_test and case.require_effect_verification:
+        verified_effects = [
+            item for item in effect_verifications
+            if isinstance(item.get("sequence"), int)
+            and isinstance(item.get("call_id"), str)
+            and item.get("evidence", {}).get("changed") is True
+        ]
+        passing_results = [
+            item for item in tool_results
+            if item.get("tool_name") == "run_tests"
+            and isinstance(item.get("output"), dict)
+            and item["output"].get("passed") is True
+            and item["output"].get("exit_code") == 0
+            and isinstance(item.get("sequence"), int)
+        ]
+        persistence_ordered = any(
+            effect["sequence"] < result["sequence"]
+            and any(
+                call.get("tool_name") == "run_tests"
+                and call.get("call_id") == result.get("call_id")
+                and isinstance(call.get("sequence"), int)
+                and effect["sequence"] < call["sequence"] < result["sequence"]
+                for call in tool_calls
+            )
+            for effect in verified_effects
+            for result in passing_results
+        )
     checks = {
+        "persistence_effect_before_passing_test": persistence_ordered,
         "exact_answer": assistant_text.strip() == case.exact_answer
         if case.exact_answer
         else True,
