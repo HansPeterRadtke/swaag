@@ -103,3 +103,27 @@ def test_checkpoint_cannot_claim_pass_when_a_verification_check_failed(tmp_path,
     }))
     with pytest.raises(ValueError, match="invalid result"):
         run_completion_evaluation_benchmark(output_dir=tmp_path, config=config)
+
+
+def test_checkpoint_cannot_claim_pass_without_model_completion_call(tmp_path, make_config):
+    import json
+    import pytest
+    from swaag.benchmark.completion_evaluation import run_completion_evaluation_benchmark
+
+    config = make_config()
+    rows = [
+        {
+            "case_id": case.case_id,
+            "passed": True,
+            "error": "",
+            "verification": {"passed": True, "checks": {"expected_complete": True}},
+            "model_calls": 0,
+        }
+        for case in CASES
+    ]
+    (tmp_path / "completion_evaluation_results.json").write_text(json.dumps({
+        "benchmark": "completion-evaluation", "model_base_url": config.model.base_url,
+        "results": rows,
+    }))
+    with pytest.raises(ValueError, match="invalid result"):
+        run_completion_evaluation_benchmark(output_dir=tmp_path, config=config)

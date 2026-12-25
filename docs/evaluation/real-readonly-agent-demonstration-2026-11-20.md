@@ -288,3 +288,10 @@ checkpoint with `passed=true` and `verification.passed=true`, but an actual
 without any new model work. The loader now rejects a stored aggregate verdict
 unless it agrees with every stored verification check. The regression uses an
 isolated forged checkpoint and makes no provider request.
+
+December 25 checkpoint model-call evidence: a forged completion-evaluation
+checkpoint with four passing verdicts but zero recorded completion model calls
+was accepted on resume without any new model work. The loader now rejects
+checkpoint rows unless the completion model call count is a positive integer.
+This guards the stored summary; it is not a substitute for independent full
+history provenance verification.
