@@ -41,7 +41,7 @@ def test_control_observation_uses_only_explicit_cause_type(make_config, cause, k
         assert e.control_observation.transport_elapsed_seconds >= 0
         assert "PRIVATE_" not in "".join(traceback.format_exception(e))
         assert not hasattr(e, "network_request_sent")
-        assert t.booking.calls == [("GET", "/props", None)]
+        assert t.booking.calls == [("GET", "/props", None)] * 3
     assert t.booking.closed == 1 and current_transport() is None
 
 
@@ -72,12 +72,12 @@ def test_control_elapsed_is_measured_around_helper_attempt(make_config, monkeypa
 
     cfg = profile(make_config)
     with CoreQ4Transport(factory=ControlFailure) as t:
-        clock = iter((12.0, 14.375))
+        clock = iter((12.0, 12.5, 13.5, 14.375))
         monkeypatch.setattr(core, "time", SimpleNamespace(monotonic=lambda: next(clock)))
         with pytest.raises(ModelQ4MetadataError) as caught:
             t.request(cfg, "GET", core.BASE + "/props")
         assert caught.value.control_observation.transport_elapsed_seconds == 2.375
-        assert t.booking.calls == [("GET", "/props", None)]
+        assert t.booking.calls == [("GET", "/props", None)] * 3
 
 
 @pytest.mark.parametrize("bad", ["PRIVATE_DIAGNOSTIC", [], {}, True, 1])
