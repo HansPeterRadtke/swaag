@@ -550,6 +550,14 @@ def run_autonomy_behavior_benchmark(
         if any(item.get("case_id") == case.case_id for item in results):
             continue
         case_root = output_dir / "runs" / f"{index:02d}-{case.case_id}"
+        # An interrupted case may already have changed files or performed
+        # effects without reaching the report checkpoint. Never reset that
+        # workspace and silently replay the same task as a fresh case.
+        if case_root.exists():
+            raise ValueError(
+                f"Autonomy-behavior case {case.case_id} has unfinished run evidence; "
+                "preserve it and use a fresh output directory for a new attempt"
+            )
         workspace = case_root / "workspace"
         _write_fixture(workspace, case)
         initial_snapshot = _snapshot(workspace)

@@ -336,3 +336,22 @@ def test_autonomy_checkpoint_rejects_non_object_result_rows(tmp_path) -> None:
     }))
     with pytest.raises(ValueError, match="result rows must be objects"):
         run_autonomy_behavior_benchmark(output_dir=tmp_path, case_ids=[case_id], model_identity="forged")
+
+
+def test_autonomy_resume_preserves_interrupted_workspace_without_replaying(tmp_path) -> None:
+    import pytest
+    from swaag.benchmark.autonomy_behavior import run_autonomy_behavior_benchmark
+
+    case_id = "edit_test_then_complete"
+    case_root = tmp_path / "runs" / f"01-{case_id}"
+    workspace = case_root / "workspace"
+    workspace.mkdir(parents=True)
+    changed = workspace / "settings.ini"
+    changed.write_text("retry_count=5\n")
+    (case_root / "sessions").mkdir()
+    (case_root / "sessions" / "existing-session-marker").write_text("durable prior effects")
+    with pytest.raises(ValueError, match="unfinished run evidence"):
+        run_autonomy_behavior_benchmark(output_dir=tmp_path, case_ids=[case_id])
+    assert changed.read_text() == "retry_count=5\n"
+    assert (case_root / "sessions" / "existing-session-marker").read_text() == "durable prior effects"
+    assert not (tmp_path / "autonomy_behavior_results.json").exists()

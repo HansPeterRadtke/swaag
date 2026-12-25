@@ -303,3 +303,10 @@ tested. The persistence check now requires an effect verification with
 `changed=true` followed by a matching dispatched `run_tests` call and a
 successful zero-exit tool result, in event-sequence order. This validates the
 benchmark evidence ordering, not a live final model completion verdict.
+
+December 25 interrupted autonomy-case recovery: when an autonomy-behavior case
+has an existing run directory but no completed result row, the benchmark now
+refuses to reset the fixture or replay its tool effects. Preserve the existing
+workspace and durable session history; a new independent attempt must use a
+fresh output directory. This is a fail-closed recovery safeguard, not automatic
+continuation of an interrupted model request.
