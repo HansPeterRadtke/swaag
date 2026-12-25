@@ -2983,3 +2983,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             forwarded = forwarded[1:]
         return external_benchmarks.main(forwarded)
     raise SystemExit(f"Unhandled command: {args.command}")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
