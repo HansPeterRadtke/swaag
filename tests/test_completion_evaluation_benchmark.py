@@ -42,6 +42,13 @@ def test_completed_checkpoint_reloads_without_new_model_call(tmp_path, make_conf
     from swaag.benchmark.completion_evaluation import run_completion_evaluation_benchmark
 
     config = make_config()
+    history_dir = tmp_path / "runs" / "01" / "sessions" / "test-session"
+    history_dir.mkdir(parents=True)
+    history = {"type": "model_response_received", "payload": {"kind": "completion_evaluation"}}
+    history_path = history_dir / "complete_history.jsonl"
+    history_path.write_text(json.dumps(history) + "\n")
+    import hashlib
+    history_sha256 = hashlib.sha256(history_path.read_bytes()).hexdigest()
     rows = [
         {
             "case_id": case.case_id,
@@ -49,6 +56,9 @@ def test_completed_checkpoint_reloads_without_new_model_call(tmp_path, make_conf
             "error": "",
             "verification": {"passed": True, "checks": {"expected_complete": True}},
             "model_calls": 1,
+            "session_id": "test-session",
+            "history_path": "runs/01/sessions/test-session/complete_history.jsonl",
+            "history_sha256": history_sha256,
         }
         for case in CASES
     ]
@@ -127,3 +137,17 @@ def test_checkpoint_cannot_claim_pass_without_model_completion_call(tmp_path, ma
     }))
     with pytest.raises(ValueError, match="invalid result"):
         run_completion_evaluation_benchmark(output_dir=tmp_path, config=config)
+
+
+def test_checkpoint_requires_hash_bound_history(tmp_path, make_config):
+    import json, hashlib, pytest
+    from swaag.benchmark.completion_evaluation import run_completion_evaluation_benchmark
+    config = make_config()
+    history_dir = tmp_path / "runs" / "x" / "sessions" / "s"
+    history_dir.mkdir(parents=True)
+    history_path = history_dir / "complete_history.jsonl"
+    history_path.write_text(json.dumps({"type":"model_response_received","payload":{"kind":"not_completion_evaluation"}})+"\n")
+    rows=[{"case_id":c.case_id,"passed":True,"error":"","verification":{"passed":True,"checks":{"expected_complete":True}},"model_calls":1,"session_id":"s","history_path":"runs/x/sessions/s/complete_history.jsonl","history_sha256":hashlib.sha256(history_path.read_bytes()).hexdigest()} for c in CASES]
+    (tmp_path/"completion_evaluation_results.json").write_text(json.dumps({"benchmark":"completion-evaluation","model_base_url":config.model.base_url,"results":rows}))
+    with pytest.raises(ValueError,match="model-call count does not match history"):
+        run_completion_evaluation_benchmark(output_dir=tmp_path,config=config)

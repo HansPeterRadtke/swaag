@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import json
 import shutil
 import time
@@ -279,8 +281,28 @@ def run_completion_evaluation_benchmark(
                     or row.get("passed") is not (
                         row["verification"].get("passed") is True
                         and not row.get("error")
-                    )):
+                    )
+                    or not isinstance(row.get("session_id"), str)
+                    or not isinstance(row.get("history_path"), str)
+                    or Path(row["history_path"]).is_absolute()
+                    or not isinstance(row.get("history_sha256"), str)):
                 raise ValueError("Completion-evaluation checkpoint contains invalid result")
+            history_path = (output_dir / row["history_path"]).resolve()
+            if output_dir.resolve() not in history_path.parents:
+                raise ValueError("Completion-evaluation checkpoint history path escapes output directory")
+            if not history_path.is_file():
+                raise ValueError("Completion-evaluation checkpoint history file is missing")
+            history_bytes = history_path.read_bytes()
+            if hashlib.sha256(history_bytes).hexdigest() != row["history_sha256"]:
+                raise ValueError("Completion-evaluation checkpoint history hash does not match")
+            events = [json.loads(line) for line in history_bytes.splitlines() if line.strip()]
+            completion_count = sum(
+                1 for event in events
+                if event.get("type") == "model_response_received"
+                and (event.get("payload") or {}).get("kind") == "completion_evaluation"
+            )
+            if completion_count != row["model_calls"]:
+                raise ValueError("Completion-evaluation checkpoint model-call count does not match history")
 
     for index, case in enumerate(cases, 1):
         if any(row.get("case_id") == case.case_id for row in results):
@@ -321,6 +343,8 @@ def run_completion_evaluation_benchmark(
             if event.event_type == "model_response_received"
             and event.payload.get("kind") == "completion_evaluation"
         ]
+        history_path = runtime.history.history_file(state.session_id)
+        history_bytes = history_path.read_bytes()
         item = {
             "case_id": case.case_id,
             "case_kind": case.case_kind,
@@ -329,6 +353,9 @@ def run_completion_evaluation_benchmark(
             "result": result,
             "verification": verification,
             "model_calls": len(completion_calls),
+            "session_id": state.session_id,
+            "history_path": str(history_path.relative_to(output_dir)),
+            "history_sha256": hashlib.sha256(history_bytes).hexdigest(),
             "error": error,
             "passed": bool(verification["passed"]) and not error,
         }
