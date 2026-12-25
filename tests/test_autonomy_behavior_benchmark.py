@@ -300,3 +300,7 @@ def test_persistence_rejects_passing_test_before_verified_edit() -> None:
     assert verify(calls, results, effects)["passed"] is True
     results[-1]["call_id"] = "wrong-call"
     assert verify(calls, results, effects)["passed"] is False
+    results[-1]["call_id"] = "test-after"
+    calls[-1]["tool_input"] = {"command": ["python3", "verify.py"]}
+    results[-1]["output"]["command"] = ["python3", "wrong.py"]
+    assert verify(calls, results, effects)["passed"] is False

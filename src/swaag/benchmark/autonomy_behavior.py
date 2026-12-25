@@ -375,15 +375,15 @@ def _verify_case(
         ]
         persistence_ordered = any(
             effect["sequence"] < result["sequence"]
-            and any(
-                call.get("tool_name") == "run_tests"
-                and call.get("call_id") == result.get("call_id")
-                and isinstance(call.get("sequence"), int)
-                and effect["sequence"] < call["sequence"] < result["sequence"]
-                for call in tool_calls
-            )
+            and isinstance(call.get("sequence"), int)
+            and call.get("tool_name") == "run_tests"
+            and call.get("call_id") == result.get("call_id")
+            and effect["sequence"] < call["sequence"] < result["sequence"]
+            and str(result.get("output", {}).get("command", ""))
+            == str(call.get("tool_input", {}).get("command", ""))
             for effect in verified_effects
             for result in passing_results
+            for call in tool_calls
         )
     checks = {
         "persistence_effect_before_passing_test": persistence_ordered,
