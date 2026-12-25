@@ -264,6 +264,16 @@ def run_completion_evaluation_benchmark(
             for row in previous.get("results", [])
             if isinstance(row, dict) and row.get("case_id") in selected_ids
         ]
+        if len(results) != len({row["case_id"] for row in results}):
+            raise ValueError("Completion-evaluation checkpoint has duplicate case IDs")
+        for row in results:
+            if (not isinstance(row.get("verification"), dict)
+                    or not isinstance(row["verification"].get("checks"), dict)
+                    or row.get("passed") is not (
+                        row["verification"].get("passed") is True
+                        and not row.get("error")
+                    )):
+                raise ValueError("Completion-evaluation checkpoint contains invalid result")
 
     for index, case in enumerate(cases, 1):
         if any(row.get("case_id") == case.case_id for row in results):
@@ -327,4 +337,15 @@ def run_completion_evaluation_benchmark(
             "results": results,
         }
         checkpoint.write_text(stable_json_dumps(report, indent=2) + "\n", encoding="utf-8")
+    if not cases or len(results) == len(cases):
+        report = {
+            "benchmark": "completion-evaluation",
+            "generated_at": utc_now_iso(),
+            "complete": len(results) == len(cases),
+            "total": len(cases),
+            "completed": len(results),
+            "passed": sum(bool(row["passed"]) for row in results),
+            "model_base_url": config.model.base_url,
+            "results": results,
+        }
     return report

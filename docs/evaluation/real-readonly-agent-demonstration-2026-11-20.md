@@ -272,3 +272,12 @@ after the final successful `completion_evaluated` event was previously accepted,
 although that final verdict cannot certify subsequent model work. The verifier
 now rejects inference after the final completion verdict; a focused adversarial
 regression preserves this requirement. No new model execution was needed.
+
+December 25 completion-evaluation checkpoint recovery: a completed checkpoint
+previously skipped every case and raised `UnboundLocalError` because the final
+report was only assigned inside the per-case execution loop. The benchmark now
+reconstructs the summary for already-completed selections without any model
+request. Duplicate case IDs and inconsistent stored result verdicts are rejected
+rather than silently reused. Focused offline regressions cover a complete
+checkpoint reload and duplicate-case refusal; this is checkpoint robustness,
+not a new live semantic completion acceptance.

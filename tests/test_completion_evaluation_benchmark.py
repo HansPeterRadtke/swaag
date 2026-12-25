@@ -35,3 +35,47 @@ def test_completion_evaluation_preemption_fixture_uses_real_event_schema(tmp_pat
     assert replayed.payload["request"]["contract"] == "agent_action"
     assert evidence["preempted_sequence"] == preempted.sequence
     assert evidence["replayed_sequence"] == replayed.sequence
+
+
+def test_completed_checkpoint_reloads_without_new_model_call(tmp_path, make_config):
+    import json
+    from swaag.benchmark.completion_evaluation import run_completion_evaluation_benchmark
+
+    config = make_config()
+    rows = [
+        {
+            "case_id": case.case_id,
+            "passed": True,
+            "error": "",
+            "verification": {"passed": True, "checks": {"expected_complete": True}},
+            "model_calls": 1,
+        }
+        for case in CASES
+    ]
+    (tmp_path / "completion_evaluation_results.json").write_text(json.dumps({
+        "benchmark": "completion-evaluation", "model_base_url": config.model.base_url,
+        "results": rows,
+    }))
+    report = run_completion_evaluation_benchmark(output_dir=tmp_path, config=config)
+    assert report["complete"] is True
+    assert report["passed"] == len(CASES)
+    assert report["completed"] == len(CASES)
+    assert report["results"] == rows
+
+
+def test_duplicate_checkpoint_case_fails_closed(tmp_path, make_config):
+    import json
+    import pytest
+    from swaag.benchmark.completion_evaluation import run_completion_evaluation_benchmark
+
+    config = make_config()
+    row = {
+        "case_id": CASES[0].case_id, "passed": True, "error": "",
+        "verification": {"passed": True, "checks": {"expected_complete": True}},
+    }
+    (tmp_path / "completion_evaluation_results.json").write_text(json.dumps({
+        "benchmark": "completion-evaluation", "model_base_url": config.model.base_url,
+        "results": [row, row],
+    }))
+    with pytest.raises(ValueError, match="duplicate case IDs"):
+        run_completion_evaluation_benchmark(output_dir=tmp_path, config=config)
