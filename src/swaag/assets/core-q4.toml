@@ -24,6 +24,9 @@ llama_cpp_idle_slot_wait_seconds = 0.0
 
 [context]
 allow_estimate_fallback = false
+# Bound the initial structured action response so Q4 selects tools promptly;
+# observed output starvation can still expand via the existing recovery path.
+initial_action_desired_output_tokens = 2048
 
 [tools]
 # The enrolled owner-scoped Q4 core acceptance profile is authorized to perform

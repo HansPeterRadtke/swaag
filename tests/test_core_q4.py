@@ -1176,6 +1176,7 @@ def test_packaged_core_q4_aligns_default_transport_and_hard_wall():
     with as_file(files("swaag").joinpath("assets/core-q4.toml")) as path:
         cfg = load_config([path], env={})
     assert cfg.model.timeout_seconds == cfg.model.max_generation_wall_seconds == 600
+    assert cfg.context.initial_action_desired_output_tokens == 2048
     assert cfg.model.max_retries == 0 and not cfg.model.cache_enabled
     assert cfg.model.llama_cpp_idle_slot_wait_seconds == 0
     contract = ContractSpec(name="bounded", mode="json_schema", json_schema={
