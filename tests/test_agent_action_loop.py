@@ -1780,6 +1780,8 @@ def test_action_prompt_explains_cross_action_tool_result_dependencies(make_confi
     prompt = prepared.assembly.prompt_text
     assert "All tool_calls in one action are selected before any of them execute" in prompt
     assert "issue the dependent call in the next action" in prompt
+    assert "After receiving a tool result or error, compare the actual evidence" in prompt
+    assert "If required work remains and an authorized tool can advance it" in prompt
     assert "do not simply stop on the failed verification" in prompt
 
 
