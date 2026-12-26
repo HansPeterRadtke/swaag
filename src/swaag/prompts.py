@@ -652,8 +652,11 @@ class PromptBuilder:
                 text=(
                     "Choose concrete tool calls and their exact arguments for the next useful mechanical work. "
                     "This call has one semantic responsibility: tool selection/arguments. Do not write user-facing "
-                    "prose, status, questions, completion judgments, or continuation flags. Return an empty tool_calls "
-                    "array when no currently loaded tool should be executed. If a relevant capability is listed but "
+                    "prose, status, questions, completion judgments, or continuation flags. When the current turn "
+                    "already contains a tool result or error and the original request is not yet provably complete, "
+                    "do not return an empty tool_calls array merely to explain, wait, or restate the result; select "
+                    "the next concrete permitted tool needed to continue the user's task. Return an empty tool_calls "
+                    "array only when no currently loaded tool should be executed. If a relevant capability is listed but "
                     "not loaded, select load_tools for that capability instead of guessing its schema. Calls in one "
                     "response must be independent; a later call must not depend on an earlier call's result. Treat the "
                     "previously-completed-tool-calls section, when present, as factual history only. Repetition may be "

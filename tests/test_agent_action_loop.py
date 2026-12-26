@@ -2191,6 +2191,8 @@ def test_single_responsibility_tool_prompt_highlights_completed_observation(make
     assert '"tool_name":"read_file"' in prompt
     assert '"path":"a.txt"' in prompt
     assert "recorded execution; corresponding result/error evidence" in prompt
+    assert "do not return an empty tool_calls array merely to explain, wait, or restate the result" in prompt
+    assert "select the next concrete permitted tool needed to continue the user's task" in prompt
     assert "Repetition may be semantically useful when external state or freshness matters" in prompt
 
 
