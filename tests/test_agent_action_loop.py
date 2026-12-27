@@ -3036,6 +3036,7 @@ def test_explicit_only_tool_phrase_is_recognized(make_config):
     runtime = AgentRuntime(make_config(model__context_limit=32_000), model_client=FakeModelClient([]))
     assert runtime._explicit_only_tool_name("Use the read_text capability only. Read README.md.") == "read_text"
     assert runtime._explicit_only_tool_name("Use the read_text tool only. Read README.md.") == "read_text"
+    assert runtime._explicit_only_tool_name("Use only search_in_file. Search this file.") == "search_in_file"
     assert runtime._explicit_only_tool_name("Do not use the read_text capability only; use another method.") is None
 
 def test_explicit_required_tool_with_no_other_tools_restricts_discovery(make_config):

@@ -2437,16 +2437,16 @@ class AgentRuntime:
 
     @staticmethod
     def _explicit_only_tool_name(original_request: str) -> str | None:
-        for candidate in re.finditer(
-            r"\b(?:please\s+)?(?:use\s+)(?:the\s+)?"
-            r"([a-zA-Z][a-zA-Z0-9_.-]*)\s+(?:tool|capability)\s+only\b",
-            original_request,
-            flags=re.IGNORECASE,
-        ):
-            prefix = original_request[max(0, candidate.start() - 24):candidate.start()].lower()
-            if re.search(r"(?:\bnot|\bnever|\bdon't|\bdo\s+not)\s*$", prefix):
-                continue
-            return candidate.group(1).lower()
+        patterns = (
+            r"\b(?:please\s+)?use\s+only\s+([a-zA-Z][a-zA-Z0-9_.-]*)\b",
+            r"\b(?:please\s+)?use\s+(?:the\s+)?([a-zA-Z][a-zA-Z0-9_.-]*)(?:\s+(?:tool|capability))\s+only\b",
+        )
+        for pattern in patterns:
+            for candidate in re.finditer(pattern, original_request, flags=re.IGNORECASE):
+                prefix = original_request[max(0, candidate.start() - 24):candidate.start()].lower()
+                if re.search(r"(?:\bnot|\bnever|\bdon't|\bdo\s+not)\s*$", prefix):
+                    continue
+                return candidate.group(1).lower()
         return None
 
     @staticmethod
