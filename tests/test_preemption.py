@@ -1194,9 +1194,11 @@ def test_startup_prewarm_verifies_existing_history_without_creating_a_session(ma
                       wraps=runtime.create_or_load_user_session) as loader:
         asyncio.run(service._prewarm_existing_orchestrator())
         assert service._orchestrator_cached_state is not None
-        assert loader.call_count == 1
+        # Prewarm rebuilds the already-existing durable journal directly; it must
+        # not create or load a user session object as a side effect.
+        assert loader.call_count == 0
         service.orchestrator_message("Another greeting.")
-        assert loader.call_count == 1
+        assert loader.call_count == 0
 
 
 def test_orchestrator_preserves_user_facing_answer_whitespace_verbatim(make_config) -> None:
