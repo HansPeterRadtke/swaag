@@ -1564,6 +1564,22 @@ def test_invalid_tool_input_is_rejected_before_execution(make_config) -> None:
     assert len(client.requests) >= 2
 
 
+def test_missing_output_read_recovery_requires_creation_before_repeat(make_config, tmp_path):
+    config = make_config(model__context_limit=32_000)
+    config.sessions.root = tmp_path / "sessions"
+    config.tools.read_roots = [tmp_path]
+    missing = _action(tool_calls=[("read_file", {"path": "result.json"})], continue_loop=True)
+    finish = _action(message="done", continue_loop=False)
+    client = FakeModelClient([missing, finish])
+    runtime = AgentRuntime(config, model_client=client)
+    result = runtime.run_turn("Create result.json and then verify it by reading the file.")
+    assert result.assistant_text == "done"
+    assert len(client.requests) == 2
+    prompt = str(client.requests[1]["prompt"])
+    assert "do not repeat the same read" in prompt
+    assert "next concrete action must create it" in prompt
+
+
 def test_failed_run_tests_is_evidence_not_permanent_completion_gate(make_config) -> None:
     failing = _action(
         tool_calls=[("run_tests", {"command": ["python3", "-c", "raise SystemExit(1)"], "background": False})],

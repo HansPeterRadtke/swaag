@@ -1810,8 +1810,11 @@ class AgentRuntime:
                             "An error is not proof that an externally effective action did nothing: never repeat "
                             "an unverified Send, provider or other side effect merely because an error was returned. "
                             "If a requested path does not exist, a permitted directory listing may reveal the "
-                            "real source path. Only retry the exact same failed invocation when there is a "
-                            "specific reason to believe its underlying state could have changed."
+                            "real source path. do not repeat the same read blindly. If that path is an expected "
+                            "output artifact, the next concrete action must create it with an authorized "
+                            "write/edit operation or otherwise establish its real location before attempting to read it. "
+                            "Only retry the exact same failed invocation when there is a specific reason to believe "
+                            "its underlying state could have changed."
                         )
                         self.history.record_event(
                             state,
