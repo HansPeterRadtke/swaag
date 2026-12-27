@@ -1186,6 +1186,8 @@ class AgentRuntime:
             state_changed_during_call = False
 
             for validation_attempt in range(1, 4):
+                force_capability_discovery = validation_feedback.startswith("FORCE_CAPABILITY_DISCOVERY:")
+                discovery_feedback = validation_feedback.partition(":")[2].lstrip() if force_capability_discovery else validation_feedback
                 tool_specs = self.tools.staged_prompt_tuples(
                     self.config, loaded_tool_names, delegated_specs,
                     runtime_capabilities=runtime_capabilities,
@@ -1202,17 +1204,17 @@ class AgentRuntime:
                         concrete_tool_specs = [
                             item for item in tool_specs if str(item[0]) != "load_tools"
                         ]
-                        # First give the model the concrete schemas it has already loaded.
-                        # Discovery is only another semantic responsibility when the focused
-                        # tool-call decision declines all currently loaded tools.
-                        if concrete_tool_specs:
+                        # After a bounded repeated-read or missing-file recovery, the loaded
+                        # capability may be insufficient. Force capability discovery before
+                        # asking the model for another concrete tool action.
+                        if concrete_tool_specs and not force_capability_discovery:
                             candidate_action = self._single_responsibility_tool_action(
                                 state,
                                 original_request=original_request,
                                 pending_messages=pending_messages,
                                 tool_specs=concrete_tool_specs,
                                 capability_index=[],
-                                validation_feedback=validation_feedback,
+                                validation_feedback=discovery_feedback,
                                 seed_offset=(mechanical_attempt - 1) * 7 + validation_attempt,
                                 budget_reports=budget_reports,
                                 caller_terminal_schema=caller_terminal_schema,
@@ -1224,7 +1226,7 @@ class AgentRuntime:
                                 pending_messages=pending_messages,
                                 capability_index=capability_index,
                                 loaded_tool_names=loaded_tool_names,
-                                validation_feedback=validation_feedback,
+                                validation_feedback=discovery_feedback,
                                 seed_offset=(mechanical_attempt - 1) * 7 + validation_attempt + 1,
                                 budget_reports=budget_reports,
                                 caller_terminal_schema=caller_terminal_schema,
@@ -1606,7 +1608,7 @@ class AgentRuntime:
                     read_signature = stable_json_dumps(selected_action.tool_calls[0].arguments, indent=None)
                     if repeated_successful_reads.get(read_signature, 0) >= 2:
                         recovery_feedback = (
-                            "This exact read_file call already succeeded twice with no intervening productive tool. "
+                            "FORCE_CAPABILITY_DISCOVERY: This exact read_file call already succeeded twice with no intervening productive tool. "
                             "Do not read the same file again. Use the observed contents to calculate, write/edit the "
                             "requested output, inspect a different required path, or finish truthfully from evidence."
                         )
@@ -1824,7 +1826,14 @@ class AgentRuntime:
                         # Successful repetition and changed failure evidence
                         # remain semantic decisions. Only an identical recorded
                         # failure past the per-turn budget stops the turn.
-                        recovery_feedback = (
+                        recovery_prefix = (
+                            "FORCE_CAPABILITY_DISCOVERY: "
+                            if tool_call.tool_name == "read_file"
+                            and isinstance(last_error, dict)
+                            and last_error.get("error_type") == "FilesystemError"
+                            else ""
+                        )
+                        recovery_feedback = recovery_prefix + (
                             f"The concrete invocation of {tool_call.tool_name!r} failed mechanically. "
                             "The capability remains available. Inspect the exact tool error already visible in "
                             "history before selecting the next action. Correct the arguments, choose another "

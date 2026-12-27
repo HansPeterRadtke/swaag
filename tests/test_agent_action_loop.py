@@ -2846,6 +2846,7 @@ def test_single_responsibility_recovers_from_real_tool_error(make_config):
     config.tools.enabled = ['read_file', 'calculator']
     client = FakeModelClient([
         json.dumps({'tool_calls': [{'tool_name': 'read_file', 'arguments': {'path': 'missing-input.txt'}}]}),
+        json.dumps({'capability': 'calculator'}),
         json.dumps({'tool_calls': [{'tool_name': 'calculator', 'arguments': {'expression': '17 * 19'}}]}),
         json.dumps({'tool_calls': []}),
         json.dumps({'assistant_message': 'The file is missing. The product is 323.', 'silent_completion': False}),
