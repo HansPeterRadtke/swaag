@@ -2446,6 +2446,35 @@ class AgentRuntime:
         if not available:
             return None
         names = [str(item[0]) for item in available]
+        request_lower = original_request.lower()
+        observed_tool_evidence = any(
+            message.role == "tool" and message.name in {"read_file", "read_text", "list_files", "calculator"}
+            for message in state.messages
+        )
+        preferred_capability: str | None = None
+        if observed_tool_evidence:
+            if any(word in request_lower for word in ("calculate", "compute", "sum", "total", "average")) and "calculator" in names:
+                preferred_capability = "calculator"
+            elif any(word in request_lower for word in ("write", "save", "create", "store")) and "write_file" in names:
+                preferred_capability = "write_file"
+        if preferred_capability is not None:
+            arguments = self.tools.get("load_tools").validate({"tool_names": [preferred_capability]})
+            return action_from_payload(
+                {
+                    "assistant_message": "",
+                    "tool_calls": [{"tool_name": "load_tools", "arguments": arguments}],
+                    "continue_loop": True,
+                    "silent_completion": False,
+                    "status": {
+                        "situation": "A required capability was identified from the user's explicit task semantics and existing evidence.",
+                        "action": "Load its exact tool schema.",
+                        "reason": "Capability selection is mechanically determined by an explicit required operation.",
+                        "importance": "normal",
+                    },
+                    "questions": [],
+                },
+                enabled_tool_names=["load_tools"],
+            )
         contract = agent_capability_selection_contract(names)
 
         def build_assembly(messages, components, projections, mode):

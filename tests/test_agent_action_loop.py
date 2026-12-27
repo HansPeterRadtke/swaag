@@ -2175,6 +2175,30 @@ def test_fused_mode_keeps_legacy_action_contract(make_config):
     assert "load_tools" not in names
 
 
+def test_single_responsibility_loads_required_calculator_after_observation(make_config):
+    config = make_config(
+        model__max_semantic_responsibilities_per_call=1,
+        tools__staged_discovery=True,
+        model__context_limit=32_000,
+        tools__enabled=["read_file", "calculator"],
+    )
+    runtime = AgentRuntime(config, model_client=FakeModelClient([]))
+    state = runtime.create_or_load_session()
+    runtime._record_message(state, Message(
+        role="tool", name="read_file", content="A,2,7", created_at="t1",
+        metadata={"output": {"path": "input.csv", "text": "A,2,7"},
+                  "validated_input": {"path": "input.csv"}, "raw_input": {"path": "input.csv"}},
+    ))
+    action = runtime._single_responsibility_capability_action(
+        state, original_request="Read input.csv and calculate the total.",
+        pending_messages=[], capability_index=runtime.tools.capability_index(config),
+        loaded_tool_names={"read_file"}, validation_feedback="", seed_offset=1,
+    )
+    assert action is not None
+    assert action.tool_calls[0].tool_name == "load_tools"
+    assert action.tool_calls[0].arguments["tool_names"] == ["calculator"]
+
+
 def test_single_responsibility_staged_discovery_selects_capability_then_loads_it(make_config):
     config = make_config(
         model__max_semantic_responsibilities_per_call=1,
