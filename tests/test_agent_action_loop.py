@@ -3027,6 +3027,27 @@ def test_explicit_only_tool_phrase_is_recognized(make_config):
     assert runtime._explicit_only_tool_name("Use the read_text tool only. Read README.md.") == "read_text"
     assert runtime._explicit_only_tool_name("Do not use the read_text capability only; use another method.") is None
 
+def test_explicit_required_tool_with_no_other_tools_restricts_discovery(make_config):
+    config = make_config(
+        model__context_limit=32_000,
+        model__max_semantic_responsibilities_per_call=1,
+        tools__staged_discovery=True,
+    )
+    model = FakeModelClient([
+        _action(tool_calls=[("calculator", {"expression": "37 + 44"})], continue_loop=True),
+        _action(tool_calls=[], continue_loop=True),
+        _action(message="81", continue_loop=False),
+    ])
+    runtime = AgentRuntime(config, model_client=model)
+    result = runtime.run_turn(
+        "Use the calculator tool to compute 37 + 44. Do not use any other tool. Reply only with the number."
+    )
+    assert result.assistant_text == "81"
+    events = runtime.history.read_history(result.session_id)
+    assert [e.payload["tool_name"] for e in events if e.event_type == "tool_called"] == ["calculator"]
+    assert not any(req["contract"] == "agent_capability_selection" for req in model.requests)
+
+
 def test_explicit_required_tool_cannot_be_skipped(make_config):
     config = make_config(model__context_limit=32_000)
     model = FakeModelClient([

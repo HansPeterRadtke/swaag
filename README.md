@@ -13,6 +13,8 @@ Do not connect a normal voice/chat client directly to Task API create/message/st
 
 The model owns semantic choices. Python owns schemas, constrained decoding, path and permission policy, exact context accounting, tool execution, persistence, replay, retries, and deterministic verification. The runtime never silently repairs semantic output with hard-coded planner logic.
 
+When a direct-session user explicitly requires a named tool and says "Do not use any other tool", staged discovery limits the exposed tool schemas and capability selection to that named tool. This is a tool-selection restriction, not an authorization grant. An ordinary request without that explicit restriction keeps model-directed discovery; the independent completion check still verifies observed tool evidence.
+
 ## Runtime environment
 
 Swaag is a standard `pyproject.toml` package. Development environments may live in the checkout, but installed programs and optional services use a reproducible runtime environment under `/data/var/swaag` so service execution never depends on a user's home directory. `uv.lock` pins the resolved dependency graph, and `scripts/install-runtime-env.sh` installs the required Python under `/data/var/swaag/python`, creates `/data/var/swaag/venv`, and synchronizes only the base runtime dependencies unless extras are explicitly requested.

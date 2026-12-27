@@ -1074,6 +1074,10 @@ class AgentRuntime:
         )
         explicit_required_tool_name = self._explicit_required_tool_name(original_request)
         explicit_only_tool_name = self._explicit_only_tool_name(original_request)
+        if (explicit_only_tool_name is None and explicit_required_tool_name is not None
+                and re.search(r"\b(?:do\s+not|don't|never)\s+use\s+any\s+other\s+tools?\b",
+                              original_request, flags=re.IGNORECASE)):
+            explicit_only_tool_name = explicit_required_tool_name
         if explicit_only_tool_name is not None:
             explicit_required_tool_name = explicit_only_tool_name
         if (
