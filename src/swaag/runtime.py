@@ -1073,6 +1073,9 @@ class AgentRuntime:
             else set(base_capability_names)
         )
         explicit_required_tool_name = self._explicit_required_tool_name(original_request)
+        explicit_only_tool_name = self._explicit_only_tool_name(original_request)
+        if explicit_only_tool_name is not None:
+            explicit_required_tool_name = explicit_only_tool_name
         if (
             self.config.tools.staged_discovery
             and explicit_required_tool_name in base_capability_names
@@ -1192,6 +1195,11 @@ class AgentRuntime:
                     self.config, loaded_tool_names, delegated_specs,
                     runtime_capabilities=runtime_capabilities,
                 )
+                if explicit_only_tool_name is not None:
+                    tool_specs = [
+                        item for item in tool_specs
+                        if str(item[0]) in {explicit_only_tool_name, "load_tools"}
+                    ]
                 tool_names = [str(item[0]) for item in tool_specs]
                 if self._single_responsibility_mode():
                     try:
@@ -2408,6 +2416,20 @@ class AgentRuntime:
                 },
             )
             self.history.mark_control_message_processed(state.session_id, control_id)
+
+    @staticmethod
+    def _explicit_only_tool_name(original_request: str) -> str | None:
+        for candidate in re.finditer(
+            r"\b(?:please\s+)?(?:use\s+)(?:the\s+)?"
+            r"([a-zA-Z][a-zA-Z0-9_.-]*)\s+(?:tool|capability)\s+only\b",
+            original_request,
+            flags=re.IGNORECASE,
+        ):
+            prefix = original_request[max(0, candidate.start() - 24):candidate.start()].lower()
+            if re.search(r"(?:\bnot|\bnever|\bdon't|\bdo\s+not)\s*$", prefix):
+                continue
+            return candidate.group(1).lower()
+        return None
 
     @staticmethod
     def _explicit_required_tool_name(original_request: str) -> str | None:
