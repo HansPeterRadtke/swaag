@@ -1237,7 +1237,10 @@ class AgentRuntime:
                                 state,
                                 original_request=original_request,
                                 pending_messages=pending_messages,
-                                capability_index=capability_index,
+                                capability_index=(
+                                    [item for item in capability_index if str(item[0]) == explicit_only_tool_name]
+                                    if explicit_only_tool_name is not None else capability_index
+                                ),
                                 loaded_tool_names=loaded_tool_names,
                                 validation_feedback=discovery_feedback,
                                 seed_offset=(mechanical_attempt - 1) * 7 + validation_attempt + 1,
