@@ -1104,6 +1104,17 @@ class AgentRuntime:
                 "runtime_snapshot_lookup" in base_capability_names else "orchestration_control")
         tool_results: list[ToolExecutionResult] = []
         budget_reports: list[BudgetReport] = []
+        if explicit_only_tool_name is not None and explicit_only_tool_name not in base_capability_names:
+            # A user-only restriction cannot be satisfied by a disabled or absent
+            # capability. Fail before model inference rather than asking the model
+            # to hallucinate its result or to choose a prohibited substitute.
+            return self._finish_turn(
+                state,
+                f"The requested {explicit_only_tool_name} capability is not enabled in this runtime. "
+                "No tool was executed; the task is incomplete.",
+                tool_results, budget_reports,
+                termination_reason="explicit_only_capability_unavailable",
+            )
         validation_failure_counts: dict[str, int] = {}
         recovery_feedback = ""
         initial_action_output_minimum = (

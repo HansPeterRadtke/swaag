@@ -13,7 +13,7 @@ Do not connect a normal voice/chat client directly to Task API create/message/st
 
 The model owns semantic choices. Python owns schemas, constrained decoding, path and permission policy, exact context accounting, tool execution, persistence, replay, retries, and deterministic verification. The runtime never silently repairs semantic output with hard-coded planner logic.
 
-When a direct-session user explicitly requires a named tool and says "Do not use any other tool", staged discovery limits the exposed tool schemas and capability selection to that named tool. This is a tool-selection restriction, not an authorization grant. An ordinary request without that explicit restriction keeps model-directed discovery; the independent completion check still verifies observed tool evidence.
+When a direct-session user explicitly requires a named tool and says "Do not use any other tool", staged discovery limits the exposed tool schemas and capability selection to that named tool. This is a tool-selection restriction, not an authorization grant. An ordinary request without that explicit restriction keeps model-directed discovery; the independent completion check still verifies observed tool evidence. If a request explicitly limits execution to a capability that is not enabled, the runtime now stops before model inference with an explicit incomplete result; it does not invent a tool result or substitute a different capability.
 
 ## Runtime environment
 

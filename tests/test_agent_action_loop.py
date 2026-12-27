@@ -3021,6 +3021,17 @@ def test_combined_agent_mode_can_retry_exact_same_read_after_external_file_appea
 
 
 
+def test_explicit_only_unavailable_capability_stops_without_inference(make_config):
+    config = make_config(model__context_limit=32_000)
+    model = FakeModelClient([])
+    runtime = AgentRuntime(config, model_client=model)
+    result = runtime.run_turn("Use the workspace_snapshot capability only. Report file_count.")
+    assert result.termination_reason == "explicit_only_capability_unavailable"
+    assert "not enabled" in result.assistant_text
+    assert not model.requests
+    assert not result.tool_results
+
+
 def test_explicit_only_tool_phrase_is_recognized(make_config):
     runtime = AgentRuntime(make_config(model__context_limit=32_000), model_client=FakeModelClient([]))
     assert runtime._explicit_only_tool_name("Use the read_text capability only. Read README.md.") == "read_text"
