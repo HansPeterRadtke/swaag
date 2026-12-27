@@ -1,6 +1,9 @@
 # Explicit enrolled SWAAG-core model profile. Use swaag-core-q4, not the
 # generic host launcher. Live capacity is read through the named booking.
 [model]
+# Keep each model call to one semantic responsibility. This avoids unbounded fused
+# tool-call arrays that can repeat staged discovery instead of selecting an action.
+max_semantic_responsibilities_per_call = 1
 base_url = "http://10.8.0.7:14829/v1"
 completion_endpoint = "/chat/completions"
 tokenize_endpoint = "/tokenize"
