@@ -336,7 +336,17 @@ class FilesystemManager:
         results: list[dict[str, object]] = []
         match_index = 0
         for relative_path in self.list_files(path_text, cwd=cwd):
-            path, text = self.read_text(relative_path, cwd=str(self.workspace_root))
+            path = self.resolve_existing_file_path(relative_path, cwd=str(self.workspace_root))
+            try:
+                raw = path.read_bytes()
+                # Repository searches are text operations. Binary or non-UTF-8
+                # assets are valid workspace files, but are not searchable text;
+                # skip them rather than aborting the entire repository search.
+                if b"\x00" in raw:
+                    continue
+                text = raw.decode("utf-8", errors="strict")
+            except UnicodeDecodeError:
+                continue
             for match in self._iter_text_matches(
                 text,
                 pattern=pattern,

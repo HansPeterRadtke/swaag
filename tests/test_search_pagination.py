@@ -110,6 +110,26 @@ def test_repo_search_pagination_is_stable_across_file_boundaries(
     ]
 
 
+def test_repo_search_skips_binary_and_non_utf8_files(make_config, tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("needle text\n", encoding="utf-8")
+    (tmp_path / "binary.dat").write_bytes(b"\x00\x85\xffneedle")
+    (tmp_path / "legacy.bin").write_bytes(b"\x85\xffneedle")
+    config = make_config()
+    state = _state(config, "session_repo_search_binary_files")
+    registry = ToolRegistry()
+    base = {
+        "path": ".", "pattern": "needle", "regex": False,
+        "ignore_case": False, "start_index": 0, "max_matches": 10,
+    }
+
+    _, result = registry.dispatch("search_repo", base, config, state)
+
+    assert result.output["finished"] is True
+    assert result.output["match_count"] == 1
+    assert result.output["matched_files"] == ["a.txt"]
+    assert result.output["matches"][0]["line_text"] == "needle text"
+
+
 def test_search_start_index_rejects_boolean_and_negative_values(make_config) -> None:
     tool = ToolRegistry().get("search_in_file")
 
