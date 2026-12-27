@@ -414,6 +414,7 @@ def test_managed_bundle_uses_existing_generation_and_parent_owns_release(make_co
     t = CoreQ4Transport(factory=_BundleFixtureHelper, managed_bundle=binding)
     with t:
         assert t.evidence()["booking_lifecycle"] == "parent_owned_managed_bundle"
+        assert isinstance(t.evidence()["admission_elapsed_seconds"], float)
         assert not t.evidence()["local_detached"]
         assert LlamaCppClient(cfg).context_limit_resolution()[0] == 16384
         assert [x[0] for x in t.booking.rpc_calls] == ["get", "get", "credential", "get"]

@@ -575,6 +575,7 @@ class CoreQ4Transport:
         self._stream = None
         self._entered = False
         self._release_state = None
+        self._admission_elapsed_seconds = None
 
     def validate_config(self, config):
         m, c = config.model, config.context
@@ -601,13 +602,16 @@ class CoreQ4Transport:
             self.booking = factory(self.project, "q4", request_key=self.request_key,
                                    duration_seconds=self.duration_seconds,
                                    connection_factory=self._connection)
+            admission_started = time.monotonic()
             try:
                 self.booking.__enter__()
             except BaseException:
+                self._admission_elapsed_seconds = round(time.monotonic() - admission_started, 6)
                 # The installed helper owns cleanup of an unsuccessful enter.
                 # Preserve its observation; never issue a second release.
                 self._release_state = getattr(self.booking, "release_state", None)
                 raise
+            self._admission_elapsed_seconds = round(time.monotonic() - admission_started, 6)
             try:
                 row = self.booking.row
                 if (self.booking.resource != RESOURCE or self.booking.project != self.project
@@ -656,6 +660,7 @@ class CoreQ4Transport:
             raise RuntimeError("Core Q4 booking not initialized")
         row = self.booking.row
         return {"project": self.project, "resource": RESOURCE, "booking_id": self.booking.id,
+                "admission_elapsed_seconds": self._admission_elapsed_seconds,
                 "generation": row.get("generation"), "state": row.get("state"),
                 "release_state": self._release_state, **self._lifecycle_evidence()}
 
@@ -697,6 +702,7 @@ class CoreQ4Transport:
             "project": self.project, "resource": RESOURCE,
             "request_key": self.request_key,
             "booking_id": ident if bound else None,
+            "admission_elapsed_seconds": self._admission_elapsed_seconds,
             "generation": generation, "state": state,
             "release_state": release,
             "lease_terminal_observed": terminal,

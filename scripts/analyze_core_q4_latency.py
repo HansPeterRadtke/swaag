@@ -29,12 +29,18 @@ def summarize(path: Path) -> dict:
             prompt = float(native.get("prompt_ms", 0)) / 1000
             generation = float(native.get("predicted_ms", 0)) / 1000
             headers = transport.get("headers_seconds")
+            raw_request = c.get("raw_request") or {}
+            booking = (raw_request.get("core_q4_booking")
+                       or (raw.get("core_q4_booking") if isinstance(raw, dict) else None)
+                       or {})
+            admission = booking.get("admission_elapsed_seconds")
             rows.append({
                 "sequence": event.get("sequence"),
                 "kind": payload.get("kind", "unknown"),
                 "elapsed_seconds": round(elapsed, 3),
                 "first_token_seconds": round(first, 3),
                 "headers_seconds": round(float(headers), 3) if headers is not None else None,
+                "broker_admission_seconds": round(float(admission), 3) if admission is not None else None,
                 "provider_prompt_seconds": round(prompt, 3) if "prompt_ms" in native else None,
                 "provider_generation_seconds": round(generation, 3) if "predicted_ms" in native else None,
                 "output_tokens": c.get("completion_tokens"),
