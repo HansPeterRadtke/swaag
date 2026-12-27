@@ -1620,6 +1620,23 @@ def test_no_enabled_domain_tools_exposes_only_staged_discovery_loader(make_confi
     assert runtime.tools.capability_index(config) == []
 
 
+def test_third_identical_successful_read_is_rejected_until_progress(make_config, tmp_path):
+    config = make_config(model__context_limit=32_000)
+    config.sessions.root = tmp_path / "sessions"
+    config.tools.read_roots = [tmp_path]
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    repeated = _action(tool_calls=[("read_file", {"path": "a.txt"})], continue_loop=True)
+    finish = _action(message="done", continue_loop=False)
+    client = FakeModelClient([repeated, repeated, repeated, finish])
+    runtime = AgentRuntime(config, model_client=client)
+    result = runtime.run_turn("Read a.txt and answer after processing its contents.")
+    assert result.assistant_text == "done"
+    events = runtime.history.read_history(result.session_id)
+    calls = [e for e in events if e.event_type == "tool_called" and e.payload.get("tool_name") == "read_file"]
+    assert len(calls) == 2
+    assert any(e.event_type == "agent_action_rejected" and "repeated_successful_read" in str(e.payload.get("reason", "")) for e in events)
+
+
 def test_immediate_duplicate_action_is_allowed_to_execute_again(make_config, tmp_path) -> None:
     config = make_config(model__context_limit=32_000)
     config.sessions.root = tmp_path / "sessions"

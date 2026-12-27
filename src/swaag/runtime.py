@@ -1111,6 +1111,7 @@ class AgentRuntime:
         identical_tool_failures: dict[str, int] = {}
         completion_rejections = 0
         redundant_discovery_cycles = 0
+        repeated_successful_reads: dict[str, int] = {}
 
         while True:
             mechanical_attempt += 1
@@ -1598,6 +1599,27 @@ class AgentRuntime:
             accepted_actions += 1
 
             if selected_action.tool_calls:
+                if (
+                    len(selected_action.tool_calls) == 1
+                    and selected_action.tool_calls[0].tool_name == "read_file"
+                ):
+                    read_signature = stable_json_dumps(selected_action.tool_calls[0].arguments, indent=None)
+                    if repeated_successful_reads.get(read_signature, 0) >= 2:
+                        recovery_feedback = (
+                            "This exact read_file call already succeeded twice with no intervening productive tool. "
+                            "Do not read the same file again. Use the observed contents to calculate, write/edit the "
+                            "requested output, inspect a different required path, or finish truthfully from evidence."
+                        )
+                        self.history.record_event(
+                            state, "agent_action_rejected", {
+                                "action_index": action_index,
+                                "validation_attempt": 0,
+                                "reason": "repeated_successful_read",
+                                "read_signature": read_signature,
+                                "repetitions": repeated_successful_reads[read_signature],
+                            },
+                        )
+                        continue
                 self._raise_if_run_cancelled(state)
                 early_tool_acknowledged = (
                     bool(user_control_id)
@@ -1823,6 +1845,11 @@ class AgentRuntime:
                         )
                     if result is not None:
                         tool_results.append(result)
+                        if tool_call.tool_name == "read_file":
+                            read_signature = stable_json_dumps(tool_call.arguments, indent=None)
+                            repeated_successful_reads[read_signature] = repeated_successful_reads.get(read_signature, 0) + 1
+                        else:
+                            repeated_successful_reads.clear()
                         if tool_call.tool_name == "load_tools":
                             newly_loaded = [
                                 str(name)
