@@ -1204,10 +1204,15 @@ class AgentRuntime:
                         concrete_tool_specs = [
                             item for item in tool_specs if str(item[0]) != "load_tools"
                         ]
-                        # After a bounded repeated-read or missing-file recovery, the loaded
-                        # capability may be insufficient. Force capability discovery before
-                        # asking the model for another concrete tool action.
-                        if concrete_tool_specs and not force_capability_discovery:
+                        required_write = any(word in original_request.lower() for word in ("write", "save", "create", "store"))
+                        required_compute = any(word in original_request.lower() for word in ("calculate", "compute", "sum", "total", "average"))
+                        needs_unloaded_required_capability = (
+                            bool(tool_results)
+                            and self.config.tools.staged_discovery
+                            and ((required_write and "write_file" in available_capability_names and "write_file" not in loaded_tool_names)
+                                 or (required_compute and "calculator" in available_capability_names and "calculator" not in loaded_tool_names))
+                        )
+                        if concrete_tool_specs and not force_capability_discovery and not needs_unloaded_required_capability:
                             candidate_action = self._single_responsibility_tool_action(
                                 state,
                                 original_request=original_request,
