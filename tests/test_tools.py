@@ -648,14 +648,50 @@ def test_runtime_fails_closed_when_persisted_effect_verification_fails(
     assert "tool_result" not in event_types
 
 
-def test_write_file_effect_rejects_noop_write(make_config, tmp_path: Path) -> None:
+def test_write_file_noop_is_verified_without_a_side_effect(make_config, tmp_path: Path) -> None:
     target = tmp_path / "sample.txt"
     target.write_text("same\n", encoding="utf-8")
     state = _empty_state()
     config = make_config(tools__allow_side_effect_tools=True)
     environment = AgentEnvironment(config, state)
-    with pytest.raises(ToolValidationError, match="would make no change"):
-        environment.write_file(str(target), "same\n", create=False)
+    result = environment.write_file(str(target), "same\n", create=False)
+
+    assert result.output["written"] is False
+    assert result.output["changed"] is False
+    assert result.output["existed_before"] is True
+    assert result.output["before_sha256"] == result.output["after_sha256"]
+    passed, evidence = WriteFileTool().verify_effect(result, environment)
+    assert passed is True
+    assert evidence["verified_noop"] is True
+    assert evidence["persisted"] is True
+    assert target.read_text(encoding="utf-8") == "same\n"
+
+
+def test_runtime_records_verified_noop_write_without_uncertain_effect(make_config, tmp_path: Path) -> None:
+    target = tmp_path / "runtime-noop.txt"
+    target.write_text("same\n", encoding="utf-8")
+    config = make_config(
+        tools__enabled=["write_file"],
+        tools__allow_side_effect_tools=True,
+        editor__allow_writes=True,
+        editor__allowed_write_paths=[str(target)],
+    )
+    runtime = AgentRuntime(config, model_client=object())
+
+    run = runtime.execute_tool_once(
+        "write_file",
+        {"path": str(target), "content": "same\n", "create": False},
+    )
+
+    assert run.error is None
+    assert run.tool_result is not None
+    events = runtime.history.read_history(run.session_id)
+    verification = [e for e in events if e.event_type == "tool_effect_verified"]
+    assert len(verification) == 1
+    assert verification[0].payload["evidence"]["verified_noop"] is True
+    assert not any(e.event_type == "tool_effect_verification_failed" for e in events)
+    assert not runtime.history.has_unresolved_tool_effect(run.session_id)
+    assert target.read_text(encoding="utf-8") == "same\n"
 
 
 def test_edit_tool_write_blocked_by_editor_policy(make_config, tmp_path: Path) -> None:
@@ -1342,7 +1378,7 @@ def test_editor_write_allowlist_blocks_protected_files_and_allows_declared_targe
     assert protected.read_text(encoding="utf-8") == "assert True\n"
 
 
-def test_real_noop_edit_and_write_are_rejected_as_no_progress(make_config, tmp_path: Path) -> None:
+def test_real_noop_edit_is_rejected_but_write_is_verified_as_noop(make_config, tmp_path: Path) -> None:
     target = tmp_path / "sample.txt"
     target.write_text("same\n", encoding="utf-8")
     state = _empty_state()
@@ -1356,8 +1392,12 @@ def test_real_noop_edit_and_write_are_rejected_as_no_progress(make_config, tmp_p
             {"path": str(target), "operation": "replace_exact", "old_text": "same", "new_text": "same", "dry_run": False},
             context,
         )
-    with pytest.raises(ToolValidationError, match="would make no change"):
-        environment.write_file(str(target), "same\n", create=False)
+    result = environment.write_file(str(target), "same\n", create=False)
+    assert result.output["written"] is False
+    assert result.output["changed"] is False
+    passed, evidence = WriteFileTool().verify_effect(result, environment)
+    assert passed is True
+    assert evidence["verified_noop"] is True
     preview = environment.preview_or_apply_edit(
         {"path": str(target), "operation": "replace_exact", "old_text": "same", "new_text": "same", "dry_run": True},
         context,

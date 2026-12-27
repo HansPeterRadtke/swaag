@@ -1458,7 +1458,13 @@ class WriteFileTool(Tool):
         evidence["current_sha256"] = current_sha256
         evidence["persisted"] = current_sha256 == after_sha256
         evidence["real_change"] = changed is True and (existed_before is False or before_sha256 != after_sha256)
-        passed = bool(evidence["persisted"]) and bool(evidence["real_change"])
+        evidence["verified_noop"] = (
+            changed is False
+            and existed_before is True
+            and before_sha256 == after_sha256
+            and current_sha256 == after_sha256
+        )
+        passed = bool(evidence["persisted"]) and (bool(evidence["real_change"]) or bool(evidence["verified_noop"]))
         if not passed:
             evidence["reason"] = "tool_effect_not_persisted"
         return passed, evidence

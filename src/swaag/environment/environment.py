@@ -405,12 +405,8 @@ class AgentEnvironment:
         elif not create:
             raise ToolValidationError(f"write_file target does not exist: {path}")
         self._assert_write_allowed(path)
-        if existed_before and original_text == content:
-            raise ToolValidationError(
-                "write_file would make no change to the current file; use the existing evidence or write materially different content: "
-                + stable_json_dumps({"path": str(path), "current_text": original_text})
-            )
-        if existed_before:
+        is_noop = existed_before and original_text == content
+        if existed_before and not is_noop:
             self._reject_new_python_syntax_error(path, original_text, content)
         generated = [
             ToolGeneratedEvent("file_read_requested", {"path": str(path), "reason": "write_file"}),
@@ -426,21 +422,25 @@ class AgentEnvironment:
                     "new_text": content,
                     "original_text": original_text,
                 },
-                derived_writes=[
-                    DerivedFileWrite(
-                        path=str(path),
-                        content=content,
-                        backup_content=original_text if original_text and self.config.editor.create_backups else None,
-                        backup_suffix=self.config.editor.backup_suffix,
-                    )
-                ],
+                derived_writes=(
+                    []
+                    if is_noop
+                    else [
+                        DerivedFileWrite(
+                            path=str(path),
+                            content=content,
+                            backup_content=original_text if original_text and self.config.editor.create_backups else None,
+                            backup_suffix=self.config.editor.backup_suffix,
+                        )
+                    ]
+                ),
             ),
         ]
         output = {
             "path": str(path),
-            "written": True,
+            "written": not is_noop,
             "size_chars": len(content),
-            "changed": (not existed_before) or original_text != content,
+            "changed": not is_noop,
             "existed_before": existed_before,
             "before_sha256": sha256_text(original_text),
             "after_sha256": sha256_text(content),
