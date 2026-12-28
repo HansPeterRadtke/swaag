@@ -1213,10 +1213,11 @@ class AgentRuntime:
                     self.config, loaded_tool_names, delegated_specs,
                     runtime_capabilities=runtime_capabilities,
                 )
-                if explicit_only_tool_name is not None:
+                recovery_only_tool_name = recovery_preferred_tool or explicit_only_tool_name
+                if recovery_only_tool_name is not None:
                     tool_specs = [
                         item for item in tool_specs
-                        if str(item[0]) in {explicit_only_tool_name, "load_tools"}
+                        if str(item[0]) in {recovery_only_tool_name, "load_tools"}
                     ]
                 tool_names = [str(item[0]) for item in tool_specs]
                 if self._single_responsibility_mode():
@@ -1256,8 +1257,8 @@ class AgentRuntime:
                                 original_request=original_request,
                                 pending_messages=pending_messages,
                                 capability_index=(
-                                    [item for item in capability_index if str(item[0]) == explicit_only_tool_name]
-                                    if explicit_only_tool_name is not None else capability_index
+                                    [item for item in capability_index if str(item[0]) == recovery_only_tool_name]
+                                    if recovery_only_tool_name is not None else capability_index
                                 ),
                                 loaded_tool_names=loaded_tool_names,
                                 validation_feedback=discovery_feedback,
