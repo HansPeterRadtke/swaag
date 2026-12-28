@@ -1130,6 +1130,7 @@ class AgentRuntime:
         completion_rejections = 0
         redundant_discovery_cycles = 0
         repeated_successful_reads: dict[str, int] = {}
+        repeated_successful_listings: dict[str, int] = {}
 
         while True:
             mechanical_attempt += 1
@@ -1624,35 +1625,52 @@ class AgentRuntime:
                     },
                 )
 
-            # Repetition is observable runtime data, not a semantic error. External state may
-            # change between identical calls, so the runtime must not reject or terminate an
-            # action merely because its signature or an observation call repeats. Benchmark
-            # policy may bound total actions/tool calls and score repetition for a specific task.
+            # Observation repetition is normally allowed because external state can change.
+            # However, the same successful list_files call repeated without any intervening
+            # productive tool can trap the model in a discovery loop. Cap that exact loop
+            # with the same bounded recovery pattern already used for repeated read_file.
 
             accepted_actions += 1
 
             if selected_action.tool_calls:
-                if (
-                    len(selected_action.tool_calls) == 1
-                    and selected_action.tool_calls[0].tool_name == "read_file"
-                ):
-                    read_signature = stable_json_dumps(selected_action.tool_calls[0].arguments, indent=None)
-                    if repeated_successful_reads.get(read_signature, 0) >= 2:
-                        recovery_feedback = (
-                            "FORCE_CAPABILITY_DISCOVERY: This exact read_file call already succeeded twice with no intervening productive tool. "
-                            "Do not read the same file again. Use the observed contents to calculate, write/edit the "
-                            "requested output, inspect a different required path, or finish truthfully from evidence."
-                        )
-                        self.history.record_event(
-                            state, "agent_action_rejected", {
-                                "action_index": action_index,
-                                "validation_attempt": 0,
-                                "reason": "repeated_successful_read",
-                                "read_signature": read_signature,
-                                "repetitions": repeated_successful_reads[read_signature],
-                            },
-                        )
-                        continue
+                if len(selected_action.tool_calls) == 1:
+                    only_call = selected_action.tool_calls[0]
+                    if only_call.tool_name == "read_file":
+                        read_signature = stable_json_dumps(only_call.arguments, indent=None)
+                        if repeated_successful_reads.get(read_signature, 0) >= 2:
+                            recovery_feedback = (
+                                "FORCE_CAPABILITY_DISCOVERY: This exact read_file call already succeeded twice with no intervening productive tool. "
+                                "Do not read the same file again. Use the observed contents to calculate, write/edit the "
+                                "requested output, inspect a different required path, or finish truthfully from evidence."
+                            )
+                            self.history.record_event(
+                                state, "agent_action_rejected", {
+                                    "action_index": action_index,
+                                    "validation_attempt": 0,
+                                    "reason": "repeated_successful_read",
+                                    "read_signature": read_signature,
+                                    "repetitions": repeated_successful_reads[read_signature],
+                                },
+                            )
+                            continue
+                    elif only_call.tool_name == "list_files":
+                        list_signature = stable_json_dumps(only_call.arguments, indent=None)
+                        if repeated_successful_listings.get(list_signature, 0) >= 2:
+                            recovery_feedback = (
+                                "FORCE_CAPABILITY_DISCOVERY: This exact list_files call already succeeded twice with no intervening productive tool. "
+                                "Use the observed directory contents instead of listing it again; inspect a required file, "
+                                "use another permitted capability, or finish truthfully from evidence."
+                            )
+                            self.history.record_event(
+                                state, "agent_action_rejected", {
+                                    "action_index": action_index,
+                                    "validation_attempt": 0,
+                                    "reason": "repeated_successful_list",
+                                    "list_signature": list_signature,
+                                    "repetitions": repeated_successful_listings[list_signature],
+                                },
+                            )
+                            continue
                 self._raise_if_run_cancelled(state)
                 early_tool_acknowledged = (
                     bool(user_control_id)
@@ -1888,8 +1906,14 @@ class AgentRuntime:
                         if tool_call.tool_name == "read_file":
                             read_signature = stable_json_dumps(tool_call.arguments, indent=None)
                             repeated_successful_reads[read_signature] = repeated_successful_reads.get(read_signature, 0) + 1
+                            repeated_successful_listings.clear()
+                        elif tool_call.tool_name == "list_files":
+                            list_signature = stable_json_dumps(tool_call.arguments, indent=None)
+                            repeated_successful_listings[list_signature] = repeated_successful_listings.get(list_signature, 0) + 1
+                            repeated_successful_reads.clear()
                         else:
                             repeated_successful_reads.clear()
+                            repeated_successful_listings.clear()
                         if tool_call.tool_name == "load_tools":
                             newly_loaded = [
                                 str(name)

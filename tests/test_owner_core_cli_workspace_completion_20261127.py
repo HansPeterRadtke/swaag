@@ -130,6 +130,24 @@ def test_action_budget_caps_successful_but_nonterminal_repetition(make_config):
     assert [x.output["result"] for x in result.tool_results] == [2,2]
 
 
+def test_repeated_successful_list_directory_is_rejected_after_two_observations(make_config, tmp_path):
+    folder = tmp_path / "workspace"
+    folder.mkdir()
+    (folder / "source.txt").write_text("verified")
+    config = make_config(runtime__max_turn_actions=5, model__context_limit=32000)
+    repeated = _action(tool_calls=[("list_files", {"path": str(folder)})], continue_loop=True)
+    finish = _action(message="The directory was listed twice; I will use that observed result.")
+    runtime, model = _model_runtime(config, [repeated, repeated, repeated, finish])
+    result = runtime.run_turn("List the workspace and then finish from the observed directory evidence.")
+    assert len(model.requests) == 4
+    assert len(result.tool_results) == 2
+    assert all(item.tool_name == "list_files" for item in result.tool_results)
+    events = runtime.history.read_history(result.session_id)
+    rejected = [e for e in events if e.event_type == "agent_action_rejected"]
+    assert any(e.payload.get("reason") == "repeated_successful_list" for e in rejected)
+    assert sum(e.event_type == "tool_called" and e.payload.get("tool_name") == "list_files" for e in events) == 2
+
+
 def test_chat_auto_workspace_git_top_level_and_separate_cwd(monkeypatch, make_config, tmp_path, capsys):
     repo = tmp_path / "owner-project"
     (repo / "bin").mkdir(parents=True)
