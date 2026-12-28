@@ -2547,7 +2547,7 @@ class AgentRuntime:
     @staticmethod
     def _explicit_only_tool_name(original_request: str) -> str | None:
         patterns = (
-            r"\b(?:please\s+)?use\s+only\s+([a-zA-Z][a-zA-Z0-9_.-]*)\b",
+            r"\b(?:please\s+)?use\s+only\s+(?:the\s+)?([a-zA-Z][a-zA-Z0-9_.-]*)(?=\s*(?:[.,;:]|$)|\s+(?:tool|capability)\b)",
             r"\b(?:please\s+)?use\s+(?:the\s+)?([a-zA-Z][a-zA-Z0-9_.-]*)(?:\s+(?:tool|capability))\s+only\b",
         )
         for pattern in patterns:

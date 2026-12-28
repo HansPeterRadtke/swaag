@@ -3060,6 +3060,8 @@ def test_explicit_only_tool_phrase_is_recognized(make_config):
     assert runtime._explicit_only_tool_name("Use the read_text tool only. Read README.md.") == "read_text"
     assert runtime._explicit_only_tool_name("Use only search_in_file. Search this file.") == "search_in_file"
     assert runtime._explicit_only_tool_name("Do not use the read_text capability only; use another method.") is None
+    assert runtime._explicit_only_tool_name("Use only the permitted real tools. Do the task from available evidence.") is None
+    assert runtime._explicit_only_tool_name("Use only permitted tools for this task.") is None
 
 def test_explicit_required_tool_with_no_other_tools_restricts_discovery(make_config):
     config = make_config(
