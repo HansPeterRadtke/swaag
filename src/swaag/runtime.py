@@ -1131,6 +1131,7 @@ class AgentRuntime:
         redundant_discovery_cycles = 0
         repeated_successful_reads: dict[str, int] = {}
         repeated_successful_listings: dict[str, int] = {}
+        recovery_requires_productive_tool = False
 
         while True:
             mechanical_attempt += 1
@@ -1630,6 +1631,19 @@ class AgentRuntime:
             # productive tool can trap the model in a discovery loop. Cap that exact loop
             # with the same bounded recovery pattern already used for repeated read_file.
 
+            if recovery_requires_productive_tool and not selected_action.tool_calls:
+                recovery_feedback = (
+                    "The previous action was rejected because it repeated an already observed directory listing. "
+                    "The original task is still incomplete, so do not return a terminal answer yet. "
+                    "Choose another permitted tool now and continue from the existing evidence."
+                )
+                self.history.record_event(state, "agent_action_rejected", {
+                    "action_index": action_index,
+                    "validation_attempt": 0,
+                    "reason": "recovery_requires_productive_tool",
+                })
+                continue
+
             accepted_actions += 1
 
             if selected_action.tool_calls:
@@ -1661,6 +1675,7 @@ class AgentRuntime:
                                 "Use the observed directory contents instead of listing it again; inspect a required file, "
                                 "use another permitted capability, or finish truthfully from evidence."
                             )
+                            recovery_requires_productive_tool = True
                             self.history.record_event(
                                 state, "agent_action_rejected", {
                                     "action_index": action_index,
@@ -1750,6 +1765,7 @@ class AgentRuntime:
                             arguments=tool_call.arguments,
                         )
                         if result is not None:
+                            recovery_requires_productive_tool = False
                             tool_results.append(result)
                         else:
                             all_tool_receipts_succeeded = False
@@ -1902,6 +1918,7 @@ class AgentRuntime:
                             {"action_index": action_index, "tool_name": tool_call.tool_name, "reason": recovery_feedback},
                         )
                     if result is not None:
+                        recovery_requires_productive_tool = False
                         tool_results.append(result)
                         if tool_call.tool_name == "read_file":
                             read_signature = stable_json_dumps(tool_call.arguments, indent=None)
