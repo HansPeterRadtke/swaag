@@ -1657,6 +1657,7 @@ class AgentRuntime:
                                 "Do not read the same file again. Use the observed contents to calculate, write/edit the "
                                 "requested output, inspect a different required path, or finish truthfully from evidence."
                             )
+                            recovery_requires_productive_tool = True
                             self.history.record_event(
                                 state, "agent_action_rejected", {
                                     "action_index": action_index,
