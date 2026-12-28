@@ -1628,13 +1628,14 @@ def test_third_identical_successful_read_requires_productive_recovery(make_confi
     repeated = _action(tool_calls=[("read_file", {"path": "a.txt"})], continue_loop=True)
     recover_calculate = _action(tool_calls=[("calculator", {"expression": "1+1"})], continue_loop=True)
     finish = _action(message="done", continue_loop=False)
-    client = FakeModelClient([repeated, repeated, repeated, finish, recover_calculate, finish])
+    client = FakeModelClient([repeated, repeated, repeated, repeated, finish, recover_calculate, finish])
     runtime = AgentRuntime(config, model_client=client)
     result = runtime.run_turn("Read a.txt, calculate 1+1, and then answer after processing both results.")
     assert result.assistant_text == "done"
     events = runtime.history.read_history(result.session_id)
     calls = [e for e in events if e.event_type == "tool_called"]
     assert [e.payload.get("tool_name") for e in calls] == ["read_file", "read_file", "calculator"]
+    assert any(e.event_type == "agent_action_rejected" and e.payload.get("reason") == "recovery_requires_preferred_tool" for e in events)
     assert any(e.event_type == "agent_action_rejected" and "repeated_successful_read" in str(e.payload.get("reason", "")) for e in events)
     assert any(e.event_type == "agent_action_rejected" and e.payload.get("reason") == "recovery_requires_productive_tool" for e in events)
 

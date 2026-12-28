@@ -1632,25 +1632,34 @@ class AgentRuntime:
             # productive tool can trap the model in a discovery loop. Cap that exact loop
             # with the same bounded recovery pattern already used for repeated read_file.
 
-            if recovery_requires_productive_tool and not selected_action.tool_calls:
-                if recovery_preferred_tool:
-                    recovery_feedback = (
-                        "The previous action was rejected because it repeated evidence already observed. "
-                        "The original task is still incomplete, so do not return a terminal answer yet. "
-                        f"Invoke {recovery_preferred_tool} now and continue from the existing evidence."
-                    )
-                else:
-                    recovery_feedback = (
-                        "The previous action was rejected because it repeated evidence already observed. "
-                        "The original task is still incomplete, so do not return a terminal answer yet. "
-                        "Choose another permitted tool now and continue from the existing evidence."
-                    )
-                self.history.record_event(state, "agent_action_rejected", {
-                    "action_index": action_index,
-                    "validation_attempt": 0,
-                    "reason": "recovery_requires_productive_tool",
-                })
-                continue
+            if recovery_requires_productive_tool:
+                recovery_reason = None
+                if not selected_action.tool_calls:
+                    recovery_reason = "recovery_requires_productive_tool"
+                elif recovery_preferred_tool and any(
+                    call.tool_name != recovery_preferred_tool for call in selected_action.tool_calls
+                ):
+                    recovery_reason = "recovery_requires_preferred_tool"
+                if recovery_reason:
+                    if recovery_preferred_tool:
+                        recovery_feedback = (
+                            "The previous action was rejected because it repeated evidence already observed. "
+                            "The original task is still incomplete. Do not return a terminal answer and do not repeat the rejected tool. "
+                            f"Invoke {recovery_preferred_tool} now and continue from the existing evidence."
+                        )
+                    else:
+                        recovery_feedback = (
+                            "The previous action was rejected because it repeated evidence already observed. "
+                            "The original task is still incomplete. Do not return a terminal answer and do not repeat the rejected action. "
+                            "Choose another permitted tool now and continue from the existing evidence."
+                        )
+                    self.history.record_event(state, "agent_action_rejected", {
+                        "action_index": action_index,
+                        "validation_attempt": 0,
+                        "reason": recovery_reason,
+                        "preferred_tool": recovery_preferred_tool,
+                    })
+                    continue
 
             accepted_actions += 1
 
