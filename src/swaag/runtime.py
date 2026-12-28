@@ -1131,6 +1131,15 @@ class AgentRuntime:
         redundant_discovery_cycles = 0
         repeated_successful_reads: dict[str, int] = {}
         repeated_successful_listings: dict[str, int] = {}
+        tool_execution_counts: dict[str, int] = {}
+        explicit_exact_once_tools = {
+            match.group(1).lower()
+            for match in re.finditer(
+                r"\b(?:call|use)\s+(?:the\s+)?([a-zA-Z][a-zA-Z0-9_.-]*)(?:\s+tool)?\s+exactly\s+once\b",
+                original_request,
+                flags=re.IGNORECASE,
+            )
+        }
         recovery_requires_productive_tool = False
         recovery_preferred_tool: str | None = None
 
@@ -1435,6 +1444,13 @@ class AgentRuntime:
                                                 "Use the requested directory or report a verified access error."
                                             )
                     for tool_call in action.tool_calls:
+                        exact_once_count = tool_execution_counts.get(tool_call.tool_name.lower(), 0)
+                        if tool_call.tool_name.lower() in explicit_exact_once_tools and exact_once_count >= 1:
+                            raise ActionValidationError(
+                                f"The original request permits the {tool_call.tool_name} tool exactly once, "
+                                "and that tool has already executed successfully in this turn. Do not execute it again; "
+                                "continue with the remaining requested work."
+                            )
                         try:
                             delegated_spec = delegated_by_name.get(tool_call.tool_name)
                             if delegated_spec is not None:
@@ -1798,6 +1814,7 @@ class AgentRuntime:
                             recovery_requires_productive_tool = False
                             recovery_preferred_tool = None
                             tool_results.append(result)
+                            tool_execution_counts[tool_call.tool_name.lower()] = tool_execution_counts.get(tool_call.tool_name.lower(), 0) + 1
                         else:
                             all_tool_receipts_succeeded = False
                         self.history.record_event(
@@ -1951,6 +1968,7 @@ class AgentRuntime:
                     if result is not None:
                         recovery_requires_productive_tool = False
                         tool_results.append(result)
+                        tool_execution_counts[tool_call.tool_name.lower()] = tool_execution_counts.get(tool_call.tool_name.lower(), 0) + 1
                         if tool_call.tool_name == "read_file":
                             read_signature = stable_json_dumps(tool_call.arguments, indent=None)
                             repeated_successful_reads[read_signature] = repeated_successful_reads.get(read_signature, 0) + 1

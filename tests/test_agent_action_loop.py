@@ -1639,6 +1639,25 @@ def test_third_identical_successful_read_requires_productive_recovery(make_confi
     assert any(e.event_type == "agent_action_rejected" and e.payload.get("reason") in {"recovery_requires_productive_tool", "recovery_requires_preferred_tool"} for e in events)
 
 
+
+def test_explicit_exactly_once_tool_cardinality_blocks_second_execution(make_config, tmp_path):
+    config = make_config(model__context_limit=32_000, communication__direct_reply_verification=False, runtime__completion_evaluation_enabled=False)
+    config.sessions.root = tmp_path / "sessions"
+    config.tools.read_roots = [tmp_path]
+    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
+    repeated = _action(tool_calls=[("read_file", {"path": "a.txt"})], continue_loop=True)
+    finish = _action(message="done", continue_loop=False)
+    client = FakeModelClient([repeated, repeated, finish])
+    runtime = AgentRuntime(config, model_client=client)
+    result = runtime.run_turn("Call read_file exactly once on a.txt, then finish truthfully.")
+    assert result.assistant_text == "done"
+    events = runtime.history.read_history(result.session_id)
+    calls = [e for e in events if e.event_type == "tool_called"]
+    assert len(calls) == 1
+    rejected = [e for e in events if e.event_type == "agent_action_rejected"]
+    assert any("exactly once" in str(e.payload.get("reason", "")) for e in rejected)
+
+
 def test_immediate_duplicate_action_is_allowed_to_execute_again(make_config, tmp_path) -> None:
     config = make_config(model__context_limit=32_000)
     config.sessions.root = tmp_path / "sessions"
