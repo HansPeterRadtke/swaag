@@ -201,6 +201,32 @@ def test_measured_workspace_overflow_uses_semantic_projection_with_raw_recovery(
     assert "SEMANTIC PROJECTION" not in refreshed_manifest
 
 
+def test_staged_discovery_large_workspace_does_not_eagerly_scan_manifest(make_config, tmp_path: Path, monkeypatch) -> None:
+    """Large source trees must be navigable without automatic manifest injection."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    for index in range(900):
+        (workspace / f"source_{index:04d}.py").write_text("x=1\n", encoding="utf-8")
+    config = make_config(tools__enabled=["list_files", "read_file", "calculator"],
+                         tools__staged_discovery=True)
+    config.tools.read_roots = [workspace]
+    config.sessions.root = tmp_path / "sessions"
+    runtime = AgentRuntime(config)
+    state = runtime.create_or_load_session()
+
+    def no_manifest(_self):
+        raise AssertionError("staged discovery must not eagerly scan the workspace")
+
+    monkeypatch.setattr(FilesystemManager, "context_manifest", no_manifest)
+    components = runtime._runtime_context_components(state, runtime._counter(state))
+    assert all(item.name != "workspace_file_manifest" for item in components)
+    source = next(item for item in components if item.name == "workspace_source_reference")
+    assert '"recovery_tool":"list_files"' in source.text.replace(" ", "")
+    assert str(workspace) in source.text
+    assert "source_0899.py" not in source.text
+    assert (workspace / "source_0899.py").is_file()
+
+
 def test_workspace_manifest_is_absent_when_filesystem_capability_is_disabled(make_config) -> None:
     from swaag.runtime import AgentRuntime
 
