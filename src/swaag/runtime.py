@@ -1132,6 +1132,7 @@ class AgentRuntime:
         repeated_successful_reads: dict[str, int] = {}
         repeated_successful_listings: dict[str, int] = {}
         recovery_requires_productive_tool = False
+        recovery_preferred_tool: str | None = None
 
         while True:
             mechanical_attempt += 1
@@ -1632,11 +1633,18 @@ class AgentRuntime:
             # with the same bounded recovery pattern already used for repeated read_file.
 
             if recovery_requires_productive_tool and not selected_action.tool_calls:
-                recovery_feedback = (
-                    "The previous action was rejected because it repeated an already observed directory listing. "
-                    "The original task is still incomplete, so do not return a terminal answer yet. "
-                    "Choose another permitted tool now and continue from the existing evidence."
-                )
+                if recovery_preferred_tool:
+                    recovery_feedback = (
+                        "The previous action was rejected because it repeated evidence already observed. "
+                        "The original task is still incomplete, so do not return a terminal answer yet. "
+                        f"Invoke {recovery_preferred_tool} now and continue from the existing evidence."
+                    )
+                else:
+                    recovery_feedback = (
+                        "The previous action was rejected because it repeated evidence already observed. "
+                        "The original task is still incomplete, so do not return a terminal answer yet. "
+                        "Choose another permitted tool now and continue from the existing evidence."
+                    )
                 self.history.record_event(state, "agent_action_rejected", {
                     "action_index": action_index,
                     "validation_attempt": 0,
@@ -1658,6 +1666,7 @@ class AgentRuntime:
                                 "requested output, inspect a different required path, or finish truthfully from evidence."
                             )
                             recovery_requires_productive_tool = True
+                            recovery_preferred_tool = "calculator" if "calculator" in loaded_tool_names else None
                             self.history.record_event(
                                 state, "agent_action_rejected", {
                                     "action_index": action_index,
@@ -1677,6 +1686,7 @@ class AgentRuntime:
                                 "use another permitted capability, or finish truthfully from evidence."
                             )
                             recovery_requires_productive_tool = True
+                            recovery_preferred_tool = None
                             self.history.record_event(
                                 state, "agent_action_rejected", {
                                     "action_index": action_index,
@@ -1767,6 +1777,7 @@ class AgentRuntime:
                         )
                         if result is not None:
                             recovery_requires_productive_tool = False
+                            recovery_preferred_tool = None
                             tool_results.append(result)
                         else:
                             all_tool_receipts_succeeded = False
