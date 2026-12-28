@@ -1318,6 +1318,15 @@ class AgentRuntime:
                     tool_specs, allow_silent_completion=allow_silent_completion,
                     compact_foreground=compact_foreground_action,
                 )
+                if recovery_preferred_tool:
+                    # Recovery is an execution-only continuation. Do not let a model
+                    # terminate the turn while the user-requested next tool is still
+                    # pending. The regular validator remains authoritative for the
+                    # actual tool arguments and receipt.
+                    properties = contract.json_schema.get("properties", {})
+                    properties["assistant_message"] = {"type": "string", "enum": [""]}
+                    properties["continue_loop"] = {"type": "boolean", "enum": [True]}
+                    properties["silent_completion"] = {"type": "boolean", "enum": [False]}
                 self._heartbeat(
                     state, phase="context_compilation", substate="collecting_inputs",
                     detail=f"preparing action {action_index}", active_kind="action",
