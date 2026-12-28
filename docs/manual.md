@@ -68,6 +68,8 @@ The packaged endpoint is a development default. Override it in deployment config
 
 `[tools].enabled` controls Layer 2 capability exposure. Disabling a system capability also disables its automatic context contribution; disabled notes or prompt instructions are not silently injected by Layer 1. Filesystem roots, stateful behavior, side effects, and shell privileges remain mechanical policy.
 
+The explicit-only parser recognizes a concrete named capability such as `use only read_file` or `use the calculator tool only`; generic wording such as `use only the permitted real tools` does not name a capability and must not be interpreted as a request for a tool called `permitted`.
+
 For a **strictly tool-free** foreground or recorded-speech acceptance test, use
 `[tools] enabled = []` together with `staged_discovery = false`,
 `allow_stateful_tools = false`, and `allow_side_effect_tools = false`.
