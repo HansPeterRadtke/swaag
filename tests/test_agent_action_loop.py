@@ -1646,14 +1646,15 @@ def test_explicit_exactly_once_tool_cardinality_blocks_second_execution(make_con
     config.tools.read_roots = [tmp_path]
     (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
     repeated = _action(tool_calls=[("read_file", {"path": "a.txt"})], continue_loop=True)
+    recover_calculate = _action(tool_calls=[("calculator", {"expression": "1+1"})], continue_loop=True)
     finish = _action(message="done", continue_loop=False)
-    client = FakeModelClient([repeated, repeated, finish])
+    client = FakeModelClient([repeated, repeated, recover_calculate, finish])
     runtime = AgentRuntime(config, model_client=client)
     result = runtime.run_turn("Call read_file exactly once on a.txt, then finish truthfully.")
     assert result.assistant_text == "done"
     events = runtime.history.read_history(result.session_id)
     calls = [e for e in events if e.event_type == "tool_called"]
-    assert len(calls) == 1
+    assert [e.payload.get("tool_name") for e in calls] == ["read_file", "calculator"]
     rejected = [e for e in events if e.event_type == "agent_action_rejected"]
     assert any("exactly once" in str(e.payload.get("reason", "")) for e in rejected)
 

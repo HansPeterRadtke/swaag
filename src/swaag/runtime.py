@@ -1317,9 +1317,28 @@ class AgentRuntime:
                     except (ActionValidationError, ValueError) as exc:
                         selected_action = None
                         validation_feedback = str(exc)
+                        if (
+                            "exactly once" in validation_feedback.lower()
+                            and explicit_exact_once_tools
+                        ):
+                            recovery_candidates = [
+                                name for name in sorted(loaded_tool_names)
+                                if name not in explicit_exact_once_tools and name != "load_tools"
+                            ]
+                            if "calculator" in recovery_candidates:
+                                recovery_preferred_tool = "calculator"
+                            elif recovery_candidates:
+                                recovery_preferred_tool = recovery_candidates[0]
+                            if recovery_preferred_tool is not None:
+                                recovery_requires_productive_tool = True
+                                validation_feedback = (
+                                    "The original task still has requested work remaining after an exact-once tool was consumed. "
+                                    f"Invoke {recovery_preferred_tool} next; do not repeat the already consumed tool and do not terminate yet."
+                                )
                         self.history.record_event(state, "agent_action_rejected", {
                             "action_index": action_index, "validation_attempt": validation_attempt,
                             "reason": validation_feedback, "mode": "single_responsibility",
+                            "preferred_tool": recovery_preferred_tool,
                         })
                     continue
 
