@@ -2722,6 +2722,24 @@ class AgentRuntime:
             budget_reports.append(prepared.report)
         tool_names = [str(item[0]) for item in tool_specs]
         enabled = set(tool_names)
+        explicit_exact_once_tools = {
+            match.group(1).lower()
+            for match in re.finditer(
+                r"\b(?:call|use)\s+(?:the\s+)?([a-zA-Z][a-zA-Z0-9_.-]*)(?:\s+tool)?\s+exactly\s+once\b",
+                original_request,
+                flags=re.IGNORECASE,
+            )
+        }
+
+        def successful_tool_count(tool_name: str) -> int:
+            count = 0
+            for message in state.messages:
+                if message.role != "tool" or message.name != tool_name:
+                    continue
+                metadata = message.metadata if isinstance(message.metadata, dict) else {}
+                if metadata.get("source_event_type") == "tool_result":
+                    count += 1
+            return count
 
         def validate(payload: dict[str, Any]) -> AgentAction | None:
             calls_payload = payload.get("tool_calls")
@@ -2733,6 +2751,15 @@ class AgentRuntime:
                     raise ActionValidationError(f"tool_calls[{index}] must be an object")
                 name = item.get("tool_name")
                 arguments = item.get("arguments")
+                if (
+                    isinstance(name, str)
+                    and name.lower() in explicit_exact_once_tools
+                    and successful_tool_count(name) >= 1
+                ):
+                    raise ActionValidationError(
+                        f"The original request permits the {name} tool exactly once, "
+                        "and that tool has already executed successfully in this turn. Do not execute it again."
+                    )
                 if not isinstance(name, str) or name not in enabled:
                     raise ActionValidationError(f"tool_calls[{index}].tool_name is not enabled: {name!r}")
                 if not isinstance(arguments, dict):
