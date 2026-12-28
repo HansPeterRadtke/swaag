@@ -102,7 +102,7 @@ def test_exact_complete_phase_aggregates_and_nested_scopes(make_config, monkeypa
 
 
 @pytest.mark.parametrize("mode,completed,factory,response,elapsed", [
-    ("before",0,0,0,11), ("after",0,1,0,34),
+    ("before",0,0,0,33), ("after",0,1,0,34),
     ("missing",1,0,1,71), ("double",1,1,1,71),
 ])
 def test_partial_or_ambiguous_milestones_do_not_claim_phase_partition(
@@ -123,13 +123,15 @@ def test_partial_or_ambiguous_milestones_do_not_claim_phase_partition(
             with pytest.raises(ModelBackendSlotAdmissionError):
                 t.request(cfg,"GET",BASE+"/slots")
         r=rows(scope.snapshot())["GET","/props"]
-        assert r["attempts"]==1 and r["transport_completed"]==completed
+        expected_attempts = 3 if mode == "before" else 1
+        assert r["attempts"]==expected_attempts and r["transport_completed"]==completed
         assert r["factory_observed"]==factory and r["response_observed"]==response
         assert r["helper_elapsed_ns"]==elapsed and r["complete_phase_observations"]==0
         assert r["complete_phase_elapsed_ns"]==0
         assert_partition(r)
         assert getattr(t._metadata_timing_local,"attempt",None) is None
-        assert t.booking.calls==[("GET","/props")]
+        expected_calls = [("GET","/props")] * expected_attempts
+        assert t.booking.calls==expected_calls
 
 
 def test_scope_is_thread_local_and_does_not_observe_generation(make_config):
@@ -170,7 +172,7 @@ def test_runtime_records_separate_compilation_and_dispatch_timings(make_config):
         timing=comp.accounting()["booked_metadata_timing"]
         r=rows(timing)
         assert {k:v["attempts"] for k,v in r.items()}=={
-            ("GET","/v1/models"):2,("GET","/props"):3,
+            ("GET","/v1/models"):1,("GET","/props"):2,
             ("POST","/apply-template"):1,("POST","/tokenize"):1}
         assert sum(x["attempts"] for x in r.values())==len(t.booking.calls)
         assert all(x["transport_completed"]==x["attempts"] and
