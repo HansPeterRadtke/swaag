@@ -1247,7 +1247,10 @@ class AgentRuntime:
                         needs_unloaded_required_capability = (
                             bool(tool_results)
                             and self.config.tools.staged_discovery
-                            and ((required_write and "write_file" in available_capability_names and "write_file" not in loaded_tool_names)
+                            and ((recovery_preferred_tool is not None
+                                  and recovery_preferred_tool in available_capability_names
+                                  and recovery_preferred_tool not in loaded_tool_names)
+                                 or (required_write and "write_file" in available_capability_names and "write_file" not in loaded_tool_names)
                                  or (required_compute and "calculator" in available_capability_names and "calculator" not in loaded_tool_names))
                         )
                         if concrete_tool_specs and not force_capability_discovery and not needs_unloaded_required_capability:
