@@ -1323,7 +1323,10 @@ class AgentRuntime:
                         ):
                             recovery_candidates = [
                                 name for name in sorted(loaded_tool_names)
-                                if name not in explicit_exact_once_tools and name != "load_tools"
+                                if name != "load_tools" and (
+                                    name.lower() not in explicit_exact_once_tools
+                                    or tool_execution_counts.get(name.lower(), 0) == 0
+                                )
                             ]
                             if "calculator" in recovery_candidates:
                                 recovery_preferred_tool = "calculator"

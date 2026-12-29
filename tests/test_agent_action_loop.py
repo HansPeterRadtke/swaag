@@ -1650,7 +1650,7 @@ def test_explicit_exactly_once_tool_cardinality_blocks_second_execution(make_con
     finish = _action(message="done", continue_loop=False)
     client = FakeModelClient([repeated, repeated, recover_calculate, finish])
     runtime = AgentRuntime(config, model_client=client)
-    result = runtime.run_turn("Call read_file exactly once on a.txt, then finish truthfully.")
+    result = runtime.run_turn("Call read_file exactly once on a.txt, then call calculator exactly once with 1+1, and finish truthfully.")
     assert result.assistant_text == "done"
     events = runtime.history.read_history(result.session_id)
     calls = [e for e in events if e.event_type == "tool_called"]
