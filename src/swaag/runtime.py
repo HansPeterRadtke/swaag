@@ -1486,7 +1486,7 @@ class AgentRuntime:
                             recovery_preferred_tool = self._preferred_unused_exact_once_tool(
                                 explicit_exact_once_tools,
                                 tool_execution_counts,
-                                available_capability_names,
+                                available_capability_names | {str(name).lower() for name in self.config.tools.enabled},
                             )
                             if recovery_preferred_tool:
                                 recovery_requires_productive_tool = True
