@@ -1645,6 +1645,14 @@ def test_explicit_calculator_exact_once_triggers_staged_discovery(make_config):
     assert runtime._request_requires_calculator(request, {"read_file", "calculator"})
     assert not runtime._request_requires_calculator("Read a.txt exactly once.", {"read_file"})
 
+def test_exact_once_recovery_can_select_unloaded_enabled_tools(make_config):
+    runtime = AgentRuntime(make_config(), model_client=FakeModelClient([]))
+    required = {"write_file", "read_file", "workspace_snapshot"}
+    enabled = {"write_file", "read_file", "workspace_snapshot"}
+    assert runtime._preferred_unused_exact_once_tool(required, {"write_file": 1}, enabled) == "read_file"
+    assert runtime._preferred_unused_exact_once_tool(required, {"write_file": 1, "read_file": 1}, enabled) == "workspace_snapshot"
+    assert runtime._preferred_unused_exact_once_tool(required, {name: 1 for name in required}, enabled) is None
+
 def test_preferred_unused_exact_once_tool_favors_calculator(make_config):
     runtime = AgentRuntime(make_config(), model_client=FakeModelClient([]))
     assert runtime._preferred_unused_exact_once_tool(

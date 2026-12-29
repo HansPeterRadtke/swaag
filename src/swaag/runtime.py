@@ -1337,17 +1337,14 @@ class AgentRuntime:
                             "exactly once" in validation_feedback.lower()
                             and explicit_exact_once_tools
                         ):
-                            recovery_candidates = [
-                                name for name in sorted(loaded_tool_names)
-                                if name != "load_tools" and (
-                                    name.lower() not in explicit_exact_once_tools
-                                    or tool_execution_counts.get(name.lower(), 0) == 0
-                                )
-                            ]
-                            if "calculator" in recovery_candidates:
-                                recovery_preferred_tool = "calculator"
-                            elif recovery_candidates:
-                                recovery_preferred_tool = recovery_candidates[0]
+                            # The rejected call may come from the tool-choice validator
+                            # before the outer action validator runs. Recover from the
+                            # full enabled catalogue, including not-yet-loaded tools.
+                            recovery_preferred_tool = self._preferred_unused_exact_once_tool(
+                                explicit_exact_once_tools,
+                                tool_execution_counts,
+                                available_capability_names | {str(name).lower() for name in self.config.tools.enabled},
+                            )
                             if recovery_preferred_tool is not None:
                                 recovery_requires_productive_tool = True
                                 validation_feedback = (
