@@ -1260,7 +1260,7 @@ class AgentRuntime:
                                 budget_reports=budget_reports,
                                 caller_terminal_schema=caller_terminal_schema,
                             )
-                        if (candidate_action is None or not candidate_action.tool_calls) and self.config.tools.staged_discovery:
+                        if self.config.tools.staged_discovery and needs_unloaded_required_capability:
                             discovery_action = self._single_responsibility_capability_action(
                                 state,
                                 original_request=original_request,
@@ -1272,6 +1272,20 @@ class AgentRuntime:
                                 loaded_tool_names=loaded_tool_names,
                                 validation_feedback=discovery_feedback,
                                 seed_offset=(mechanical_attempt - 1) * 7 + validation_attempt + 1,
+                                budget_reports=budget_reports,
+                                caller_terminal_schema=caller_terminal_schema,
+                            )
+                            if discovery_action is not None and discovery_action.tool_calls:
+                                candidate_action = discovery_action
+                        if (candidate_action is None or not candidate_action.tool_calls) and self.config.tools.staged_discovery and not needs_unloaded_required_capability:
+                            discovery_action = self._single_responsibility_capability_action(
+                                state,
+                                original_request=original_request,
+                                pending_messages=pending_messages,
+                                capability_index=capability_index,
+                                loaded_tool_names=loaded_tool_names,
+                                validation_feedback=discovery_feedback,
+                                seed_offset=(mechanical_attempt - 1) * 7 + validation_attempt + 2,
                                 budget_reports=budget_reports,
                                 caller_terminal_schema=caller_terminal_schema,
                             )
