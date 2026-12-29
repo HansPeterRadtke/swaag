@@ -1482,6 +1482,20 @@ class AgentRuntime:
                     for tool_call in action.tool_calls:
                         exact_once_count = tool_execution_counts.get(tool_call.tool_name.lower(), 0)
                         if tool_call.tool_name.lower() in explicit_exact_once_tools and exact_once_count >= 1:
+                            unused_exact_once = [
+                                name for name in sorted(explicit_exact_once_tools)
+                                if tool_execution_counts.get(name, 0) == 0
+                                and name in available_capability_names
+                            ]
+                            if unused_exact_once:
+                                recovery_preferred_tool = (
+                                    "calculator" if "calculator" in unused_exact_once else unused_exact_once[0]
+                                )
+                                recovery_requires_productive_tool = True
+                                validation_feedback = (
+                                    f"The original request already completed {tool_call.tool_name} exactly once. "
+                                    f"Do not repeat it; continue with the remaining required tool {recovery_preferred_tool}."
+                                )
                             raise ActionValidationError(
                                 f"The original request permits the {tool_call.tool_name} tool exactly once, "
                                 "and that tool has already executed successfully in this turn. Do not execute it again; "
