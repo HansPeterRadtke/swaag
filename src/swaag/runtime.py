@@ -1241,7 +1241,9 @@ class AgentRuntime:
                             item for item in tool_specs if str(item[0]) != "load_tools"
                         ]
                         required_write = any(word in original_request.lower() for word in ("write", "save", "create", "store"))
-                        required_compute = any(word in original_request.lower() for word in ("calculate", "compute", "sum", "total", "average"))
+                        required_compute = self._request_requires_calculator(
+                            original_request, explicit_exact_once_tools
+                        )
                         needs_unloaded_required_capability = (
                             bool(tool_results)
                             and self.config.tools.staged_discovery
@@ -2586,6 +2588,13 @@ class AgentRuntime:
                     continue
                 return candidate.group(1).lower()
         return None
+
+    @staticmethod
+    def _request_requires_calculator(original_request: str, explicit_exact_once_tools: set[str]) -> bool:
+        return (
+            "calculator" in explicit_exact_once_tools
+            or any(word in original_request.lower() for word in ("calculate", "compute", "sum", "total", "average"))
+        )
 
     @staticmethod
     def _preferred_unused_exact_once_tool(

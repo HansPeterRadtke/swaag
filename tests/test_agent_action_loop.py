@@ -1639,6 +1639,12 @@ def test_third_identical_successful_read_requires_productive_recovery(make_confi
 
 
 
+def test_explicit_calculator_exact_once_triggers_staged_discovery(make_config):
+    runtime = AgentRuntime(make_config(), model_client=FakeModelClient([]))
+    request = "Call read_file exactly once on a.txt, then call calculator exactly once with 1+1."
+    assert runtime._request_requires_calculator(request, {"read_file", "calculator"})
+    assert not runtime._request_requires_calculator("Read a.txt exactly once.", {"read_file"})
+
 def test_preferred_unused_exact_once_tool_favors_calculator(make_config):
     runtime = AgentRuntime(make_config(), model_client=FakeModelClient([]))
     assert runtime._preferred_unused_exact_once_tool(
