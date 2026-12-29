@@ -1713,7 +1713,13 @@ class AgentRuntime:
                 if not selected_action.tool_calls:
                     recovery_reason = "recovery_requires_productive_tool"
                 elif recovery_preferred_tool and any(
-                    call.tool_name != recovery_preferred_tool for call in selected_action.tool_calls
+                    call.tool_name != recovery_preferred_tool
+                    and not (
+                        call.tool_name == "load_tools"
+                        and recovery_preferred_tool not in loaded_tool_names
+                        and recovery_preferred_tool in call.arguments.get("tool_names", [])
+                    )
+                    for call in selected_action.tool_calls
                 ):
                     recovery_reason = "recovery_requires_preferred_tool"
                 if recovery_reason:
