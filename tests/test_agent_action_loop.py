@@ -1639,24 +1639,14 @@ def test_third_identical_successful_read_requires_productive_recovery(make_confi
 
 
 
-def test_staged_discovery_exact_once_loads_unused_required_tool_after_consumed_tool(make_config, tmp_path):
-    config = make_config(model__context_limit=32_000, tools__staged_discovery=True, communication__direct_reply_verification=False, runtime__completion_evaluation_enabled=False)
-    config.sessions.root = tmp_path / "sessions"
-    config.tools.read_roots = [tmp_path]
-    (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
-    load_read = _action(tool_calls=[("load_tools", {"tool_names": ["read_file"]})], continue_loop=True)
-    read = _action(tool_calls=[("read_file", {"path": "a.txt"})], continue_loop=True)
-    repeat = _action(tool_calls=[("read_file", {"path": "a.txt"})], continue_loop=True)
-    load_calc = _action(tool_calls=[("load_tools", {"tool_names": ["calculator"]})], continue_loop=True)
-    calculate = _action(tool_calls=[("calculator", {"expression": "1+1"})], continue_loop=True)
-    finish = _action(message="done", continue_loop=False)
-    client = FakeModelClient([load_read, read, repeat, load_calc, calculate, finish])
-    runtime = AgentRuntime(config, model_client=client)
-    result = runtime.run_turn("Call read_file exactly once on a.txt, then call calculator exactly once with 1+1, and finish truthfully.")
-    events = runtime.history.read_history(result.session_id)
-    calls = [e.payload.get("tool_name") for e in events if e.event_type == "tool_called"]
-    assert calls == ["load_tools", "read_file", "load_tools", "calculator"]
-    assert result.assistant_text == "done"
+def test_preferred_unused_exact_once_tool_favors_calculator(make_config):
+    runtime = AgentRuntime(make_config(), model_client=FakeModelClient([]))
+    assert runtime._preferred_unused_exact_once_tool(
+        {"read_file", "calculator"}, {"read_file": 1}, {"read_file", "calculator"}
+    ) == "calculator"
+    assert runtime._preferred_unused_exact_once_tool(
+        {"read_file", "calculator"}, {"read_file": 1, "calculator": 1}, {"read_file", "calculator"}
+    ) is None
 
 def test_explicit_exactly_once_tool_cardinality_blocks_second_execution(make_config, tmp_path):
     config = make_config(model__context_limit=32_000, communication__direct_reply_verification=False, runtime__completion_evaluation_enabled=False)

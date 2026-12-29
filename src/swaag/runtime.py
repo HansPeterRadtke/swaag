@@ -1409,6 +1409,7 @@ class AgentRuntime:
                 deferred_direct_word_count: int | None = None
 
                 def validate(payload: dict[str, Any]) -> AgentAction:
+                    nonlocal recovery_preferred_tool, recovery_requires_productive_tool
                     nonlocal deferred_direct_word_count
                     deferred_direct_word_count = None
                     if compact_foreground_action:
@@ -1482,15 +1483,12 @@ class AgentRuntime:
                     for tool_call in action.tool_calls:
                         exact_once_count = tool_execution_counts.get(tool_call.tool_name.lower(), 0)
                         if tool_call.tool_name.lower() in explicit_exact_once_tools and exact_once_count >= 1:
-                            unused_exact_once = [
-                                name for name in sorted(explicit_exact_once_tools)
-                                if tool_execution_counts.get(name, 0) == 0
-                                and name in available_capability_names
-                            ]
-                            if unused_exact_once:
-                                recovery_preferred_tool = (
-                                    "calculator" if "calculator" in unused_exact_once else unused_exact_once[0]
-                                )
+                            recovery_preferred_tool = self._preferred_unused_exact_once_tool(
+                                explicit_exact_once_tools,
+                                tool_execution_counts,
+                                available_capability_names,
+                            )
+                            if recovery_preferred_tool:
                                 recovery_requires_productive_tool = True
                                 validation_feedback = (
                                     f"The original request already completed {tool_call.tool_name} exactly once. "
@@ -2588,6 +2586,20 @@ class AgentRuntime:
                     continue
                 return candidate.group(1).lower()
         return None
+
+    @staticmethod
+    def _preferred_unused_exact_once_tool(
+        explicit_exact_once_tools: set[str],
+        tool_execution_counts: dict[str, int],
+        available_capability_names: set[str],
+    ) -> str | None:
+        unused = [
+            name for name in sorted(explicit_exact_once_tools)
+            if tool_execution_counts.get(name, 0) == 0 and name in available_capability_names
+        ]
+        if not unused:
+            return None
+        return "calculator" if "calculator" in unused else unused[0]
 
     @staticmethod
     def _explicit_required_tool_name(original_request: str) -> str | None:
