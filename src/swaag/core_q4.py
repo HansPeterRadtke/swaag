@@ -954,12 +954,13 @@ def _cli_failure(phase, exc):
             reason = exc.args[0]
     failure = {"phase": phase, "reason_code": reason}
     if phase == "metadata" and isinstance(exc, ModelQ4MetadataError):
-        # The entrypoint preflight only requests the fixed /props metadata.
-        # Do not expose arbitrary response text or arbitrary exception fields.
-        if exc.method == "GET" and exc.path == "/props":
-            if isinstance(exc.reason_code, str) and exc.reason_code in _PREFLIGHT_FAILURE_CODES:
-                failure["reason_code"] = exc.reason_code
-            failure.update(method="GET", path="/props")
+        # Preserve only the fixed, sanitized metadata failure vocabulary.
+        # Never expose response bodies, credentials, command text, or helper diagnostics.
+        if isinstance(exc.reason_code, str) and exc.reason_code in _PREFLIGHT_FAILURE_CODES:
+            failure["reason_code"] = exc.reason_code
+        if (isinstance(exc.method, str) and isinstance(exc.path, str)
+                and (exc.method, exc.path) in {("GET", "/props"), ("POST", "/apply-template")}):
+            failure.update(method=exc.method, path=exc.path)
             if failure["reason_code"] == "control_unverified" and exc.control_observation is not None:
                 failure["control_observation"] = asdict(exc.control_observation)
             status = exc.http_status

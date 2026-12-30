@@ -680,6 +680,26 @@ def test_unbooked_boundary_encoding_does_not_change_messages(make_config):
     assert c._booked_chat_messages(original) == original
 
 
+def test_cli_failure_preserves_sanitized_apply_template_control_observation(make_config):
+    from swaag.model import MetadataControlObservation, ModelQ4MetadataError
+    from swaag.core_q4 import _cli_failure
+
+    error = ModelQ4MetadataError(
+        method="POST", path="/apply-template", reason_code="control_unverified",
+        control_observation=MetadataControlObservation(
+            "subprocess_timeout", 1.25, control_phase="credential_issuance"),
+    )
+    failure = _cli_failure("metadata", error)
+    assert failure["method"] == "POST" and failure["path"] == "/apply-template"
+    assert failure["reason_code"] == "control_unverified"
+    assert failure["control_observation"] == {
+        "failure_kind": "subprocess_timeout",
+        "transport_elapsed_seconds": 1.25,
+        "control_phase": "credential_issuance",
+    }
+    assert "PRIVATE" not in str(failure)
+
+
 @pytest.mark.parametrize("reason,cause,expected,status",[
     ("service_http_403",None,"service_http_refused",403),
     ("service_http_503",None,"service_http_refused",503),
