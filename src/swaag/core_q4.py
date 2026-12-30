@@ -711,6 +711,40 @@ class CoreQ4Transport:
             **self._lifecycle_evidence(),
         }
 
+    def reconcile_terminal_release(self, *, timeout_seconds=12, sleep=time.sleep):
+        """Observe an already requested release without repeating its effects.
+
+        The shared broker may acknowledge release as draining while its native
+        quiescence monitor finishes. This is a bounded, read-only reconciliation
+        of the exact booking; a failed/uncertain read never proves release.
+        Parent-owned managed bundles must not be reconciled or released here.
+        """
+        if self.managed_bundle is not None or self.booking is None:
+            return self.cli_booking_observation()
+        observation = self.cli_booking_observation()
+        if observation["lease_terminal_observed"] or observation["release_state"] != "draining":
+            return observation
+        rpc = getattr(self.booking, "rpc", None)
+        checked = getattr(self.booking, "_checked", None)
+        if not callable(rpc) or not callable(checked) or not observation["booking_id"]:
+            return observation
+        deadline = time.monotonic() + max(0, min(30, timeout_seconds))
+        while True:
+            try:
+                row = checked(rpc("get", {"booking_id": observation["booking_id"]}))
+            except (Exception, KeyboardInterrupt):
+                return self.cli_booking_observation()
+            if row.get("id") != observation["booking_id"] or row.get("generation") != observation["generation"]:
+                return self.cli_booking_observation()
+            if row.get("state") in _TERMINAL_BOOKING_STATES:
+                self.booking.row = row
+                self.booking.release_state = row["state"]
+                self._release_state = row["state"]
+                return self.cli_booking_observation()
+            if row.get("state") != "draining" or time.monotonic() >= deadline:
+                return self.cli_booking_observation()
+            sleep(min(1, max(0, deadline - time.monotonic())))
+
     def _connection(self, host, port, timeout):
         if (host, port) != ("10.8.0.7", 14829):
             raise RuntimeError("Core Q4 broker helper selected an unexpected endpoint")
@@ -992,6 +1026,8 @@ def main(argv=None):
                 result = _cli_exception_exit(exc)
 
         observation = transport.cli_booking_observation()
+        if result == 0 and not observation["lease_terminal_observed"]:
+            observation = transport.reconcile_terminal_release()
         if result == 0 and not observation["lease_terminal_observed"]:
             # The task may already have succeeded. A nonterminal/uncertain
             # cleanup must not become a successful overall exit or a retry.

@@ -135,6 +135,49 @@ def test_context_limit_is_cached_for_one_verified_booking(make_config):
         assert before == 1 and after == 1
 
 
+def test_cli_read_only_release_reconciliation_observes_terminal_state_without_releasing_again():
+    class DrainingBooking(FakeBooking):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.key = "swaag-reconciliation-test"
+            self.row.update({"id": self.id, "project": self.project, "request_key": self.key})
+            self.rpc_calls = []
+        def __exit__(self, *exc):
+            self.closed += 1
+            self.row["state"] = "draining"
+            self.release_state = "draining"
+        def rpc(self, op, args):
+            self.rpc_calls.append((op, args))
+            return {**self.row, "state": "released"}
+        def _checked(self, row):
+            assert row["id"] == self.id and row["project"] == self.project
+            assert row["request_key"] == self.key
+            return row
+
+    t = CoreQ4Transport(factory=DrainingBooking, request_key="swaag-reconciliation-test")
+    with t:
+        pass
+    assert t.cli_booking_observation()["release_state"] == "draining"
+    observed = t.reconcile_terminal_release(timeout_seconds=0)
+    assert observed["lease_terminal_observed"]
+    assert observed["state"] == observed["release_state"] == "released"
+    assert t.booking.rpc_calls == [("get", {"booking_id": t.booking.id})]
+    assert t.booking.closed == 1
+
+
+def test_cli_reconciliation_never_retries_uncertain_release():
+    class UnverifiedBooking(FakeBooking):
+        def __exit__(self, *exc):
+            self.release_state = "unverified"
+            self.row["state"] = "draining"
+            self.closed += 1
+    t = CoreQ4Transport(factory=UnverifiedBooking)
+    with t:
+        pass
+    assert not t.reconcile_terminal_release(timeout_seconds=0)["lease_terminal_observed"]
+    assert t.booking.closed == 1
+
+
 def test_scoped_clients_share_exact_booking_and_actual_context(make_config, monkeypatch):
     cfg = profile(make_config)
     import swaag.model as model
