@@ -197,6 +197,22 @@ def test_booked_dispatch_reuses_verified_protocol_snapshot(make_config):
         assert t.booking.calls[before:]==[]
 
 
+def test_booked_protocol_snapshot_is_shared_across_client_instances(make_config):
+    with CoreQ4Transport(factory=MetadataOnly) as t:
+        c1=LlamaCppClient(profile(make_config))
+        first=c1.render_chat_prompt(MESSAGES)
+        report=BudgetReport(context_limit=16384,input_tokens=3,reserved_response_tokens=32,
+                           safety_margin_tokens=16,required_tokens=51,non_context_tokens=0,
+                           fits=True,exact=True,breakdown=[])
+        request=c1.build_completion_request(first["prompt"],max_tokens=32,contract=CONTRACT,messages=MESSAGES)
+        c1.verify_booked_dispatch(first["prompt"],first["prompt_protocol_sha256"],report,request)
+        before=len(t.booking.calls)
+        c2=LlamaCppClient(profile(make_config))
+        second=c2.render_chat_prompt(MESSAGES)
+        assert second["prompt_protocol_sha256"]==first["prompt_protocol_sha256"]
+        assert t.booking.calls[before:]==[("POST","/apply-template"),("POST","/tokenize")]
+
+
 def test_stale_model_identity_is_caught_at_fresh_dispatch(make_config):
     with CoreQ4Transport(factory=MetadataOnly) as t:
         c=LlamaCppClient(profile(make_config))

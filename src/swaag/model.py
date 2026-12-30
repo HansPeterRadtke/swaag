@@ -1206,6 +1206,10 @@ class LlamaCppClient:
 
     def _prompt_protocol_identity(self) -> dict[str, str]:
         if self._uses_chat_transport:
+            if self.booked_transport is not None:
+                shared = getattr(self.booked_transport, "_verified_protocol_identity", None)
+                if isinstance(shared, dict) and shared:
+                    return dict(shared)
             model = self._remote_model()
             native = None
             if self.booked_transport is not None:
@@ -1513,6 +1517,8 @@ class LlamaCppClient:
             # next turn. This keeps compilation cheap without weakening the
             # last control check before model-side effects.
             self._booked_protocol_snapshot = dict(current)
+            if self.booked_transport is not None:
+                self.booked_transport._verified_protocol_identity = dict(current)
 
     def verify_prompt_protocol(self, prompt_protocol_sha256: str) -> None:
         current = sha256_text(
