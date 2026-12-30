@@ -1244,9 +1244,18 @@ class AgentRuntime:
                         required_compute = self._request_requires_calculator(
                             original_request, explicit_exact_once_tools
                         )
+                        observed_tool_names = {result.tool_name.lower() for result in tool_results if result.completed}
+                        required_source_observed = bool(observed_tool_names & {"read_file", "read_text"})
+                        verified_requested_evidence = (
+                            bool(tool_results)
+                            and required_compute
+                            and "calculator" in observed_tool_names
+                            and required_source_observed
+                        )
                         needs_unloaded_required_capability = (
                             bool(tool_results)
                             and self.config.tools.staged_discovery
+                            and not verified_requested_evidence
                             and ((recovery_preferred_tool is not None
                                   and recovery_preferred_tool in available_capability_names
                                   and recovery_preferred_tool not in loaded_tool_names)

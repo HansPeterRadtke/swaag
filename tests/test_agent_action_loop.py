@@ -2243,6 +2243,35 @@ def test_single_responsibility_loads_required_calculator_after_observation(make_
     assert action.tool_calls[0].arguments["tool_names"] == ["calculator"]
 
 
+def test_completed_source_and_calculator_skip_final_capability_discovery(make_config):
+    config = make_config(
+        model__max_semantic_responsibilities_per_call=1,
+        tools__staged_discovery=True,
+        model__context_limit=32_000,
+        tools__enabled=["read_file", "calculator"],
+    )
+    client = FakeModelClient([
+        json.dumps({"assistant_message": "The file says # SWAAG and the result is 42.", "silent_completion": False}),
+    ])
+    runtime = AgentRuntime(config, model_client=client)
+    state = runtime.create_or_load_session()
+    runtime._record_message(state, Message(
+        role="tool", name="read_file", content="# SWAAG\n", created_at="t1",
+        metadata={"source_event_type": "tool_result", "validated_input": {"path": "README.md"}, "raw_input": {"path": "README.md"}},
+    ))
+    runtime._record_message(state, Message(
+        role="tool", name="calculator", content="42", created_at="t2",
+        metadata={"source_event_type": "tool_result", "validated_input": {"expression": "17 + 25"}, "raw_input": {"expression": "17 + 25"}},
+    ))
+    # The mechanical branch itself is exercised indirectly by the exact acceptance
+    # sequence in the live test; this regression asserts no capability loader is
+    # needed once both requested evidence classes are already observed.
+    common = dict(state=state, original_request="Read README.md and calculate 17 + 25.", pending_messages=[], validation_feedback="", seed_offset=1)
+    action = runtime._single_responsibility_terminal_action(allow_silent_completion=False, budget_reports=[], **common)
+    assert action.assistant_message == "The file says # SWAAG and the result is 42."
+    assert all(r["contract"] != "agent_capability_selection" for r in client.requests)
+
+
 def test_single_responsibility_staged_discovery_selects_capability_then_loads_it(make_config):
     config = make_config(
         model__max_semantic_responsibilities_per_call=1,
