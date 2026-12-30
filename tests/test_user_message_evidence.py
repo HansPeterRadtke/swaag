@@ -24,10 +24,15 @@ def test_question_resolution_can_cite_visible_user_message_sources(make_config, 
         assembly = runtime.prompts.build_agent_capability_selection_prompt(messages, capability_index=[], **kwargs)
     else:
         assembly = runtime.prompts.build_agent_terminal_response_prompt(messages, **kwargs)
-    for sequence in references:
+    # Capability selection deliberately receives only the current user turn.
+    # The full action and terminal contracts retain older cited user evidence.
+    expected_references = references[-1:] if builder == 'capability' else references
+    for sequence in expected_references:
         assert f'[USER MESSAGE SOURCE sequence={sequence}]' in assembly.prompt_text
     assert 'I approve the local publication.' in assembly.prompt_text
     assert 'Wait for approval.' in assembly.prompt_text
+    if builder == 'capability':
+        assert f'[USER MESSAGE SOURCE sequence={references[0]}]' not in assembly.prompt_text
 
 
 @pytest.mark.parametrize('role, metadata', [
@@ -60,8 +65,10 @@ def test_capability_selection_guides_workspace_files_away_from_attachment_and_ar
     assert 'names a file path in the current workspace' in prompt
     assert 'prefer read_file' in prompt
     assert 'do not choose read_attachment or read_artifact' in prompt
-    assert 'prefer calculator after the required source-reading step' in prompt
-    assert 'A capability already loaded must not be selected again' in prompt
+    assert 'calculator together with the source-reading capability' in prompt
+    assert 'already loaded must not be selected again' in prompt
+    assert 'Return an empty capabilities array' in prompt
+    assert 'do not choose several capabilities' not in prompt
 
 
 def test_capability_selection_omits_older_conversation_history():

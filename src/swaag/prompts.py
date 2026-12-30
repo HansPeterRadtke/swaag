@@ -586,10 +586,10 @@ class PromptBuilder:
                 "prefer read_file (or read_text when the task explicitly asks for text/notes) and do not choose "
                 "read_attachment or read_artifact unless the user or a tool result explicitly identifies an attachment "
                 "or persisted tool-output artifact. When the request contains an arithmetic calculation, prefer "
-                "calculator after the required source-reading step. A capability already loaded must not be selected "
-                "again; choose the next still-missing capability or none. Choose none only when no not-yet-loaded "
-                "capability should be loaded now. Do not choose a loader, do not choose several capabilities, do not "
-                "plan future steps, and do not write user-facing prose."
+                "calculator together with the source-reading capability when both are needed. A capability "
+                "already loaded must not be selected again. Return an empty capabilities array only when no "
+                "not-yet-loaded capability is needed. Do not choose the loader itself, do not choose duplicate "
+                "or unrelated capabilities, do not plan future steps, and do not write user-facing prose."
             ),
         ))
         return self._assemble(
