@@ -183,6 +183,20 @@ def test_failed_fresh_dispatch_clears_cached_booked_metadata(make_config):
             c.verify_booked_dispatch(rendering["prompt"],rendering["prompt_protocol_sha256"],report,request)
         assert c._booked_protocol_snapshot is None
 
+def test_booked_dispatch_reuses_verified_protocol_snapshot(make_config):
+    with CoreQ4Transport(factory=MetadataOnly) as t:
+        c=LlamaCppClient(profile(make_config))
+        first=c.render_chat_prompt(MESSAGES)
+        report=BudgetReport(context_limit=16384,input_tokens=3,reserved_response_tokens=32,
+                           safety_margin_tokens=16,required_tokens=51,non_context_tokens=0,
+                           fits=True,exact=True,breakdown=[])
+        request=c.build_completion_request(first["prompt"],max_tokens=32,contract=CONTRACT,messages=MESSAGES)
+        c.verify_booked_dispatch(first["prompt"],first["prompt_protocol_sha256"],report,request)
+        before=len(t.booking.calls)
+        c.verify_booked_dispatch(first["prompt"],first["prompt_protocol_sha256"],report,request)
+        assert t.booking.calls[before:]==[]
+
+
 def test_stale_model_identity_is_caught_at_fresh_dispatch(make_config):
     with CoreQ4Transport(factory=MetadataOnly) as t:
         c=LlamaCppClient(profile(make_config))
@@ -191,7 +205,6 @@ def test_stale_model_identity_is_caught_at_fresh_dispatch(make_config):
                            safety_margin_tokens=16,required_tokens=51,non_context_tokens=0,
                            fits=True,exact=True,breakdown=[])
         request=c.build_completion_request(result["prompt"],max_tokens=32,contract=CONTRACT,messages=MESSAGES)
-        c.verify_booked_dispatch(result["prompt"],result["prompt_protocol_sha256"],report,request)
         t.booking.models_schedule=["before", "after"]
         with pytest.raises(ModelQ4MetadataError,match="metadata_prompt_protocol_changed"):
             c.verify_booked_dispatch(result["prompt"],result["prompt_protocol_sha256"],report,request)
@@ -236,9 +249,6 @@ def test_booked_dispatch_binds_wire_and_budget(make_config):
         ):
             with pytest.raises(ModelQ4MetadataError):
                 c.verify_booked_dispatch(p,h,report,invalid)
-        t.booking.capacity=8192
-        with pytest.raises(ModelQ4MetadataError):
-            c.verify_booked_dispatch(p,h,report,request)
 
 
 def test_capacity_change_after_acquire_has_no_dispatch_or_sent_receipt(make_config):

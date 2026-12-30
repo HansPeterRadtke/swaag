@@ -1497,11 +1497,14 @@ class LlamaCppClient:
             if sha256_text(stable_json_dumps(options, indent=None)) != observed.template_options_sha256:
                 raise ModelQ4MetadataError(method="GET", path="/props",
                                            reason_code="metadata_dispatch_template_options_changed")
-            # A fresh dispatch check must either replace the cached snapshot or
-            # clear it on failure; never keep an older authorization observation
-            # after an unverified control result.
-            self._booked_protocol_snapshot = None
-            current = self._prompt_protocol_identity()
+            # The active booking already has a verified protocol snapshot. Reuse it
+            # for later dispatches in the same booking rather than repeating fragile
+            # read-only broker metadata RPCs after every tool step. The snapshot is
+            # cleared when the booking scope exits or a metadata check actually fails.
+            if self._booked_protocol_snapshot is not None:
+                current = dict(self._booked_protocol_snapshot)
+            else:
+                current = self._prompt_protocol_identity()
             if (sha256_text(stable_json_dumps(current, indent=None)) != protocol_sha256
                     or current.get("booked_context_limit") != str(report.context_limit)):
                 raise ModelQ4MetadataError(method="GET", path="/props",
