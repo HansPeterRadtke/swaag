@@ -122,6 +122,19 @@ def test_packaged_profile_requires_explicit_scope():
         LlamaCppClient(cfg)
 
 
+def test_context_limit_is_cached_for_one_verified_booking(make_config):
+    cfg = profile(make_config)
+    t = CoreQ4Transport(factory=FakeBooking)
+    with t:
+        client = LlamaCppClient(cfg)
+        assert client.context_limit_resolution() == (16384, "booked_server_props:n_ctx")
+        before = len([call for call in t.booking.calls if call[1] == "/props"])
+        t.booking.fail_path = "/props"
+        assert client.context_limit_resolution() == (16384, "booked_server_props:n_ctx")
+        after = len([call for call in t.booking.calls if call[1] == "/props"])
+        assert before == 1 and after == 1
+
+
 def test_scoped_clients_share_exact_booking_and_actual_context(make_config, monkeypatch):
     cfg = profile(make_config)
     import swaag.model as model

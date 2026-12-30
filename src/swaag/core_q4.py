@@ -576,6 +576,7 @@ class CoreQ4Transport:
         self._entered = False
         self._release_state = None
         self._admission_elapsed_seconds = None
+        self._verified_context_limit = None
 
     def validate_config(self, config):
         m, c = config.model, config.context
@@ -618,6 +619,7 @@ class CoreQ4Transport:
                         or row.get("state") != "active"
                         or row.get("claims") != self._expected_claims()):
                     raise RuntimeError("Core Q4 active booking identity unverified")
+                self._verified_context_limit = None
                 _ACTIVE = self
             except BaseException:
                 self._close_booking(*sys.exc_info())
@@ -844,8 +846,18 @@ class CoreQ4Transport:
         return cap
 
     def context_limit(self, config):
-        props = self.request(config, "GET", BASE + "/props").json()
-        return self.validate_context_properties(props)
+        # Context capacity is part of the verified live booking for this
+        # transport. Fetch it once per booking; subsequent model decisions in
+        # the same admitted task reuse that verified value instead of making a
+        # new broker-authorized /props request. This prevents a transient
+        # control-plane verification failure from interrupting an otherwise
+        # valid multi-step task after tool receipts have already been produced.
+        with self._lock:
+            if self._verified_context_limit is not None:
+                return self._verified_context_limit
+            props = self.request(config, "GET", BASE + "/props").json()
+            self._verified_context_limit = self.validate_context_properties(props)
+            return self._verified_context_limit
 
     def stream(self, config, url, payload, *, timeout, cancel_check=None):
         path = self._path(config, url, "POST", generation=True)

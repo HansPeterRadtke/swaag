@@ -188,6 +188,7 @@ The raw communication listener and MCP HTTP binding are loopback-oriented. Do no
 
 ## Troubleshooting
 
+If the enrolled Core-Q4 task is already admitted and its live context capacity has been verified, SWAAG reuses that capacity for subsequent model decisions in the same booking instead of re-querying `/props`; a new booking performs a fresh verification. This avoids turning a transient broker-control metadata failure into a mid-task failure after valid tool receipts already exist.
 If the model is unreachable, use `doctor` and verify endpoint, health, identity, context capacity, and structured-output support. If a worker appears inactive, inspect mechanical status and event cursors before relying on semantic status text. If work is waiting for input, resume the exact open interrupt/worker. If an external capability is absent, verify its catalog/MCP configuration; optional Layer 3 failure is not core failure. If a voice client cannot converse while the worker is busy, verify that the communication model really uses an independent endpoint or that the shared backend has spare inference capacity.
 
 ## Reference map
