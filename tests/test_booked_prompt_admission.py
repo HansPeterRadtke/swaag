@@ -129,6 +129,25 @@ def test_transient_metadata_control_failure_is_retried(make_config):
             ("POST", "/tokenize"),
         ]
 
+def test_transient_metadata_control_failure_can_recover_after_multiple_retries(make_config):
+    class MultiFlaky(MetadataOnly):
+        failures=4
+        @contextlib.contextmanager
+        def response(self,path,body=None,*,method,timeout):
+            if path == "/tokenize" and self.failures:
+                self.failures -= 1
+                self.calls.append((method,path))
+                raise RuntimeError("control_unverified")
+            with super().response(path,body,method=method,timeout=timeout) as response:
+                yield response
+    with CoreQ4Transport(factory=MultiFlaky) as t:
+        c=LlamaCppClient(profile(make_config))
+        rendering=c.render_chat_prompt(MESSAGES)
+        assert rendering["input_token_count"] == "3"
+        assert t.booking.calls[-1] == ("POST","/tokenize")
+        assert t.booking.calls.count(("POST","/tokenize")) == 5
+
+
 def test_persistent_metadata_control_failure_stays_terminal(make_config):
     class AlwaysFlaky(MetadataOnly):
         @contextlib.contextmanager
@@ -144,6 +163,7 @@ def test_persistent_metadata_control_failure_stays_terminal(make_config):
             c.render_chat_prompt(MESSAGES)
         assert t.booking.calls == [
             ("GET", "/v1/models"), ("GET", "/props"),
+            ("POST", "/apply-template"), ("POST", "/apply-template"),
             ("POST", "/apply-template"), ("POST", "/apply-template"),
             ("POST", "/apply-template"),
         ]

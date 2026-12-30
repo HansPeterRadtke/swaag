@@ -816,7 +816,7 @@ class CoreQ4Transport:
                 stamp = time.monotonic_ns()
                 attempt = _MetadataAttempt(stamp, lock_acquired - lock_started)
                 local.attempt = attempt
-            metadata_control_retries = 2
+            metadata_control_retries = 4
             retry_index = 0
             while True:
                 attempt = None
