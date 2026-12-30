@@ -62,3 +62,15 @@ def test_capability_selection_guides_workspace_files_away_from_attachment_and_ar
     assert 'do not choose read_attachment or read_artifact' in prompt
     assert 'prefer calculator after the required source-reading step' in prompt
     assert 'A capability already loaded must not be selected again' in prompt
+
+
+def test_capability_selection_omits_older_conversation_history():
+    from swaag.runtime import AgentRuntime
+    from swaag.config import load_config
+    from swaag.types import Message
+    cfg=load_config()
+    rt=AgentRuntime(cfg, model_client=None)
+    msgs=[Message(role="user",content="Old unrelated context " + "x"*5000,created_at="t0"), Message(role="user",content="Read colors.txt",created_at="t1")]
+    a=rt.prompts.build_agent_capability_selection_prompt(msgs, original_request="Read colors.txt", pending_user_messages=[], capability_index=[("read_file","read file","")])
+    assert "Old unrelated context" not in a.prompt_text
+    assert "Read colors.txt" in a.prompt_text

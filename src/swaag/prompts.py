@@ -540,11 +540,6 @@ class PromptBuilder:
                 name="original_user_request", category="current_user",
                 text=f"Original user request, verbatim and authoritative:\n{original_request}\n\n",
             ),
-            *self.message_prompt_components(
-                history, prefix="conversation_history", category="history",
-                header="Previous conversation messages, verbatim:", optional=True,
-                tool_result_projections=tool_result_projections,
-            ),
             PromptComponent(
                 name="current_user_turn", category="current_user",
                 text=(self.user_message_provenance(current_user) +
@@ -553,7 +548,7 @@ class PromptBuilder:
             ),
             *self.message_prompt_components(
                 turn_transcript, prefix="current_turn", category="turn_context",
-                header="Exact assistant actions and tool results since the current user message:",
+                header="Authoritative actions and tool results from the current user turn:",
                 tool_result_projections=tool_result_projections,
             ),
         ]
@@ -584,7 +579,7 @@ class PromptBuilder:
             name="agent_capability_selection_instruction", category="instruction",
             text=(
                 "Choose the smallest set of existing capability identities needed for the user's current task. "
-                "This call has one semantic responsibility: capability selection. Select every capability whose "
+                "This call has one semantic responsibility: capability selection. Selection uses the authoritative current user turn and its tool evidence; older conversation history is intentionally omitted unless it has been carried into the current turn. Select every capability whose "
                 "schema will be needed for the next mechanical work, up to four total, and do not load unrelated "
                 "capabilities merely because they might be useful later. "
                 "When the user names a file path in the current workspace, treat it as a workspace-file operation: "
