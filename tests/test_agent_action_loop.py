@@ -10,7 +10,7 @@ from swaag.runtime import AgentRuntime, RunCancellationRequested
 from swaag.types import Message
 from swaag.utils import stable_json_dumps
 from swaag.grammar import agent_action_contract
-from swaag.types import CompletionResult, ContractSpec, ToolExecutionResult
+from swaag.types import CompletionResult, ContractSpec
 
 
 class FakeModelClient:
@@ -2241,39 +2241,6 @@ def test_single_responsibility_loads_required_calculator_after_observation(make_
     assert action is not None
     assert action.tool_calls[0].tool_name == "load_tools"
     assert action.tool_calls[0].arguments["tool_names"] == ["calculator"]
-
-
-def test_verified_source_and_calculator_evidence_produces_deterministic_terminal_answer(make_config):
-    config = make_config(
-        model__max_semantic_responsibilities_per_call=1,
-        tools__staged_discovery=True,
-        model__context_limit=32_000,
-        tools__enabled=["read_file", "calculator"],
-    )
-    runtime = AgentRuntime(config, model_client=FakeModelClient([]))
-    tool_results = [
-        ToolExecutionResult(
-            tool_name="read_file",
-            completed=True,
-            output={"path": "README.md", "relative_path": "README.md", "size_chars": 27,
-                    "text": "# SWAAG acceptance fixture\n"},
-            display_text="read_file result",
-        ),
-        ToolExecutionResult(
-            tool_name="calculator",
-            completed=True,
-            output={"expression": "17 + 25", "result": 42},
-            display_text="calculator result",
-        ),
-    ]
-    action = runtime._verified_evidence_terminal_action(
-        "Read README.md and calculate 17 + 25. Return the exact first line of README.md and the verified calculator result.",
-        tool_results,
-    )
-    assert action is not None
-    assert action.assistant_message == "# SWAAG acceptance fixture\n42"
-    assert action.tool_calls == []
-    assert action.continue_loop is False
 
 
 def test_completed_source_and_calculator_skip_final_capability_discovery(make_config):

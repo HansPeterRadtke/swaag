@@ -1262,11 +1262,7 @@ class AgentRuntime:
                                  or (required_write and "write_file" in available_capability_names and "write_file" not in loaded_tool_names)
                                  or (required_compute and "calculator" in available_capability_names and "calculator" not in loaded_tool_names))
                         )
-                        if verified_requested_evidence:
-                            candidate_action = self._verified_evidence_terminal_action(
-                                original_request, tool_results
-                            )
-                        if candidate_action is None and concrete_tool_specs and not force_capability_discovery and not needs_unloaded_required_capability:
+                        if concrete_tool_specs and not force_capability_discovery and not needs_unloaded_required_capability:
                             candidate_action = self._single_responsibility_tool_action(
                                 state,
                                 original_request=original_request,
@@ -1278,7 +1274,7 @@ class AgentRuntime:
                                 budget_reports=budget_reports,
                                 caller_terminal_schema=caller_terminal_schema,
                             )
-                        if candidate_action is None and self.config.tools.staged_discovery and needs_unloaded_required_capability:
+                        if self.config.tools.staged_discovery and needs_unloaded_required_capability:
                             discovery_action = self._single_responsibility_capability_action(
                                 state,
                                 original_request=original_request,
@@ -1295,7 +1291,7 @@ class AgentRuntime:
                             )
                             if discovery_action is not None and discovery_action.tool_calls:
                                 candidate_action = discovery_action
-                        if candidate_action is None and self.config.tools.staged_discovery and not needs_unloaded_required_capability:
+                        if (candidate_action is None or not candidate_action.tool_calls) and self.config.tools.staged_discovery and not needs_unloaded_required_capability:
                             discovery_action = self._single_responsibility_capability_action(
                                 state,
                                 original_request=original_request,
@@ -2607,64 +2603,6 @@ class AgentRuntime:
                     continue
                 return candidate.group(1).lower()
         return None
-
-    @staticmethod
-    def _verified_evidence_terminal_action(
-        original_request: str,
-        tool_results: list[ToolExecutionResult],
-    ) -> AgentAction | None:
-        """Produce a deterministic terminal answer when the requested evidence is already complete.
-
-        This path is intentionally narrow: it is only used when the user explicitly asked for
-        a source file's exact first line and a calculation, both tools succeeded, and no further
-        model interpretation is needed to state the verified results. This prevents a final
-        unbounded model call from turning completed deterministic work into an apparent hang.
-        """
-        request = original_request.lower()
-        if "first line" not in request or not any(
-            word in request for word in ("calculate", "compute", "sum", "total", "average")
-        ):
-            return None
-        read_result = next(
-            (result for result in reversed(tool_results)
-             if result.completed and result.tool_name.lower() in {"read_file", "read_text"}),
-            None,
-        )
-        calc_result = next(
-            (result for result in reversed(tool_results)
-             if result.completed and result.tool_name.lower() == "calculator"),
-            None,
-        )
-        if read_result is None or calc_result is None:
-            return None
-        read_output = read_result.output if isinstance(read_result.output, dict) else {}
-        calc_output = calc_result.output if isinstance(calc_result.output, dict) else {}
-        text_value = read_output.get("text")
-        calc_value = calc_output.get("result")
-        if not isinstance(text_value, str) or not text_value.strip() or calc_value is None:
-            return None
-        first_line = text_value.splitlines()[0]
-        expression = calc_output.get("expression")
-        if expression is not None:
-            message = f"{first_line}\n{calc_value}"
-        else:
-            message = f"{first_line}\n{calc_value}"
-        return action_from_payload(
-            {
-                "assistant_message": message,
-                "tool_calls": [],
-                "continue_loop": False,
-                "silent_completion": False,
-                "status": {
-                    "situation": "The requested source and calculation evidence is complete.",
-                    "action": "Return the verified results.",
-                    "reason": "Both required deterministic tool receipts are present; no further model interpretation is required.",
-                    "importance": "normal",
-                },
-                "questions": [],
-            },
-            enabled_tool_names=[],
-        )
 
     @staticmethod
     def _request_requires_calculator(original_request: str, explicit_exact_once_tools: set[str]) -> bool:
