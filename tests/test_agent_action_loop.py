@@ -1844,7 +1844,9 @@ def test_runtime_can_finish_empty_after_successful_tool_result(make_config, tmp_
 
 def test_action_prompt_explains_cross_action_tool_result_dependencies(make_config) -> None:
     config = make_config(model__context_limit=32_000)
-    runtime = AgentRuntime(config, model_client=FakeModelClient([]))
+    runtime = AgentRuntime(config, model_client=FakeModelClient([
+        json.dumps({"capabilities": ["calculator"]}),
+    ]))
     state = runtime.create_or_load_session()
     prepared = runtime._prepare_action_call(
         state,
@@ -2226,7 +2228,9 @@ def test_single_responsibility_loads_required_calculator_after_observation(make_
         model__context_limit=32_000,
         tools__enabled=["read_file", "calculator"],
     )
-    runtime = AgentRuntime(config, model_client=FakeModelClient([]))
+    runtime = AgentRuntime(config, model_client=FakeModelClient([
+        json.dumps({"capabilities": ["calculator"]}),
+    ]))
     state = runtime.create_or_load_session()
     runtime._record_message(state, Message(
         role="tool", name="read_file", content="A,2,7", created_at="t1",
@@ -2960,9 +2964,13 @@ def test_single_responsibility_recovers_measured_history_overflow(make_config, k
         prompt_kind = 'action_terminal_response'
     compilations = [e.payload for e in runtime.history.read_history(state.session_id)
                     if e.event_type == 'context_compiled' and e.payload.get('kind') == prompt_kind]
-    assert any(e['candidate_only'] and e['accounting']['overflow_tokens'] > 0 for e in compilations)
+    if kind == 'capability':
+        assert not any(e['candidate_only'] and e['accounting']['overflow_tokens'] > 0 for e in compilations)
+    else:
+        assert any(e['candidate_only'] and e['accounting']['overflow_tokens'] > 0 for e in compilations)
     assert compilations[-1]['candidate_only'] is False
-    assert 'Fresh recovered evidence.' in client.requests[-1]['prompt']
+    if kind != 'capability':
+        assert 'Fresh recovered evidence.' in client.requests[-1]['prompt']
     assert request in client.requests[-1]['prompt']
     assert marker in '\n'.join(m.content for m in runtime.history.read_authoritative_messages(state.session_id))
 

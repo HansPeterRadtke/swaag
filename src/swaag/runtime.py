@@ -1291,7 +1291,7 @@ class AgentRuntime:
                             )
                             if discovery_action is not None and discovery_action.tool_calls:
                                 candidate_action = discovery_action
-                        if (candidate_action is None or not candidate_action.tool_calls) and self.config.tools.staged_discovery and not needs_unloaded_required_capability:
+                        if (candidate_action is None or not candidate_action.tool_calls) and self.config.tools.staged_discovery and not needs_unloaded_required_capability and explicit_only_tool_name is None:
                             discovery_action = self._single_responsibility_capability_action(
                                 state,
                                 original_request=original_request,
