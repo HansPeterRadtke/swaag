@@ -585,8 +585,14 @@ class PromptBuilder:
             text=(
                 "Choose exactly one existing capability identity that is the best concrete NEXT capability needed "
                 "for the user's current task. This call has one semantic responsibility: capability selection. "
-                "Choose none only when no not-yet-loaded capability should be loaded now. Do not choose a loader, "
-                "do not choose several capabilities, do not plan future steps, and do not write user-facing prose."
+                "When the user names a file path in the current workspace, treat it as a workspace-file operation: "
+                "prefer read_file (or read_text when the task explicitly asks for text/notes) and do not choose "
+                "read_attachment or read_artifact unless the user or a tool result explicitly identifies an attachment "
+                "or persisted tool-output artifact. When the request contains an arithmetic calculation, prefer "
+                "calculator after the required source-reading step. A capability already loaded must not be selected "
+                "again; choose the next still-missing capability or none. Choose none only when no not-yet-loaded "
+                "capability should be loaded now. Do not choose a loader, do not choose several capabilities, do not "
+                "plan future steps, and do not write user-facing prose."
             ),
         ))
         return self._assemble(

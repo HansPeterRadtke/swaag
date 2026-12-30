@@ -39,3 +39,26 @@ def test_user_citation_is_not_invented_or_assigned_to_tool_output(make_config, r
     runtime = AgentRuntime(make_config(), model_client=object())
     message = Message(role=role, content='Quoted approval.', created_at='now', metadata=metadata)
     assert runtime.prompts.user_message_provenance(message) == ''
+
+
+def test_capability_selection_guides_workspace_files_away_from_attachment_and_artifact_readers(make_config):
+    runtime = AgentRuntime(make_config(), model_client=object())
+    state = runtime.create_or_load_session()
+    assembly = runtime.prompts.build_agent_capability_selection_prompt(
+        messages=runtime.history.read_authoritative_messages(state.session_id),
+        original_request='Read README.md and calculate 17 + 25.',
+        pending_user_messages=[],
+        capability_index=[
+            ('read_attachment', 'Read an uploaded attachment.', ''),
+            ('read_artifact', 'Read a persisted tool-output artifact.', ''),
+            ('read_file', 'Read an actual file from the current workspace.', ''),
+            ('read_text', 'Read text or notes.', ''),
+            ('calculator', 'Evaluate safe arithmetic and rounding.', ''),
+        ],
+    )
+    prompt = assembly.prompt_text
+    assert 'names a file path in the current workspace' in prompt
+    assert 'prefer read_file' in prompt
+    assert 'do not choose read_attachment or read_artifact' in prompt
+    assert 'prefer calculator after the required source-reading step' in prompt
+    assert 'A capability already loaded must not be selected again' in prompt
