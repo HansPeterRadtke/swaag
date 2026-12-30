@@ -2272,6 +2272,34 @@ def test_completed_source_and_calculator_skip_final_capability_discovery(make_co
     assert all(r["contract"] != "agent_capability_selection" for r in client.requests)
 
 
+def test_staged_discovery_batches_relevant_capabilities_in_one_model_selection(make_config):
+    config = make_config(
+        model__max_semantic_responsibilities_per_call=1,
+        tools__staged_discovery=True,
+        model__context_limit=32_000,
+    )
+    client = FakeModelClient([
+        json.dumps({"capabilities": ["read_file", "calculator"]}),
+    ])
+    runtime = AgentRuntime(config, model_client=client)
+    state = runtime.create_or_load_session()
+    action = runtime._single_responsibility_capability_action(
+        state,
+        original_request="Read README.md and calculate 17 + 25 using the calculator.",
+        pending_messages=[],
+        capability_index=runtime.tools.capability_index(config),
+        loaded_tool_names=set(),
+        validation_feedback="",
+        seed_offset=1,
+    )
+    assert action is not None
+    assert action.tool_calls[0].tool_name == "load_tools"
+    assert action.tool_calls[0].arguments["tool_names"] == ["read_file", "calculator"]
+    assert [r["contract"] for r in client.requests] == ["agent_capability_selection"]
+    schema = client.requests[0]["json_schema"]
+    assert "capabilities" in schema["properties"]
+
+
 def test_single_responsibility_staged_discovery_selects_capability_then_loads_it(make_config):
     config = make_config(
         model__max_semantic_responsibilities_per_call=1,
@@ -2279,10 +2307,10 @@ def test_single_responsibility_staged_discovery_selects_capability_then_loads_it
         model__context_limit=32_000,
     )
     client = FakeModelClient([
-        json.dumps({"capability": "calculator"}),
+        json.dumps({"capabilities": ["calculator"]}),
         json.dumps({"tool_calls": [{"tool_name": "calculator", "arguments": {"expression": "37 * 19"}}]}),
         json.dumps({"tool_calls": []}),
-        json.dumps({"capability": "none"}),
+        json.dumps({"capabilities": []}),
         json.dumps({"assistant_message": "703", "silent_completion": False}),
     ])
     runtime = AgentRuntime(config, model_client=client)
@@ -2296,8 +2324,9 @@ def test_single_responsibility_staged_discovery_selects_capability_then_loads_it
         "agent_terminal_response",
     ]
     first_schema = client.requests[0]["json_schema"]
-    assert "calculator" in first_schema["properties"]["capability"]["enum"]
-    assert "load_tools" not in first_schema["properties"]["capability"]["enum"]
+    assert first_schema["properties"]["capabilities"]["items"]["enum"]
+    assert "calculator" in first_schema["properties"]["capabilities"]["items"]["enum"]
+    assert "load_tools" not in first_schema["properties"]["capabilities"]["items"]["enum"]
 
 
 def test_single_responsibility_tool_prompt_highlights_completed_observation(make_config, tmp_path):
@@ -2898,7 +2927,7 @@ def test_single_responsibility_recovers_measured_history_overflow(make_config, k
             return json.dumps({'criticality': 'compressible', 'reason_code': 'redundant_progress',
                                'projection': 'Initial derived history.' if selected == 1 else 'Fresh recovered evidence.'})
         if contract == 'agent_capability_selection':
-            return json.dumps({'capability': 'none'})
+            return json.dumps({'capabilities': []})
         if contract == 'agent_tool_call':
             return json.dumps({'tool_calls': []})
         if contract == 'agent_terminal_response':
@@ -3224,7 +3253,7 @@ def test_explicit_required_base_tool_skips_redundant_discovery_model_call(make_c
     client = FakeModelClient([
         json.dumps({"tool_calls": [{"tool_name": "calculator", "arguments": {"expression": "63 + 28"}}]}),
         json.dumps({"tool_calls": []}),
-        json.dumps({"capability": "none"}),
+        json.dumps({"capabilities": []}),
         json.dumps({"assistant_message": "91", "silent_completion": False}),
     ])
     runtime = AgentRuntime(config, model_client=client)

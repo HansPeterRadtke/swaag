@@ -2662,35 +2662,6 @@ class AgentRuntime:
         if not available:
             return None
         names = [str(item[0]) for item in available]
-        request_lower = original_request.lower()
-        observed_tool_evidence = any(
-            message.role == "tool" and message.name in {"read_file", "read_text", "list_files", "calculator"}
-            for message in state.messages
-        )
-        preferred_capability: str | None = None
-        if observed_tool_evidence:
-            if any(word in request_lower for word in ("calculate", "compute", "sum", "total", "average")) and "calculator" in names:
-                preferred_capability = "calculator"
-            elif any(word in request_lower for word in ("write", "save", "create", "store")) and "write_file" in names:
-                preferred_capability = "write_file"
-        if preferred_capability is not None:
-            arguments = self.tools.get("load_tools").validate({"tool_names": [preferred_capability]})
-            return action_from_payload(
-                {
-                    "assistant_message": "",
-                    "tool_calls": [{"tool_name": "load_tools", "arguments": arguments}],
-                    "continue_loop": True,
-                    "silent_completion": False,
-                    "status": {
-                        "situation": "A required capability was identified from the user's explicit task semantics and existing evidence.",
-                        "action": "Load its exact tool schema.",
-                        "reason": "Capability selection is mechanically determined by an explicit required operation.",
-                        "importance": "normal",
-                    },
-                    "questions": [],
-                },
-                enabled_tool_names=["load_tools"],
-            )
         contract = agent_capability_selection_contract(names)
 
         def build_assembly(messages, components, projections, mode):
@@ -2716,12 +2687,16 @@ class AgentRuntime:
             budget_reports.append(prepared.report)
 
         def validate(payload: dict[str, Any]) -> AgentAction | None:
-            capability = payload.get("capability")
-            if not isinstance(capability, str) or capability not in {*names, "none"}:
-                raise ActionValidationError(f"invalid capability selection: {capability!r}")
-            if capability == "none":
+            capabilities = payload.get("capabilities")
+            if not isinstance(capabilities, list) or len(capabilities) > 4:
+                raise ActionValidationError(f"invalid capability set: {capabilities!r}")
+            if len(capabilities) != len(set(capabilities)) or any(
+                not isinstance(name, str) or name not in names for name in capabilities
+            ):
+                raise ActionValidationError(f"invalid capability set: {capabilities!r}")
+            if not capabilities:
                 return None
-            arguments = self.tools.get("load_tools").validate({"tool_names": [capability]})
+            arguments = self.tools.get("load_tools").validate({"tool_names": capabilities})
             return action_from_payload(
                 {
                     "assistant_message": "",
@@ -2729,9 +2704,9 @@ class AgentRuntime:
                     "continue_loop": True,
                     "silent_completion": False,
                     "status": {
-                        "situation": "A required capability was selected.",
-                        "action": "Load its exact tool schema.",
-                        "reason": "Capability identity selection is complete.",
+                        "situation": "Required capabilities were selected.",
+                        "action": "Load their exact tool schemas.",
+                        "reason": "Capability selection is complete for the next mechanical work.",
                         "importance": "normal",
                     },
                     "questions": [],

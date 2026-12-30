@@ -583,8 +583,10 @@ class PromptBuilder:
         components.append(PromptComponent(
             name="agent_capability_selection_instruction", category="instruction",
             text=(
-                "Choose exactly one existing capability identity that is the best concrete NEXT capability needed "
-                "for the user's current task. This call has one semantic responsibility: capability selection. "
+                "Choose the smallest set of existing capability identities needed for the user's current task. "
+                "This call has one semantic responsibility: capability selection. Select every capability whose "
+                "schema will be needed for the next mechanical work, up to four total, and do not load unrelated "
+                "capabilities merely because they might be useful later. "
                 "When the user names a file path in the current workspace, treat it as a workspace-file operation: "
                 "prefer read_file (or read_text when the task explicitly asks for text/notes) and do not choose "
                 "read_attachment or read_artifact unless the user or a tool result explicitly identifies an attachment "

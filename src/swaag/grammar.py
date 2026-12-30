@@ -442,13 +442,16 @@ def normalize_completion_evaluation_branch(payload: dict[str, Any]) -> dict[str,
 
 
 def agent_capability_selection_contract(capability_names: Iterable[str]) -> ContractSpec:
-    """One semantic responsibility: choose one existing capability identity."""
+    """One semantic responsibility: choose the relevant capability set."""
     names = sorted({str(name) for name in capability_names if str(name).strip() and str(name) != "load_tools"})
     return _contract(
         "agent_capability_selection",
         _closed_object(
             {
-                "capability": {"type": "string", "enum": [*names, "none"]},
+                "capabilities": {
+                    "type": "array",
+                    "items": {"type": "string", "enum": names},
+                },
             }
         ),
     )

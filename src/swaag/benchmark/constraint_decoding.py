@@ -132,10 +132,10 @@ def build_constraint_decoding_cases() -> list[ConstraintDecodingCase]:
             ),
         ),
         ConstraintDecodingCase(
-            "capability_selection_enum",
+            "capability_selection_array",
             "Select the search capability.",
             agent_capability_selection_contract(["search", "reading", "shell"]),
-            lambda p: p.get("capability") == "search",
+            lambda p: p.get("capabilities") == ["search"],
         ),
         ConstraintDecodingCase(
             "tool_call_state_dependent_union",
