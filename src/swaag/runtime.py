@@ -1129,6 +1129,7 @@ class AgentRuntime:
         identical_tool_failures: dict[str, int] = {}
         completion_rejections = 0
         redundant_discovery_cycles = 0
+        consecutive_discovery_actions = 0
         repeated_successful_reads: dict[str, int] = {}
         repeated_successful_listings: dict[str, int] = {}
         tool_execution_counts: dict[str, int] = {}
@@ -1751,6 +1752,31 @@ class AgentRuntime:
                         "preferred_tool": recovery_preferred_tool,
                     })
                     continue
+
+            # Different schema requests can evade the already-loaded guard.
+            # Bound discovery without task execution; do not infer relevance
+            # or silently replace the model's capability choice.
+            discovery_only = bool(selected_action.tool_calls) and all(
+                call.tool_name == "load_tools" for call in selected_action.tool_calls
+            )
+            if discovery_only:
+                consecutive_discovery_actions += 1
+                if consecutive_discovery_actions > 4:
+                    self.history.record_event(state, "agent_action_rejected", {
+                        "action_index": action_index,
+                        "reason": "consecutive_capability_discovery_exhausted",
+                        "validation_attempt": 0,
+                        "attempt": consecutive_discovery_actions,
+                    })
+                    return self._finish_turn(
+                        state,
+                        "I stopped after repeated capability selection without "
+                        "executing the requested task. The task is incomplete.",
+                        tool_results, budget_reports,
+                        termination_reason="consecutive_capability_discovery_exhausted",
+                    )
+            elif selected_action.tool_calls:
+                consecutive_discovery_actions = 0
 
             accepted_actions += 1
 

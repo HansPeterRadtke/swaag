@@ -2333,6 +2333,34 @@ def test_single_responsibility_staged_discovery_selects_capability_then_loads_it
     assert "load_tools" not in first_schema["properties"]["capabilities"]["items"]["enum"]
 
 
+def test_consecutive_distinct_capability_discovery_stops_without_tool_effect(make_config):
+    config = make_config(
+        model__max_semantic_responsibilities_per_call=1,
+        tools__staged_discovery=True,
+        model__context_limit=32_000,
+    )
+    selected = []
+
+    def select_another(payload):
+        names = payload["json_schema"]["properties"]["capabilities"]["items"]["enum"]
+        candidate = next((name for name in names if name not in selected), None)
+        if candidate is None:
+            return json.dumps({"capabilities": []})
+        selected.append(candidate)
+        return json.dumps({"capabilities": [candidate]})
+
+    responses = []
+    for _ in range(6):
+        responses.extend([select_another, json.dumps({"tool_calls": []})])
+    client = FakeModelClient(responses)
+    runtime = AgentRuntime(config, model_client=client)
+    result = runtime.run_turn("Inspect the files in the workspace and report their names.")
+    assert "task is incomplete" in result.assistant_text.lower()
+    assert len(selected) == 5
+    assert not any(result.tool_name != "load_tools" for result in result.tool_results)
+    assert not any(request["contract"] == "agent_terminal_response" for request in client.requests)
+
+
 def test_single_responsibility_tool_prompt_highlights_completed_observation(make_config, tmp_path):
     config = make_config(
         model__max_semantic_responsibilities_per_call=1,
