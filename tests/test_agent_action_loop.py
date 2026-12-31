@@ -2333,6 +2333,19 @@ def test_single_responsibility_staged_discovery_selects_capability_then_loads_it
     assert "load_tools" not in first_schema["properties"]["capabilities"]["items"]["enum"]
 
 
+def test_loaded_concrete_tools_do_not_trigger_unrelated_discovery_before_work():
+    decide = AgentRuntime._should_discover_after_empty_tool_action
+    common = dict(staged_discovery=True, needs_unloaded_required_capability=False,
+                  explicit_only_tool_name=None, concrete_tool_specs=[("read_file", {})],
+                  completed_tool_results=[], force_capability_discovery=False)
+    assert decide(**common) is False
+    assert decide(**{**common, "concrete_tool_specs": []}) is True
+    assert decide(**{**common, "completed_tool_results": [object()]}) is True
+    assert decide(**{**common, "force_capability_discovery": True}) is True
+    assert decide(**{**common, "staged_discovery": False}) is False
+    assert decide(**{**common, "explicit_only_tool_name": "read_file"}) is False
+
+
 def test_consecutive_distinct_capability_discovery_stops_without_tool_effect(make_config):
     config = make_config(
         model__max_semantic_responsibilities_per_call=1,

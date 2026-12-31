@@ -1292,7 +1292,14 @@ class AgentRuntime:
                             )
                             if discovery_action is not None and discovery_action.tool_calls:
                                 candidate_action = discovery_action
-                        if (candidate_action is None or not candidate_action.tool_calls) and self.config.tools.staged_discovery and not needs_unloaded_required_capability and explicit_only_tool_name is None:
+                        if (candidate_action is None or not candidate_action.tool_calls) and self._should_discover_after_empty_tool_action(
+                            staged_discovery=self.config.tools.staged_discovery,
+                            needs_unloaded_required_capability=needs_unloaded_required_capability,
+                            explicit_only_tool_name=explicit_only_tool_name,
+                            concrete_tool_specs=concrete_tool_specs,
+                            completed_tool_results=tool_results,
+                            force_capability_discovery=force_capability_discovery,
+                        ):
                             discovery_action = self._single_responsibility_capability_action(
                                 state,
                                 original_request=original_request,
@@ -2615,6 +2622,22 @@ class AgentRuntime:
                 },
             )
             self.history.mark_control_message_processed(state.session_id, control_id)
+
+    @staticmethod
+    def _should_discover_after_empty_tool_action(
+        *, staged_discovery: bool, needs_unloaded_required_capability: bool,
+        explicit_only_tool_name: str | None, concrete_tool_specs: list,
+        completed_tool_results: list, force_capability_discovery: bool,
+    ) -> bool:
+        if not staged_discovery or needs_unloaded_required_capability or explicit_only_tool_name is not None:
+            return False
+        # When the model has all initial concrete schemas and has not attempted
+        # the user's work, expanding into unrelated capabilities cannot repair
+        # an empty action. Let the terminal validator reject an unsupported
+        # completion instead of burning further discovery calls.
+        if concrete_tool_specs and not completed_tool_results and not force_capability_discovery:
+            return False
+        return True
 
     @staticmethod
     def _explicit_only_tool_name(original_request: str) -> str | None:
