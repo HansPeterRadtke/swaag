@@ -2635,7 +2635,15 @@ class AgentRuntime:
         # the user's work, expanding into unrelated capabilities cannot repair
         # an empty action. Let the terminal validator reject an unsupported
         # completion instead of burning further discovery calls.
-        if concrete_tool_specs and not completed_tool_results and not force_capability_discovery:
+        # load_tools is only schema discovery, not execution of the user task.
+        # Counting it as completed work accidentally reopened unrelated discovery
+        # immediately after the initial relevant schemas were loaded.
+        task_effect_observed = any(
+            getattr(result, "tool_name", None) != "load_tools"
+            and getattr(result, "completed", False)
+            for result in completed_tool_results
+        )
+        if concrete_tool_specs and not task_effect_observed and not force_capability_discovery:
             return False
         return True
 

@@ -2340,7 +2340,13 @@ def test_loaded_concrete_tools_do_not_trigger_unrelated_discovery_before_work():
                   completed_tool_results=[], force_capability_discovery=False)
     assert decide(**common) is False
     assert decide(**{**common, "concrete_tool_specs": []}) is True
-    assert decide(**{**common, "completed_tool_results": [object()]}) is True
+    assert decide(**{**common, "completed_tool_results": [object()]}) is False
+    assert decide(**{**common, "completed_tool_results": [
+        type("LoadedOnly", (), {"tool_name": "load_tools", "completed": True})()
+    ]}) is False
+    assert decide(**{**common, "completed_tool_results": [
+        type("ReadResult", (), {"tool_name": "read_file", "completed": True})()
+    ]}) is True
     assert decide(**{**common, "force_capability_discovery": True}) is True
     assert decide(**{**common, "staged_discovery": False}) is False
     assert decide(**{**common, "explicit_only_tool_name": "read_file"}) is False
