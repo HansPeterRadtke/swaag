@@ -165,6 +165,34 @@ def test_cli_read_only_release_reconciliation_observes_terminal_state_without_re
     assert t.booking.closed == 1
 
 
+def test_cli_reconciliation_waits_for_delayed_native_quiescence_without_releasing_again():
+    class DelayedBooking(FakeBooking):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.key = "swaag-delayed-release-test"
+            self.row.update(id=self.id, project=self.project, request_key=self.key)
+            self.read_count = 0
+        def __exit__(self, *exc):
+            self.closed += 1
+            self.row["state"] = self.release_state = "draining"
+        def rpc(self, op, args):
+            assert op == "get" and args == {"booking_id": self.id}
+            self.read_count += 1
+            return {**self.row, "state": "released" if self.read_count == 15 else "draining"}
+        def _checked(self, row):
+            return row
+
+    t = CoreQ4Transport(factory=DelayedBooking, request_key="swaag-delayed-release-test")
+    with t:
+        pass
+    # Simulate the native quiescence monitor taking longer than the old
+    # twelve-second read-only reconciliation window; no real sleeping.
+    observed = t.reconcile_terminal_release(sleep=lambda _: None)
+    assert observed["lease_terminal_observed"]
+    assert t.booking.read_count == 15
+    assert t.booking.closed == 1
+
+
 def test_cli_reconciliation_never_retries_uncertain_release():
     class UnverifiedBooking(FakeBooking):
         def __exit__(self, *exc):

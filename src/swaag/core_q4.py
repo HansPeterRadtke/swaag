@@ -711,7 +711,7 @@ class CoreQ4Transport:
             **self._lifecycle_evidence(),
         }
 
-    def reconcile_terminal_release(self, *, timeout_seconds=12, sleep=time.sleep):
+    def reconcile_terminal_release(self, *, timeout_seconds=30, sleep=time.sleep):
         """Observe an already requested release without repeating its effects.
 
         The shared broker may acknowledge release as draining while its native
