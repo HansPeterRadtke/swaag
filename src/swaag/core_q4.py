@@ -816,7 +816,13 @@ class CoreQ4Transport:
                 stamp = time.monotonic_ns()
                 attempt = _MetadataAttempt(stamp, lock_acquired - lock_started)
                 local.attempt = attempt
-            metadata_control_retries = 4
+            # Only the idempotent read-only context preflight may retry a
+            # transient control observation. Never replay POST /apply-template
+            # or any parent-managed bundle operation with an uncertain result.
+            retryable_control_read = (
+                self.managed_bundle is None and method == "GET" and path == "/props"
+            )
+            metadata_control_retries = 2 if retryable_control_read else 0
             retry_index = 0
             while True:
                 attempt = None
@@ -837,7 +843,7 @@ class CoreQ4Transport:
                         attempt.completed = True
                     return buffered
                 except ModelQ4MetadataError as exc:
-                    if (self.managed_bundle is None
+                    if (retryable_control_read
                             and exc.reason_code == "control_unverified"
                             and retry_index < metadata_control_retries):
                         retry_index += 1
@@ -847,7 +853,7 @@ class CoreQ4Transport:
                     failure = _metadata_failure(
                         exc, method, path, elapsed_seconds=round(time.monotonic() - started, 6),
                     )
-                    if (self.managed_bundle is None
+                    if (retryable_control_read
                             and failure.reason_code == "control_unverified"
                             and retry_index < metadata_control_retries):
                         retry_index += 1
@@ -977,11 +983,63 @@ def _cli_exception_exit(exc):
     return 1
 
 
+def _extract_managed_bundle_args(args):
+    """Remove the nonsecret identity of an already admitted parent bundle.
+
+    The broker credential is still fetched internally from the installed
+    helper. Supplying these identifiers never requests, renews, or releases a
+    booking; ManagedBundleBinding verifies the exact live parent generation.
+    """
+    import argparse
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--managed-bundle-booking-id")
+    parser.add_argument("--managed-bundle-request-key")
+    parser.add_argument("--managed-bundle-generation", type=int)
+    parsed, remaining = parser.parse_known_args(list(args))
+    values = (parsed.managed_bundle_booking_id,
+              parsed.managed_bundle_request_key,
+              parsed.managed_bundle_generation)
+    if not any(value is not None for value in values):
+        return None, remaining
+    if not all(value is not None for value in values):
+        raise SystemExit(
+            "A parent-owned Q4 bundle requires booking id, request key, and generation"
+        )
+    try:
+        binding = ManagedBundleBinding(*values)
+    except (TypeError, ValueError):
+        raise SystemExit("The parent-owned Q4 bundle identity is invalid") from None
+    return binding, remaining
+
+
+def _parent_bundle_retained(observation):
+    return (
+        isinstance(observation, dict)
+        and observation.get("booking_lifecycle") == "parent_owned_managed_bundle"
+        and observation.get("local_detached") is True
+        and observation.get("state") == "active"
+        and observation.get("release_state") is None
+        and isinstance(observation.get("booking_id"), str)
+        and re.fullmatch(r"bk_[a-f0-9]{32}", observation["booking_id"]) is not None
+        and type(observation.get("generation")) is int
+        and observation["generation"] > 0
+    )
+
+
+def _cli_completion_is_verified(observation):
+    return (
+        isinstance(observation, dict)
+        and observation.get("lease_terminal_observed") is True
+    ) or _parent_bundle_retained(observation)
+
+
 def main(argv=None):
     """Bounded foreground entrypoint; no implicit persistent daemon."""
     from swaag import cli
     from swaag.config import load_config
-    args = list(sys.argv[1:] if argv is None else argv)
+    managed_bundle, args = _extract_managed_bundle_args(
+        list(sys.argv[1:] if argv is None else argv)
+    )
     parsed = cli._build_parser().parse_args(args)
     if parsed.command not in {"ask", "chat", "doctor", "budget-demo"}:
         raise SystemExit("Use the core Q4 entrypoint only for bounded foreground inference")
@@ -989,7 +1047,11 @@ def main(argv=None):
         args = ["--config", str(profile), *args]
         resolved = cli._build_parser().parse_args(args)
         # Keep a known nonsecret identity even if admission's response is lost.
-        transport = CoreQ4Transport(request_key="swaag-core-cli-" + secrets.token_hex(16))
+        transport = (
+            CoreQ4Transport(managed_bundle=managed_bundle)
+            if managed_bundle is not None
+            else CoreQ4Transport(request_key="swaag-core-cli-" + secrets.token_hex(16))
+        )
         phase = "configuration"
         command_invoked = False
         command_exit = None
@@ -1027,14 +1089,18 @@ def main(argv=None):
                 result = _cli_exception_exit(exc)
 
         observation = transport.cli_booking_observation()
-        if result == 0 and not observation["lease_terminal_observed"]:
+        if result == 0 and not _cli_completion_is_verified(observation):
             observation = transport.reconcile_terminal_release()
-        if result == 0 and not observation["lease_terminal_observed"]:
+        if result == 0 and not _cli_completion_is_verified(observation):
             # The task may already have succeeded. A nonterminal/uncertain
-            # cleanup must not become a successful overall exit or a retry.
+            # locally owned lease must not become a successful overall exit.
+            # A verified parent-owned bundle is different: its parent retains
+            # the active lease and performs the eventual release.
             result = 3
         receipt = {
-            **observation, "event": "core_q4_cli_finished", "receipt_version": 1,
+            **observation,
+            "parent_lease_retained": _parent_bundle_retained(observation),
+            "event": "core_q4_cli_finished", "receipt_version": 1,
             "command": parsed.command, "command_invoked": command_invoked,
             "command_exit_code": command_exit, "failure": failure,
             "cleanup_failure": cleanup_failure, "exit_code": result,

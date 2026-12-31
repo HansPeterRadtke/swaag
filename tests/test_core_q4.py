@@ -1352,3 +1352,97 @@ def test_transport_can_bind_authorized_consumer_project():
 def test_transport_rejects_invalid_consumer_project():
     with pytest.raises(ValueError, match='project identity'):
         CoreQ4Transport(project='not-owner-project')
+
+
+def test_core_q4_cli_extracts_parent_owned_bundle_without_forwarding_identity_flags():
+    from swaag.core_q4 import ManagedBundleBinding, _extract_managed_bundle_args
+
+    binding, remaining = _extract_managed_bundle_args([
+        "--managed-bundle-booking-id", "bk_" + "a" * 32,
+        "--managed-bundle-request-key", "swaag-q4-managed-acceptance",
+        "--managed-bundle-generation", "7",
+        "ask", "--root", "/tmp/swaag-workspace", "Read and summarize the files.",
+    ])
+    assert binding == ManagedBundleBinding(
+        "bk_" + "a" * 32, "swaag-q4-managed-acceptance", 7
+    )
+    assert remaining == [
+        "ask", "--root", "/tmp/swaag-workspace", "Read and summarize the files."
+    ]
+
+
+@pytest.mark.parametrize("args", [
+    ["--managed-bundle-booking-id", "bk_" + "a" * 32],
+    ["--managed-bundle-request-key", "swaag-q4-managed-acceptance"],
+    ["--managed-bundle-generation", "7"],
+    ["--managed-bundle-booking-id", "bk_" + "a" * 32,
+     "--managed-bundle-request-key", "swaag-q4-managed-acceptance"],
+])
+def test_core_q4_cli_rejects_partial_parent_owned_bundle_identity(args):
+    from swaag.core_q4 import _extract_managed_bundle_args
+    with pytest.raises(SystemExit, match="requires booking id, request key, and generation"):
+        _extract_managed_bundle_args(args)
+
+
+def test_core_q4_cli_accepts_verified_parent_lease_retention_as_completion():
+    from swaag.core_q4 import _cli_completion_is_verified
+
+    assert _cli_completion_is_verified({"lease_terminal_observed": True})
+    parent = {
+        "lease_terminal_observed": False,
+        "booking_lifecycle": "parent_owned_managed_bundle",
+        "local_detached": True,
+        "state": "active",
+        "release_state": None,
+        "booking_id": "bk_" + "b" * 32,
+        "generation": 3,
+    }
+    assert _cli_completion_is_verified(parent)
+    for key, value in (("local_detached", False), ("state", "draining"),
+                       ("release_state", "unverified"), ("generation", 0),
+                       ("booking_id", None)):
+        invalid = dict(parent)
+        invalid[key] = value
+        assert not _cli_completion_is_verified(invalid)
+
+
+def test_standalone_apply_template_control_failure_is_not_replayed(make_config):
+    from swaag.model import ModelQ4MetadataError
+
+    class ApplyTemplateFailure(FakeBooking):
+        @contextmanager
+        def response(self, path, body=None, *, method, timeout):
+            self.calls.append((method, path, json.loads(body) if body is not None else None))
+            raise RuntimeError("control_unverified")
+            yield  # pragma: no cover
+
+    cfg = profile(make_config)
+    with CoreQ4Transport(factory=ApplyTemplateFailure) as transport:
+        with pytest.raises(ModelQ4MetadataError) as caught:
+            transport.request(cfg, "POST", BASE + "/apply-template",
+                              json={"messages": [{"role": "user", "content": "fixture"}]})
+        assert caught.value.reason_code == "control_unverified"
+        assert caught.value.method == "POST"
+        assert caught.value.path == "/apply-template"
+        assert len(transport.booking.calls) == 1
+
+
+def test_standalone_apply_template_control_failure_is_not_replayed(make_config):
+    from swaag.model import ModelQ4MetadataError
+
+    class ApplyTemplateFailure(FakeBooking):
+        @contextmanager
+        def response(self, path, body=None, *, method, timeout):
+            self.calls.append((method, path, json.loads(body) if body is not None else None))
+            raise RuntimeError("control_unverified")
+            yield  # pragma: no cover
+
+    cfg = profile(make_config)
+    with CoreQ4Transport(factory=ApplyTemplateFailure) as transport:
+        with pytest.raises(ModelQ4MetadataError) as caught:
+            transport.request(cfg, "POST", BASE + "/apply-template",
+                              json={"messages": [{"role": "user", "content": "fixture"}]})
+        assert caught.value.reason_code == "control_unverified"
+        assert caught.value.method == "POST"
+        assert caught.value.path == "/apply-template"
+        assert len(transport.booking.calls) == 1
