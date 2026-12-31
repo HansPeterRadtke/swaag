@@ -2347,6 +2347,13 @@ def test_loaded_concrete_tools_do_not_trigger_unrelated_discovery_before_work():
     assert decide(**{**common, "completed_tool_results": [
         type("ReadResult", (), {"tool_name": "read_file", "completed": True})()
     ]}) is True
+    read = type("ReadResult", (), {"tool_name": "read_file", "completed": True})()
+    written = type("WriteResult", (), {"tool_name": "write_file", "completed": True})()
+    pending_write = {**common, "concrete_tool_specs": [("read_file", {}), ("write_file", {})],
+                     "completed_tool_results": [read], "required_write": True}
+    assert decide(**pending_write) is False
+    assert decide(**{**pending_write, "completed_tool_results": [read, written]}) is True
+    assert decide(**{**pending_write, "force_capability_discovery": True}) is True
     assert decide(**{**common, "force_capability_discovery": True}) is True
     assert decide(**{**common, "staged_discovery": False}) is False
     assert decide(**{**common, "explicit_only_tool_name": "read_file"}) is False

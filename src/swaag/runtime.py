@@ -1299,6 +1299,7 @@ class AgentRuntime:
                             concrete_tool_specs=concrete_tool_specs,
                             completed_tool_results=tool_results,
                             force_capability_discovery=force_capability_discovery,
+                            required_write=required_write,
                         ):
                             discovery_action = self._single_responsibility_capability_action(
                                 state,
@@ -2628,6 +2629,7 @@ class AgentRuntime:
         *, staged_discovery: bool, needs_unloaded_required_capability: bool,
         explicit_only_tool_name: str | None, concrete_tool_specs: list,
         completed_tool_results: list, force_capability_discovery: bool,
+        required_write: bool = False,
     ) -> bool:
         if not staged_discovery or needs_unloaded_required_capability or explicit_only_tool_name is not None:
             return False
@@ -2643,8 +2645,20 @@ class AgentRuntime:
             and getattr(result, "completed", False)
             for result in completed_tool_results
         )
-        if concrete_tool_specs and not task_effect_observed and not force_capability_discovery:
-            return False
+        if concrete_tool_specs and not force_capability_discovery:
+            if not task_effect_observed:
+                return False
+            # A completed read is not completion of a requested write. If
+            # write_file is already loaded, discovering unrelated capabilities
+            # cannot advance the pending file effect.
+            loaded_names = {str(item[0]) for item in concrete_tool_specs}
+            wrote_file = any(
+                getattr(result, "tool_name", None) == "write_file"
+                and getattr(result, "completed", False)
+                for result in completed_tool_results
+            )
+            if required_write and "write_file" in loaded_names and not wrote_file:
+                return False
         return True
 
     @staticmethod
