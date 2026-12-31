@@ -2367,7 +2367,7 @@ def test_loaded_concrete_tools_do_not_trigger_unrelated_discovery_before_work():
     assert decide(**{**common, "explicit_only_tool_name": "read_file"}) is False
 
 
-def test_consecutive_distinct_capability_discovery_stops_without_tool_effect(make_config):
+def test_empty_action_does_not_restart_capability_discovery_without_tool_effect(make_config):
     config = make_config(
         model__max_semantic_responsibilities_per_call=1,
         tools__staged_discovery=True,
@@ -2375,24 +2375,31 @@ def test_consecutive_distinct_capability_discovery_stops_without_tool_effect(mak
     )
     selected = []
 
-    def select_another(payload):
+    def select_one(payload):
         names = payload["json_schema"]["properties"]["capabilities"]["items"]["enum"]
         candidate = next((name for name in names if name not in selected), None)
-        if candidate is None:
-            return json.dumps({"capabilities": []})
+        assert candidate is not None
         selected.append(candidate)
         return json.dumps({"capabilities": [candidate]})
 
-    responses = []
-    for _ in range(6):
-        responses.extend([select_another, json.dumps({"tool_calls": []})])
-    client = FakeModelClient(responses)
+    client = FakeModelClient([
+        select_one,
+        json.dumps({"tool_calls": []}),
+        json.dumps({
+            "assistant_message": "The task is incomplete; no workspace tool action was executed.",
+            "silent_completion": False,
+        }),
+    ])
     runtime = AgentRuntime(config, model_client=client)
     result = runtime.run_turn("Inspect the files in the workspace and report their names.")
     assert "task is incomplete" in result.assistant_text.lower()
-    assert len(selected) == 5
-    assert not any(result.tool_name != "load_tools" for result in result.tool_results)
-    assert not any(request["contract"] == "agent_terminal_response" for request in client.requests)
+    assert len(selected) == 1
+    assert not any(item.tool_name != "load_tools" for item in result.tool_results)
+    assert [request["contract"] for request in client.requests] == [
+        "agent_capability_selection",
+        "agent_tool_call",
+        "agent_terminal_response",
+    ]
 
 
 def test_single_responsibility_tool_prompt_highlights_completed_observation(make_config, tmp_path):
