@@ -162,6 +162,25 @@ def test_cli_status_runtime_backend_failure_falls_back_without_traceback(tmp_pat
     assert "Status model unavailable (HTTPError); using durable local status." in captured.err
     assert "Traceback" not in captured.err
 
+def test_cli_named_ask_incomplete_turn_returns_nonzero_without_hiding_answer(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from swaag import cli
+
+    class Runtime:
+        def create_or_load_user_session(self, name):
+            return SimpleNamespace(session_name=name)
+        def run_turn_in_session(self, state, prompt):
+            assert prompt == "read source.txt"
+            return SimpleNamespace(session_id="session_test", assistant_text="Task incomplete.",
+                                   termination_reason="consecutive_capability_discovery_exhausted")
+
+    monkeypatch.setattr(cli, "AgentRuntime", lambda config: Runtime())
+    assert cli.main(["ask", "--session", "bounded-failure", "read source.txt"]) == 3
+    out = capsys.readouterr()
+    assert out.out.strip() == "Task incomplete."
+    assert "session_test" in out.err
+
+
 def test_cli_ask_uses_in_process_persistent_orchestrator_by_default(capsys, monkeypatch) -> None:
     calls: list[str] = []
 

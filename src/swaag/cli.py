@@ -202,13 +202,13 @@ def _run_ask(runtime: AgentRuntime, prompt: str, session_ref: str | None) -> int
         result = runtime.run_turn_in_session(state, effective_prompt)
         print(result.assistant_text)
         print(f"\n[session={result.session_id} name={state.session_name}]", file=sys.stderr)
-        return 0
+        return 3 if result.termination_reason is not None else 0
     if session_ref is not None:
         state = runtime.create_or_load_user_session(session_ref)
         result = runtime.run_turn_in_session(state, effective_prompt)
         print(result.assistant_text)
         print(f"\n[session={result.session_id} name={state.session_name}]", file=sys.stderr)
-        return 0
+        return 3 if result.termination_reason is not None else 0
     service = CommunicationService.from_runtime(runtime)
     try:
         for event in service.iter_orchestrator_message(effective_prompt):
