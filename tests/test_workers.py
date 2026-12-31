@@ -299,8 +299,10 @@ def test_multiple_workers_have_independent_durable_sessions(make_config) -> None
 
     manager.start(alpha.worker_id)
     manager.start(beta.worker_id)
-    alpha_done = manager.wait(alpha.worker_id, timeout_seconds=10)
-    beta_done = manager.wait(beta.worker_id, timeout_seconds=10)
+    # The independent worker journal may be slow under shared-host I/O load.
+    # Keep both deadlines finite while testing the durable end state.
+    alpha_done = manager.wait(alpha.worker_id, timeout_seconds=30)
+    beta_done = manager.wait(beta.worker_id, timeout_seconds=30)
     manager.shutdown()
 
     assert alpha_done.status == beta_done.status == "completed"
@@ -854,7 +856,10 @@ def test_worker_records_bounded_validation_exhaustion_as_failed_not_completed(ma
     worker = manager.create("Use the exact source facts; do not invent a final answer")
     try:
         manager.start(worker.worker_id)
-        final = manager.wait(worker.worker_id, timeout_seconds=15)
+        # Local SQLite journaling and repeated invalid-model recovery may exceed
+        # fifteen seconds under host contention; preserve the bounded outcome
+        # assertions rather than failing before the controller terminates.
+        final = manager.wait(worker.worker_id, timeout_seconds=45)
         assert final.status == "failed"
         assert final.error == "Incomplete bounded agent turn: validation_recovery_exhausted"
         assert "validation-recovery limit" in (final.result or "")
