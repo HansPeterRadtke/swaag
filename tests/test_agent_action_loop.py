@@ -1644,6 +1644,14 @@ def test_explicit_calculator_exact_once_triggers_staged_discovery(make_config):
     request = "Call read_file exactly once on a.txt, then call calculator exactly once with 1+1."
     assert runtime._request_requires_calculator(request, {"read_file", "calculator"})
     assert not runtime._request_requires_calculator("Read a.txt exactly once.", {"read_file"})
+    # Literal output field labels are not instructions to load a calculator.
+    assert not runtime._request_requires_calculator(
+        "Read regions.txt, write total.txt with exactly Total=40, then read total.txt.", set()
+    )
+    assert not runtime._request_requires_calculator(
+        "Write checked.txt with Sum=40 followed by a newline.", set()
+    )
+    assert runtime._request_requires_calculator("Calculate the sum of two values.", set())
 
 def test_exact_once_recovery_can_select_unloaded_enabled_tools(make_config):
     runtime = AgentRuntime(make_config(), model_client=FakeModelClient([]))

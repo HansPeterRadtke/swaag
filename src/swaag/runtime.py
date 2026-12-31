@@ -2679,7 +2679,10 @@ class AgentRuntime:
     def _request_requires_calculator(original_request: str, explicit_exact_once_tools: set[str]) -> bool:
         return (
             "calculator" in explicit_exact_once_tools
-            or any(word in original_request.lower() for word in ("calculate", "compute", "sum", "total", "average"))
+            or bool(re.search(
+                r"\b(?:calculate|compute|average|sum|total)\b(?!\s*[=.])",
+                original_request, flags=re.IGNORECASE,
+            ))
         )
 
     @staticmethod
