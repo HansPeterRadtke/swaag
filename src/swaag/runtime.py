@@ -4240,11 +4240,24 @@ class AgentRuntime:
                     )
                     target_name = (requested_write_target.group(1).rstrip(".,;:")
                                    if requested_write_target else None)
+                    def matches_requested_target(output: Any) -> bool:
+                        if not target_name or not isinstance(output, dict):
+                            return False
+                        actual_path = output.get("path")
+                        if not isinstance(actual_path, str):
+                            return False
+                        if actual_path == target_name:
+                            return True
+                        # write_file resolves a relative user path to an
+                        # absolute path. Match only a full trailing component
+                        # sequence, never a partial filename or a different
+                        # absolute path.
+                        return (not target_name.startswith("/")
+                                and actual_path.endswith("/" + target_name))
                     target_observed = bool(target_name) and any(
                         row.get("tool_name") == "write_file"
                         and row.get("success") is True
-                        and isinstance(row.get("output"), dict)
-                        and row["output"].get("path") == target_name
+                        and matches_requested_target(row.get("output"))
                         for row in evidence_rows
                     )
                     missing_explicit_write = explicit_file_write and (
@@ -4264,10 +4277,7 @@ class AgentRuntime:
                         index for index, row in enumerate(evidence_rows)
                         if row.get("tool_name") == "write_file"
                         and row.get("success") is True
-                        and (target_name is None or (
-                            isinstance(row.get("output"), dict)
-                            and row["output"].get("path") == target_name
-                        ))
+                        and (target_name is None or matches_requested_target(row.get("output")))
                     ]
                     last_matching_write = (
                         max(matching_write_indices) if matching_write_indices else -1
@@ -4276,10 +4286,7 @@ class AgentRuntime:
                         index > last_matching_write
                         and row.get("tool_name") == "read_file"
                         and row.get("success") is True
-                        and (target_name is None or (
-                            isinstance(row.get("output"), dict)
-                            and row["output"].get("path") == target_name
-                        ))
+                        and (target_name is None or matches_requested_target(row.get("output")))
                         for index, row in enumerate(evidence_rows)
                     )
                     missing_explicit_readback = (

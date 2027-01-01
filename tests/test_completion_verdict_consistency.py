@@ -300,3 +300,23 @@ def test_readback_before_write_does_not_verify_new_file(make_config, tmp_path):
     )
     assert result["complete"] is False
     assert "read_file" in result["remaining_work"][0]
+
+
+def test_explicit_relative_target_matches_resolved_absolute_write(make_config, tmp_path):
+    """The real write_file tool returns a resolved absolute path."""
+    from swaag.types import ToolExecutionResult
+    config = make_config(model__context_limit=32000)
+    config.sessions.root = tmp_path / "sessions"
+    model = FakeModelClient([json.dumps({"complete": True, "reason": "Done.", "remaining_work": []})])
+    runtime = AgentRuntime(config, model_client=model)
+    state = runtime.create_or_load_session()
+    result = runtime._evaluate_completion(
+        state,
+        original_request="Use write_file to create result.csv.",
+        selected_action=_completed_action(),
+        tool_results=[ToolExecutionResult(
+            tool_name="write_file", output={"path": str(tmp_path / "result.csv")},
+            display_text="Wrote result.csv",
+        )],
+    )
+    assert result["complete"] is True
