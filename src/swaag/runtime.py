@@ -4221,6 +4221,19 @@ class AgentRuntime:
                     )
                     if completion_claim_inconsistent:
                         complete = False
+                    # Explicit file-tool requests require an observed successful
+                    # write effect; a model-only completion verdict is not proof.
+                    explicit_file_write = bool(re.search(
+                        r"\b(?:use|invoke|call)\s+(?:the\s+)?write_file\b",
+                        original_request, flags=re.IGNORECASE,
+                    ))
+                    write_observed = any(
+                        row.get("tool_name") == "write_file" and row.get("success") is True
+                        for row in evidence_rows
+                    )
+                    missing_explicit_write = explicit_file_write and not write_observed
+                    if missing_explicit_write:
+                        complete = False
                     result = {
                         "complete": complete,
                         "reason": (
@@ -4242,6 +4255,8 @@ class AgentRuntime:
                                 "inconsistencies before seeking a new verdict."
                             ]
                             if completion_claim_inconsistent
+                            else ["Execute write_file and verify its persisted file effect before completion."]
+                            if missing_explicit_write
                             else specialist_remaining
                             if specialist_rows
                             else []

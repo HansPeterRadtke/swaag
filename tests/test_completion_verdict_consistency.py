@@ -142,3 +142,21 @@ def test_current_completion_prompt_explicitly_rejects_status_text_as_remaining_w
     assert "Verify claimed numeric counts" in text
     assert "Count actual declarations and add them." in text
     assert assembly.kind == "completion_evaluation"
+
+
+def test_explicit_write_file_requires_observed_write_even_if_reviewer_claims_success(make_config, tmp_path):
+    """A semantic completion verdict cannot invent a missing file effect."""
+    config = make_config(model__context_limit=32000)
+    config.sessions.root = tmp_path / "sessions"
+    model = FakeModelClient([json.dumps({
+        "complete": True, "reason": "Done.", "remaining_work": [],
+    })])
+    runtime = AgentRuntime(config, model_client=model)
+    state = runtime.create_or_load_session()
+    result = runtime._evaluate_completion(
+        state,
+        original_request="Use write_file to create result.csv, then read_file to verify result.csv.",
+        selected_action=_completed_action(), tool_results=[],
+    )
+    assert result["complete"] is False
+    assert "write_file" in result["remaining_work"][0]
