@@ -4258,14 +4258,29 @@ class AgentRuntime:
                         r"\b(?:then\s+)?read_file\s+to\s+verify\b",
                         original_request, flags=re.IGNORECASE,
                     ))
-                    readback_observed = any(
-                        row.get("tool_name") == "read_file"
+                    # Evidence is chronological: a read before the latest
+                    # matching write cannot verify the new persisted bytes.
+                    matching_write_indices = [
+                        index for index, row in enumerate(evidence_rows)
+                        if row.get("tool_name") == "write_file"
                         and row.get("success") is True
                         and (target_name is None or (
                             isinstance(row.get("output"), dict)
                             and row["output"].get("path") == target_name
                         ))
-                        for row in evidence_rows
+                    ]
+                    last_matching_write = (
+                        max(matching_write_indices) if matching_write_indices else -1
+                    )
+                    readback_observed = any(
+                        index > last_matching_write
+                        and row.get("tool_name") == "read_file"
+                        and row.get("success") is True
+                        and (target_name is None or (
+                            isinstance(row.get("output"), dict)
+                            and row["output"].get("path") == target_name
+                        ))
+                        for index, row in enumerate(evidence_rows)
                     )
                     missing_explicit_readback = (
                         explicit_readback and not readback_observed
