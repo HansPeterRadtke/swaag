@@ -197,7 +197,7 @@ def test_explicit_write_file_accepts_matching_successful_write(make_config, tmp_
     state = runtime.create_or_load_session()
     result = runtime._evaluate_completion(
         state,
-        original_request="Use write_file to create result.csv, then read_file to verify result.csv.",
+        original_request="Use write_file to create result.csv.",
         selected_action=_completed_action(),
         tool_results=[ToolExecutionResult(
             tool_name="write_file", output={"path": "result.csv", "after_sha256": "0" * 64},
@@ -228,3 +228,50 @@ def test_incomplete_write_tool_result_cannot_prove_explicit_target(make_config, 
     )
     assert result["complete"] is False
     assert "result.csv" in result["remaining_work"][0]
+
+
+def test_explicit_readback_is_required_after_matching_write(make_config, tmp_path):
+    """Writing the right target alone cannot prove a requested readback."""
+    from swaag.types import ToolExecutionResult
+    config = make_config(model__context_limit=32000)
+    config.sessions.root = tmp_path / "sessions"
+    model = FakeModelClient([json.dumps({
+        "complete": True, "reason": "Done.", "remaining_work": [],
+    })])
+    runtime = AgentRuntime(config, model_client=model)
+    state = runtime.create_or_load_session()
+    result = runtime._evaluate_completion(
+        state,
+        original_request="Use write_file to create result.csv, then read_file to verify result.csv.",
+        selected_action=_completed_action(),
+        tool_results=[ToolExecutionResult(
+            tool_name="write_file", output={"path": "result.csv", "after_sha256": "0" * 64},
+            display_text="Successfully wrote result.csv",
+        )],
+    )
+    assert result["complete"] is False
+    assert "read_file" in result["remaining_work"][0]
+
+
+def test_explicit_readback_accepts_matching_write_and_read(make_config, tmp_path):
+    """Both completed tool effects permit the independent model verdict."""
+    from swaag.types import ToolExecutionResult
+    config = make_config(model__context_limit=32000)
+    config.sessions.root = tmp_path / "sessions"
+    model = FakeModelClient([json.dumps({
+        "complete": True, "reason": "Done.", "remaining_work": [],
+    })])
+    runtime = AgentRuntime(config, model_client=model)
+    state = runtime.create_or_load_session()
+    result = runtime._evaluate_completion(
+        state,
+        original_request="Use write_file to create result.csv, then read_file to verify result.csv.",
+        selected_action=_completed_action(),
+        tool_results=[
+            ToolExecutionResult(tool_name="write_file", output={"path": "result.csv"},
+                                display_text="Wrote result.csv"),
+            ToolExecutionResult(tool_name="read_file", output={"path": "result.csv", "content": "ok"},
+                                display_text="Read result.csv"),
+        ],
+    )
+    assert result["complete"] is True

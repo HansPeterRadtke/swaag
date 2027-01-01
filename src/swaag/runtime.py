@@ -4252,6 +4252,26 @@ class AgentRuntime:
                     )
                     if missing_explicit_write:
                         complete = False
+                    # An explicitly requested readback is a separate effect.
+                    # A matching write cannot substitute for observing it.
+                    explicit_readback = bool(re.search(
+                        r"\b(?:then\s+)?read_file\s+to\s+verify\b",
+                        original_request, flags=re.IGNORECASE,
+                    ))
+                    readback_observed = any(
+                        row.get("tool_name") == "read_file"
+                        and row.get("success") is True
+                        and (target_name is None or (
+                            isinstance(row.get("output"), dict)
+                            and row["output"].get("path") == target_name
+                        ))
+                        for row in evidence_rows
+                    )
+                    missing_explicit_readback = (
+                        explicit_readback and not readback_observed
+                    )
+                    if missing_explicit_readback:
+                        complete = False
                     result = {
                         "complete": complete,
                         "reason": (
@@ -4276,6 +4296,9 @@ class AgentRuntime:
                             else [f"Execute write_file for {target_name} and verify its persisted file effect before completion."
                                   if target_name else "Execute write_file and verify its persisted file effect before completion."]
                             if missing_explicit_write
+                            else [f"Execute read_file to verify {target_name} before completion."
+                                  if target_name else "Execute the requested read_file verification before completion."]
+                            if missing_explicit_readback
                             else specialist_remaining
                             if specialist_rows
                             else []
