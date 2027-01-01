@@ -6457,7 +6457,7 @@ class AgentRuntime:
                     "tool_name": result.tool_name,
                     "output": to_jsonable(result.output),
                     "display_text": result.display_text,
-                    "success": True,
+                    "success": bool(result.completed),
                     "source_event_sequence": None,
                     "source_event_hash": None,
                     "source_event_references": [],

@@ -205,3 +205,26 @@ def test_explicit_write_file_accepts_matching_successful_write(make_config, tmp_
         )],
     )
     assert result["complete"] is True
+
+
+def test_incomplete_write_tool_result_cannot_prove_explicit_target(make_config, tmp_path):
+    """An incomplete execution result must not become a successful write receipt."""
+    from swaag.types import ToolExecutionResult
+    config = make_config(model__context_limit=32000)
+    config.sessions.root = tmp_path / "sessions"
+    model = FakeModelClient([json.dumps({
+        "complete": True, "reason": "Done.", "remaining_work": [],
+    })])
+    runtime = AgentRuntime(config, model_client=model)
+    state = runtime.create_or_load_session()
+    result = runtime._evaluate_completion(
+        state,
+        original_request="Use write_file to create result.csv, then read_file to verify result.csv.",
+        selected_action=_completed_action(),
+        tool_results=[ToolExecutionResult(
+            tool_name="write_file", output={"path": "result.csv", "after_sha256": "0" * 64},
+            display_text="Write was interrupted", completed=False,
+        )],
+    )
+    assert result["complete"] is False
+    assert "result.csv" in result["remaining_work"][0]
