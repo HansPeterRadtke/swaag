@@ -320,3 +320,45 @@ def test_explicit_relative_target_matches_resolved_absolute_write(make_config, t
         )],
     )
     assert result["complete"] is True
+
+
+def test_readback_with_stale_text_does_not_verify_written_bytes(make_config, tmp_path):
+    """A later read of the right path is not proof if bytes differ."""
+    from swaag.types import ToolExecutionResult
+    from swaag.utils import sha256_text
+    config = make_config(model__context_limit=32000)
+    config.sessions.root = tmp_path / "sessions"
+    model = FakeModelClient([json.dumps({"complete": True, "reason": "Done.", "remaining_work": []})])
+    runtime = AgentRuntime(config, model_client=model)
+    state = runtime.create_or_load_session()
+    result = runtime._evaluate_completion(
+        state,
+        original_request="Use write_file to create result.csv, then read_file to verify result.csv.",
+        selected_action=_completed_action(),
+        tool_results=[
+            ToolExecutionResult(tool_name="write_file", output={"path": "result.csv", "after_sha256": sha256_text("new\n")}, display_text="Wrote"),
+            ToolExecutionResult(tool_name="read_file", output={"path": "result.csv", "text": "old\n"}, display_text="Read"),
+        ],
+    )
+    assert result["complete"] is False
+    assert "read_file" in result["remaining_work"][0]
+
+
+def test_readback_with_matching_digest_verifies_written_bytes(make_config, tmp_path):
+    from swaag.types import ToolExecutionResult
+    from swaag.utils import sha256_text
+    config = make_config(model__context_limit=32000)
+    config.sessions.root = tmp_path / "sessions"
+    model = FakeModelClient([json.dumps({"complete": True, "reason": "Done.", "remaining_work": []})])
+    runtime = AgentRuntime(config, model_client=model)
+    state = runtime.create_or_load_session()
+    result = runtime._evaluate_completion(
+        state,
+        original_request="Use write_file to create result.csv, then read_file to verify result.csv.",
+        selected_action=_completed_action(),
+        tool_results=[
+            ToolExecutionResult(tool_name="write_file", output={"path": "result.csv", "after_sha256": sha256_text("new\n")}, display_text="Wrote"),
+            ToolExecutionResult(tool_name="read_file", output={"path": "result.csv", "text": "new\n"}, display_text="Read"),
+        ],
+    )
+    assert result["complete"] is True

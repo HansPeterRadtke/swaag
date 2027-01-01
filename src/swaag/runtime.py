@@ -4282,11 +4282,27 @@ class AgentRuntime:
                     last_matching_write = (
                         max(matching_write_indices) if matching_write_indices else -1
                     )
+                    latest_write_output = (
+                        evidence_rows[last_matching_write].get("output")
+                        if last_matching_write >= 0 else None
+                    )
+                    written_hash = (
+                        latest_write_output.get("after_sha256")
+                        if isinstance(latest_write_output, dict) else None
+                    )
+                    def readback_matches_written_bytes(output: Any) -> bool:
+                        if not isinstance(written_hash, str) or not written_hash:
+                            return True  # Legacy tool evidence without a digest.
+                        if not isinstance(output, dict):
+                            return False
+                        text = output.get("text")
+                        return isinstance(text, str) and sha256_text(text) == written_hash
                     readback_observed = any(
                         index > last_matching_write
                         and row.get("tool_name") == "read_file"
                         and row.get("success") is True
                         and (target_name is None or matches_requested_target(row.get("output")))
+                        and readback_matches_written_bytes(row.get("output"))
                         for index, row in enumerate(evidence_rows)
                     )
                     missing_explicit_readback = (
