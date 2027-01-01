@@ -4231,7 +4231,25 @@ class AgentRuntime:
                         row.get("tool_name") == "write_file" and row.get("success") is True
                         for row in evidence_rows
                     )
-                    missing_explicit_write = explicit_file_write and not write_observed
+                    # For a concrete explicitly named output, the successful
+                    # write must refer to that output, not merely any file.
+                    requested_write_target = re.search(
+                        r"\b(?:use|invoke|call)\s+(?:the\s+)?write_file\s+to\s+"
+                        r"(?:create|write|save|store)\s+([A-Za-z0-9_./-]+)",
+                        original_request, flags=re.IGNORECASE,
+                    )
+                    target_name = (requested_write_target.group(1).rstrip(".,;:")
+                                   if requested_write_target else None)
+                    target_observed = bool(target_name) and any(
+                        row.get("tool_name") == "write_file"
+                        and row.get("success") is True
+                        and isinstance(row.get("output"), dict)
+                        and row["output"].get("path") == target_name
+                        for row in evidence_rows
+                    )
+                    missing_explicit_write = explicit_file_write and (
+                        not write_observed or (target_name is not None and not target_observed)
+                    )
                     if missing_explicit_write:
                         complete = False
                     result = {
@@ -4255,7 +4273,8 @@ class AgentRuntime:
                                 "inconsistencies before seeking a new verdict."
                             ]
                             if completion_claim_inconsistent
-                            else ["Execute write_file and verify its persisted file effect before completion."]
+                            else [f"Execute write_file for {target_name} and verify its persisted file effect before completion."
+                                  if target_name else "Execute write_file and verify its persisted file effect before completion."]
                             if missing_explicit_write
                             else specialist_remaining
                             if specialist_rows

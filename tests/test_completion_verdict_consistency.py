@@ -160,3 +160,48 @@ def test_explicit_write_file_requires_observed_write_even_if_reviewer_claims_suc
     )
     assert result["complete"] is False
     assert "write_file" in result["remaining_work"][0]
+
+
+def test_explicit_write_file_does_not_accept_unrelated_successful_write(make_config, tmp_path):
+    """A different successful file write must not satisfy the named target."""
+    from swaag.types import ToolExecutionResult
+    config = make_config(model__context_limit=32000)
+    config.sessions.root = tmp_path / "sessions"
+    model = FakeModelClient([json.dumps({
+        "complete": True, "reason": "Done.", "remaining_work": [],
+    })])
+    runtime = AgentRuntime(config, model_client=model)
+    state = runtime.create_or_load_session()
+    result = runtime._evaluate_completion(
+        state,
+        original_request="Use write_file to create result.csv, then read_file to verify result.csv.",
+        selected_action=_completed_action(),
+        tool_results=[ToolExecutionResult(
+            tool_name="write_file", output={"path": "unrelated.csv", "after_sha256": "0" * 64},
+            display_text="Successfully wrote unrelated.csv",
+        )],
+    )
+    assert result["complete"] is False
+    assert "result.csv" in result["remaining_work"][0]
+
+
+def test_explicit_write_file_accepts_matching_successful_write(make_config, tmp_path):
+    """The target guard must not reject a matching successful write."""
+    from swaag.types import ToolExecutionResult
+    config = make_config(model__context_limit=32000)
+    config.sessions.root = tmp_path / "sessions"
+    model = FakeModelClient([json.dumps({
+        "complete": True, "reason": "Done.", "remaining_work": [],
+    })])
+    runtime = AgentRuntime(config, model_client=model)
+    state = runtime.create_or_load_session()
+    result = runtime._evaluate_completion(
+        state,
+        original_request="Use write_file to create result.csv, then read_file to verify result.csv.",
+        selected_action=_completed_action(),
+        tool_results=[ToolExecutionResult(
+            tool_name="write_file", output={"path": "result.csv", "after_sha256": "0" * 64},
+            display_text="Successfully wrote result.csv",
+        )],
+    )
+    assert result["complete"] is True
