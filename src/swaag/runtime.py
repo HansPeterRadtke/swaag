@@ -4297,11 +4297,26 @@ class AgentRuntime:
                             return False
                         text = output.get("text")
                         return isinstance(text, str) and sha256_text(text) == written_hash
+                    # Even when the request does not name a concrete path,
+                    # reading an unrelated file cannot verify the write.
+                    latest_write_path = (
+                        latest_write_output.get("path")
+                        if isinstance(latest_write_output, dict) else None
+                    )
+                    def readback_matches_write_path(output: Any) -> bool:
+                        if target_name is not None:
+                            return matches_requested_target(output)
+                        return (
+                            isinstance(output, dict)
+                            and isinstance(latest_write_path, str)
+                            and bool(latest_write_path)
+                            and output.get("path") == latest_write_path
+                        )
                     readback_observed = any(
                         index > last_matching_write
                         and row.get("tool_name") == "read_file"
                         and row.get("success") is True
-                        and (target_name is None or matches_requested_target(row.get("output")))
+                        and readback_matches_write_path(row.get("output"))
                         and readback_matches_written_bytes(row.get("output"))
                         for index, row in enumerate(evidence_rows)
                     )

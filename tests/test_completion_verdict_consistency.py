@@ -362,3 +362,23 @@ def test_readback_with_matching_digest_verifies_written_bytes(make_config, tmp_p
         ],
     )
     assert result["complete"] is True
+
+
+def test_readback_of_unrelated_file_does_not_verify_unnamed_write(make_config, tmp_path):
+    """Without a parsed target, readback must still match the latest write path."""
+    from swaag.types import ToolExecutionResult
+    config = make_config(model__context_limit=32000)
+    config.sessions.root = tmp_path / "sessions"
+    model = FakeModelClient([json.dumps({"complete": True, "reason": "Done.", "remaining_work": []})])
+    runtime = AgentRuntime(config, model_client=model)
+    state = runtime.create_or_load_session()
+    result = runtime._evaluate_completion(
+        state,
+        original_request="Use write_file for the output, then read_file to verify it.",
+        selected_action=_completed_action(),
+        tool_results=[
+            ToolExecutionResult(tool_name="write_file", output={"path": "/workspace/output.csv"}, display_text="Wrote"),
+            ToolExecutionResult(tool_name="read_file", output={"path": "/workspace/unrelated.csv", "text": "unrelated"}, display_text="Read"),
+        ],
+    )
+    assert result["complete"] is False
