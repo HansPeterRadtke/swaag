@@ -4282,6 +4282,18 @@ class AgentRuntime:
                     last_matching_write = (
                         max(matching_write_indices) if matching_write_indices else -1
                     )
+                    # A failed later overwrite invalidates a prior successful
+                    # write as proof of the requested final file state.
+                    latest_write_attempts = [
+                        index for index, row in enumerate(evidence_rows)
+                        if row.get("tool_name") == "write_file"
+                        and (target_name is None or matches_requested_target(row.get("output")))
+                    ]
+                    latest_write_failed = bool(latest_write_attempts) and not bool(
+                        evidence_rows[latest_write_attempts[-1]].get("success")
+                    )
+                    if latest_write_failed:
+                        complete = False
                     latest_write_output = (
                         evidence_rows[last_matching_write].get("output")
                         if last_matching_write >= 0 else None
@@ -4321,7 +4333,7 @@ class AgentRuntime:
                         for index, row in enumerate(evidence_rows)
                     )
                     missing_explicit_readback = (
-                        explicit_readback and not readback_observed
+                        explicit_readback and (not readback_observed or latest_write_failed)
                     )
                     if missing_explicit_readback:
                         complete = False
